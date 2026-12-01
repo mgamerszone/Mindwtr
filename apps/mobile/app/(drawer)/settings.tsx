@@ -39,7 +39,7 @@ import {
 import { useSettingsLocalization, useSettingsScrollContent } from '@/components/settings/settings.hooks';
 import { SandboxSettingsScreen } from '@/components/settings/sandbox-settings-screen';
 
-// The menu's icons by the names core's settings menu model uses.
+
 const MENU_ICONS: Record<SettingsMenuIcon, LucideIcon> = {
     Monitor, ListChecks, Layers, Bell, RefreshCw, Database, Settings2, Info, Sparkles, CalendarDays,
 };
@@ -58,7 +58,7 @@ function PersonalSettingsPage() {
         onboardingHandoff?: string | string[];
         settingsScreen?: string | string[];
     }>();
-    const { syncBadgeAccessibilityLabel, syncBadgeColor } = useMobileSyncBadge();
+    const { syncBadgeAccessibilityLabel, syncBadgeColor, syncBadgeIcon } = useMobileSyncBadge();
     const [hasUpdateBadge, setHasUpdateBadge] = useState(false);
     const [search, setSearch] = useState('');
 
@@ -151,11 +151,11 @@ function PersonalSettingsPage() {
         );
     }
 
-    // Rows, order, badges and the search come from core's settings menu model.
+
     const menu = buildSettingsMenu({
         t,
         query: search,
-        sync: { color: syncBadgeColor, accessibilityLabel: syncBadgeAccessibilityLabel },
+        sync: { color: syncBadgeColor, accessibilityLabel: syncBadgeAccessibilityLabel, icon: syncBadgeIcon },
         updateAvailable: hasUpdateBadge,
     });
     const filteredGroups = menu.groups;
@@ -192,6 +192,7 @@ function PersonalSettingsPage() {
                                     onPress={() => pushSettingsScreen(row.id)}
                                     showIndicator={row.showIndicator}
                                     indicatorColor={row.indicatorColor}
+                                    indicatorIcon={row.indicatorIcon}
                                     indicatorAccessibilityLabel={row.indicatorAccessibilityLabel}
                                 />
                             ))}

@@ -35,16 +35,17 @@ struct MindwtrWidgetListEntityQuery: EntityQuery {
     private static func options() -> [MindwtrWidgetListEntity] {
         let payload = MindwtrTasksWidgetSnapshotStore.configurationPayload
         let fallbackNames = [
-            "focus": "Focus",
+            "focus": "Today",
             "inbox": "Inbox",
             "next": "Next",
+            "upcoming": "Upcoming",
             "waiting": "Waiting",
             "someday": "Someday",
         ]
         var seen = Set<String>()
         var options: [MindwtrWidgetListEntity] = []
 
-        for id in ["focus", "inbox", "next", "waiting", "someday"] {
+        for id in ["focus", "inbox", "next", "upcoming", "waiting", "someday"] {
             let name = payload.title(forList: id) ?? fallbackNames[id] ?? id
             if seen.insert(id).inserted {
                 options.append(MindwtrWidgetListEntity(id: id, name: name))
@@ -69,17 +70,31 @@ struct MindwtrTasksWidgetConfigurationIntent: WidgetConfigurationIntent {
     @Parameter(title: "List")
     var list: MindwtrWidgetListEntity?
 
+
+    @Parameter(
+        title: "Include available actions",
+        description: "Today only: adds Next Actions whose start date has arrived. Not tasks marked in progress.",
+        default: false
+    )
+    var includeAvailableActions: Bool
+
     init() {}
 
     init(list: MindwtrWidgetListEntity?) {
         self.list = list
+    }
+
+
+    var payloadListId: String {
+        let listId = list?.id ?? mindwtrDefaultWidgetListId
+        return listId == mindwtrDefaultWidgetListId && includeAvailableActions ? mindwtrFocusAvailableListId : listId
     }
 }
 
 @available(iOSApplicationExtension 17.0, iOS 17.0, *)
 struct MindwtrTasksWidgetAppIntentProvider: AppIntentTimelineProvider {
     func placeholder(in _: Context) -> MindwtrTasksWidgetEntry {
-        MindwtrTasksWidgetEntry(date: Date(), payload: .fallback, pendingActions: [])
+        MindwtrTasksWidgetEntry(date: Date(), payload: .fallback, pendingActions: [], listId: "focus")
     }
 
     func snapshot(
@@ -96,7 +111,7 @@ struct MindwtrTasksWidgetAppIntentProvider: AppIntentTimelineProvider {
         let now = Date()
         let entries = MindwtrTasksWidgetSnapshotStore.timelineEntries(
             for: context.family,
-            listId: configuration.list?.id ?? mindwtrDefaultWidgetListId,
+            listId: configuration.payloadListId,
             now: now
         )
         let refresh = Calendar.current.date(byAdding: .minute, value: 30, to: now)
@@ -111,10 +126,35 @@ struct MindwtrTasksWidgetAppIntentProvider: AppIntentTimelineProvider {
     ) -> MindwtrTasksWidgetEntry {
         MindwtrTasksWidgetSnapshotStore.entry(
             for: family,
-            listId: configuration.list?.id ?? mindwtrDefaultWidgetListId,
+            listId: configuration.payloadListId,
             date: date
         )
     }
+}
+
+
+@available(iOSApplicationExtension 17.0, iOS 17.0, *)
+struct MindwtrOpenWidgetTaskIntent: AppIntent {
+    static var title: LocalizedStringResource = "Open Task"
+    static var description = IntentDescription("Opens a Mindwtr task.")
+    static var isDiscoverable: Bool { false }
+
+#if compiler(>=6.0)
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .foreground(.immediate) }
+#endif
+
+    @available(*, deprecated, message: "Use supportedModes with newer App Intents SDKs.")
+    static var openAppWhenRun: Bool { true }
+
+    @Parameter(title: "Task identifier")
+    var taskId: String
+
+    init() { taskId = "" }
+    init(taskId: String) { self.taskId = taskId }
+
+    @MainActor
+    func perform() async throws -> some IntentResult { .result() }
 }
 
 private enum MindwtrWidgetTaskIntentError: LocalizedError {

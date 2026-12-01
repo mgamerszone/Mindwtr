@@ -13,6 +13,8 @@ const t = (key: string) => resolveText(key, key);
 
 const renderHeader = (overrides: Partial<Parameters<typeof AgendaHeader>[0]> = {}) => render(
     <AgendaHeader
+        selectionMode={false}
+        onToggleSelection={vi.fn()}
         filterCount={0}
         filtersOpen={false}
         nextActionsCount={3}
@@ -44,6 +46,8 @@ describe('AgendaHeader', () => {
 
         view.rerender(
             <AgendaHeader
+                selectionMode={false}
+                onToggleSelection={vi.fn()}
                 filterCount={0}
                 filtersOpen={false}
                 nextActionsCount={3}
@@ -66,6 +70,8 @@ describe('AgendaHeader', () => {
 
         view.rerender(
             <AgendaHeader
+                selectionMode={false}
+                onToggleSelection={vi.fn()}
                 filterCount={0}
                 filtersOpen={false}
                 nextActionsCount={3}
@@ -86,9 +92,12 @@ describe('AgendaHeader', () => {
         expect(sort).toHaveClass('bg-card');
         expect(group).toHaveClass('bg-primary/10');
         expect(group).toHaveTextContent(/Group.*Project/);
+        expect(group).toHaveAttribute('title', 'Group: Project');
 
         view.rerender(
             <AgendaHeader
+                selectionMode={false}
+                onToggleSelection={vi.fn()}
                 filterCount={0}
                 filtersOpen={false}
                 nextActionsCount={3}
@@ -119,14 +128,15 @@ describe('AgendaHeader', () => {
         expect(onChangeGroupBy).toHaveBeenCalledWith('tag');
     });
 
-    // See ListHeader: a name that flips with the action already conveys the state,
-    // and pairing it with aria-pressed announced both at once.
+
     it('names the details button by its action without also claiming a pressed state', () => {
         const { getByRole, rerender } = renderHeader();
         expect(getByRole('button', { name: 'Show details' })).not.toHaveAttribute('aria-pressed');
 
         rerender(
             <AgendaHeader
+                selectionMode={false}
+                onToggleSelection={vi.fn()}
                 filterCount={0}
                 filtersOpen={false}
                 nextActionsCount={3}
@@ -155,6 +165,8 @@ describe('AgendaHeader', () => {
 
         rerender(
             <AgendaHeader
+                selectionMode={false}
+                onToggleSelection={vi.fn()}
                 filterCount={0}
                 filtersOpen={false}
                 nextActionsCount={3}
@@ -186,9 +198,7 @@ describe('AgendaHeader', () => {
         expect(getByRole('button', { name: 'Expand sections' })).toBeDisabled();
     });
 
-    // Focus used to draw its own pill buttons and a bare select, so its controls
-    // sat at a different height and radius than every other list toolbar, and the
-    // grouping value rendered without the GROUP caption (#861).
+
     it('renders its controls in the shared list-toolbar style', () => {
         const { container, getByRole, getByText } = renderHeader();
 

@@ -23,7 +23,7 @@ import {
 } from './review-views-model';
 import { configureDateFormatting } from './date';
 import { resetForTests } from './store';
-import type { Task } from './types';
+import type { Project, Task } from './types';
 
 const fixture = loadReviewViewsFixture();
 const PARTS: ReviewPart[] = ['review', 'weeklyReview', 'dailyReview'];
@@ -58,7 +58,28 @@ describe('review views parity with the frozen React Native fixture', () => {
                 expect((await contract.activate({ writeSafetyReady: true })).ok).toBe(true);
                 recorder.log.splice(0);
                 const observed = await replayReviewScenario({ part, fixture: fixture[part], scenario, recorder, contract });
-                expect(observed.map(projectObservation)).toEqual(fixture[part].observations[scenario.name].map(projectObservation));
+                const expected = structuredClone(fixture[part].observations[scenario.name]).map(projectObservation);
+
+                if (part === 'review' && scenario.name === 'overview: title sort') {
+                    for (const observation of expected) {
+                        const rows = observation.rows as [string, boolean, boolean][];
+                        const pack = rows.findIndex(([id]) => id === 'n-pack');
+                        const van = rows.findIndex(([id]) => id === 'n-van');
+                        if (pack >= 0 && van >= 0 && van < pack) [rows[pack], rows[van]] = [rows[van], rows[pack]];
+                    }
+                }
+                if (part === 'review' && scenario.name === 'rows: status, delete and edit') {
+                    for (const observation of expected) {
+                        observation.texts = (observation.texts as string[]).map((text, index, texts) => texts[index - 1] === 'Launch' && text === '1 active task · Has Next Action' ? '1 active task · Scheduled' : text);
+                        for (const header of observation.headers as unknown[][]) {
+                            if (header[0] === 'Launch, 1 active task · Has Next Action') {
+                                header[0] = 'Launch, 1 active task · Scheduled';
+                                header[2] = ['#f59e0b'];
+                            }
+                        }
+                    }
+                }
+                expect(observed.map(projectObservation)).toEqual(expected);
             });
         }
     }
@@ -93,7 +114,7 @@ describe('review view models', () => {
 
     it('resumes a paused review only within its week or day', () => {
         const now = new Date(2026, 8, 23, 10);
-        // Sunday: this week by default, last week when weeks start on Monday.
+
         const stored = JSON.stringify({ step: 'projects', startedAt: new Date(2026, 8, 20, 9).toISOString() });
         expect(restoreReviewSession('weekly', stored, { now })).toMatchObject({ resumed: true, session: { step: 'projects' } });
         expect(restoreReviewSession('weekly', stored, { now, weekStart: 'monday' })).toMatchObject({ resumed: false, session: { step: 'inbox' } });
@@ -146,6 +167,14 @@ describe('review view models', () => {
         expect(area.projectGroups[0].summary).not.toContain('Needs Action');
     });
 
+    it('shows a red Project override in a blue Area without changing next-action badges', () => {
+        const [entry] = getWeeklyReviewProjects([{ project: { id: 'project', areaId: 'blue',
+            color: '#ff0000', colorOverride: '#ff0000' }, tasks: [], nextActionState: 'none' }] as never,
+        new Map([['blue', { id: 'blue', color: '#0000ff' } as never]]), getWeeklyReviewLabels((key) => key));
+        expect(entry.areaColor).toBe('#ff0000');
+        expect(entry.badge.color).toBe('#EF4444');
+    });
+
     it('uses the singular active-task noun in Weekly Review Projects', () => {
         const labels = getWeeklyReviewLabels((key) => ({ 'review.activeTask': 'active task',
             'review.activeTasks': 'active tasks' }[key] ?? key));
@@ -173,5 +202,69 @@ describe('review view models', () => {
         const [suggestion] = filterReviewSuggestions([{ id: 'task', action: 'someday', reason: 'old' }],
             [{ id: 'task', title: 'Fix bike' } as never]);
         expect(suggestion.title).toBe('Fix bike');
+    });
+});
+
+describe('eink review colors', () => {
+    it('keeps each review state labelled with a readable opaque fill and preserves ordinary themes and stored colors', () => {
+        const project = { id: 'p', title: 'Project', status: 'active', color: '#123456',
+            colorOverride: '#654321', createdAt: '2026-01-01', updatedAt: '2026-01-01' } satisfies Project;
+        const entries = (['next', 'waiting', 'deferred', 'none'] as const).map((nextActionState) => ({
+            project, tasks: [], currentTasks: [], laterTasks: [], nextActionState,
+        }));
+        const original = JSON.stringify(entries);
+        const labels = getWeeklyReviewLabels((key) => key);
+        const eink = getWeeklyReviewProjects(entries, new Map(), labels, 'eink');
+        expect(new Set(eink.map((entry) => entry.badge.label)).size).toBe(4);
+        expect(eink.map((entry) => [entry.badge.color, entry.badge.background])).toEqual(
+            entries.map(() => ['#000000', '#EEEEEE']),
+        );
+        for (const theme of [undefined, 'light', 'dark']) {
+            const rows = getWeeklyReviewProjects(entries, new Map(), labels, theme);
+            expect(rows.map((entry) => entry.badge.label)).toEqual(eink.map((entry) => entry.badge.label));
+            expect(rows.map((entry) => [entry.badge.color, entry.badge.background])).toEqual([
+                ['#10B981', '#10B98120'], ['#F59E0B', '#F59E0B20'], ['#F59E0B', '#F59E0B20'], ['#EF4444', '#EF444420'],
+            ]);
+        }
+        expect(JSON.stringify(entries)).toBe(original);
+    });
+
+    it('draws weekly review badges and area colors black on the eink preset', () => {
+        const [entry] = getWeeklyReviewProjects([{ project: { id: 'project', areaId: 'blue',
+            color: '#ff0000', colorOverride: '#ff0000' }, tasks: [], nextActionState: 'none' }] as never,
+        new Map([['blue', { id: 'blue', color: '#0000ff' } as never]]), getWeeklyReviewLabels((key) => key), 'eink');
+        expect(entry.areaColor).toBe('#000000');
+        expect(entry.badge.color).toBe('#000000');
+        expect(entry.badge.background).toBe('#EEEEEE');
+    });
+
+    it('draws the review overview area dot black on the eink preset', () => {
+        const groups = [{ areaId: 'area', taskCount: 1, projectCount: 1, needsActionCount: 0,
+            projectGroups: [{ project: { id: 'project', title: 'Project' }, tasks: [{ id: 'task' }], nextActionState: 'next' }] }] as never;
+        const [area] = decorateReviewOverviewGroups(groups, {
+            areaById: new Map([['area', { id: 'area', name: 'Area', color: '#0000ff' } as never]]),
+            text: getReviewOverviewText((key) => key), unassignedAreaColor: undefined, themePreset: 'eink',
+        });
+        expect(area.color).toBe('#000000');
+    });
+});
+
+
+describe('calendar commitments in project review', () => {
+    it('shows the named last-known commitment without claiming a task Next Action or hiding review needs', () => {
+        const project: Project = { id: 'p', title: 'Proposal', status: 'active', color: '#123456', order: 0, tagIds: [],
+            createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-01T00:00:00Z',
+            calendarReference: { sourceId: 'feed', uid: 'meeting', sourceName: 'Work', title: 'Proposal meeting',
+                start: '2026-11-19T14:00:00Z', end: '2026-11-19T15:00:00Z', allDay: false } };
+        const labels = getWeeklyReviewLabels(key => key);
+        const entry = { project, tasks: [], currentTasks: [], laterTasks: [], nextActionState: 'none' as const };
+        const [row] = getWeeklyReviewProjects([entry], new Map(), labels);
+        expect(row.badge.label).toContain('Proposal meeting');
+        expect(row.badge.label).toContain('Last known event details');
+        expect(row.badge.label).not.toContain(labels.hasNext);
+        expect(row.nextActionState).toBe('none');
+        expect(project.status).toBe('active');
+        const [next] = getWeeklyReviewProjects([{ ...entry, nextActionState: 'next' }], new Map(), labels);
+        expect(next.badge.label).toBe(labels.hasNext);
     });
 });

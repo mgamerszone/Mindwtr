@@ -1,11 +1,6 @@
-/**
- * Subscribed (read-only) calendars: fetching the events for the visible range,
- * bucketing them per day, remembering which calendars the user hid, and
- * resolving each source's colour.
- *
- * Hidden calendars are a local display preference, not synced state — they live
- * in localStorage under one key.
- */
+
+
+
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     isSandboxMode,
@@ -21,17 +16,13 @@ import {
 } from '@mindwtr/core';
 
 import { logError, logInfo } from '../../../lib/app-log';
-import { fetchExternalCalendarEvents, summarizeExternalCalendarWarnings } from '../../../lib/external-calendar-events';
+import { type ExternalCalendarRead, fetchExternalCalendarEvents, summarizeExternalCalendarWarnings } from '../../../lib/external-calendar-events';
 import { dayKey } from './calendar-primitives';
 import { getWorkspaceCache } from '../../../lib/workspace-cache';
 
 const HIDDEN_EXTERNAL_CALENDAR_IDS_STORAGE_KEY = 'mindwtr.calendar.hiddenExternalCalendars';
 
-/**
- * User pick > feed-provided color > deterministic palette hash (#974), then a
- * display-only theme remap — the resolved value is canonical, `theme` only
- * decides which hex it is painted as.
- */
+
 export const defaultExternalCalendarColor = (sourceId: string, override?: string, feedColor?: string, theme?: string): string => (
     themeExternalCalendarDisplayColor(resolveExternalCalendarColor(sourceId, override, feedColor), theme)
 );
@@ -55,10 +46,7 @@ export const readHiddenExternalCalendarIds = (): { serialized: string; value: Se
     }
 };
 
-/**
- * Review modals show only calendars the user can see on the Calendar screen:
- * enabled sources that are not switched off. Area filters do not apply.
- */
+
 export const filterVisibleReviewCalendarEvents = (
     events: readonly ExternalCalendarEvent[],
     calendars: readonly ExternalCalendarSubscription[],
@@ -89,7 +77,7 @@ const eventDayRangeForVisibleRange = (
 };
 
 export type CalendarExternalEventsOptions = {
-    /** Already normalized (trimmed, lower-cased); empty means "no filter". */
+
     filterQuery: string;
     visibleRange: { end: Date; start: Date };
     areas?: Area[];
@@ -136,11 +124,19 @@ export function useCalendarExternalEvents({ filterQuery, visibleRange, areas = [
                 rangeStart.setHours(0, 0, 0, 0);
                 const rangeEnd = new Date(visibleRange.end);
                 rangeEnd.setHours(23, 59, 59, 999);
-                const { calendars, events, warnings } = await fetchExternalCalendarEvents(rangeStart, rangeEnd);
-                if (cancelled) return;
-                setExternalCalendars(calendars);
-                setExternalEvents(events);
-                setExternalError(summarizeExternalCalendarWarnings(warnings));
+                const display = ({ calendars, events, warnings }: ExternalCalendarRead) => {
+                    if (cancelled) return;
+                    setExternalCalendars(calendars);
+                    setExternalEvents(events);
+                    setExternalError(summarizeExternalCalendarWarnings(warnings));
+                };
+                display(await fetchExternalCalendarEvents(rangeStart, rangeEnd, result => {
+                    if (cancelled) return;
+                    display(result);
+                    void logInfo('Calendar subscriptions loaded while system calendars are pending', {
+                        scope: 'calendar', extra: { releaseCheck: 'v1.3.9/calendar-subscriptions-ready', eventCount: result.events.length },
+                    });
+                }));
             } catch (error) {
                 if (cancelled) return;
                 const message = error instanceof Error && error.message.trim()

@@ -1,29 +1,77 @@
-/**
- * Settings › Data's Diagnostics card as React Native draws it (apps/mobile/components/settings/
- * sync-settings-sections.tsx SyncDiagnosticsCard; its actions in use-sync-settings-backup-actions.ts):
- * the analytics opt-out (builds with the heartbeat only), the Debug logging switch, then, while
- * logging is on, Share log and Clear log. Its Encryption block comes with sync and is not here yet. The Backup and Import folds
- * (SyncBackupSection) use RN's own keys: `tr('settings.syncMobile.…')` for Restore and the imports, `settings.saveToSyncFolder`
- * under Export backup, and RN's import guide link.
- */
+
+
+
+import { getArchiveRetentionPreview, isArchiveRetentionDays } from './archive-retention';
 import { isDiagnosticsLoggingEnabled } from './diagnostics-log';
 import { getDocsGuideUrl } from './docs-guidance';
 import { createSyncSettingsTranslator } from './sync-settings-model';
-import type { AppSettings } from './types';
+import type { ImportPickerSourceId } from './import-runner';
+import type { AppSettings, Project, Section, Task } from './types';
 
 type Translate = (key: string) => string;
 
-/** RN's result toast durations (use-sync-settings-backup-actions.ts), by the operation core's backup reply names. */
+
 export const DATA_TRANSFER_TOAST_MS = { replace: 5000, merge: 5600, todoist: 5600, ticktick: 6200, dgt: 6200, omnifocus: 6200, csv: 6200 } as const;
 
-export type DataSettingsEdit = { type: 'debugLogging'; value: boolean } | { type: 'analyticsOptOut'; value: boolean };
+
+export const IMPORT_PICKER_MIME_TYPES: Readonly<Record<ImportPickerSourceId, readonly string[]>> = {
+    todoist: [
+        'text/csv',
+        'text/comma-separated-values',
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/octet-stream',
+    ],
+    ticktick: [
+        'text/csv',
+        'text/comma-separated-values',
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/octet-stream',
+    ],
+    dgt: [
+        'application/json',
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/octet-stream',
+    ],
+    omnifocus: [
+        'text/csv',
+        'text/comma-separated-values',
+        'application/json',
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/octet-stream',
+    ],
+    'mindwtr-csv': [
+        'text/csv',
+        'text/comma-separated-values',
+        'application/zip',
+        'application/x-zip-compressed',
+        'application/octet-stream',
+    ],
+};
+
+
+export type DataImportRow = {
+    key: ImportPickerSourceId; mode: 'todoist' | 'ticktick' | 'dgt' | 'omnifocus' | 'csv';
+    label: string; description: string; mimeTypes: readonly string[];
+};
+
+export type DataSettingsEdit = { type: 'debugLogging'; value: boolean } | { type: 'analyticsOptOut'; value: boolean }
+    | { type: 'archiveRetentionDays'; value: number };
+
+export type ArchiveRetentionCard = {
+    title: string; description: string; safety: string; current: string; days: number; daysLabel: string; invalid: string;
+    save: string; never: { label: string; edit: DataSettingsEdit }; saveFailed: string;
+};
 
 export type DataSettingsModel = {
     title: string;
     backup: {
-        /** RN's folded card heading: `title` over `foldDescription`, chevron up while open. */
+
         title: string; foldDescription: string; exportLabel: string; description: string; failed: string;
-        /** The failure toast's title RN shows for every export failure. */
+
         errorTitle: string;
         csvLabel: string; csvDescription: string; csvFailed: string;
         csvImportLabel: string; csvImportDescription: string;
@@ -34,17 +82,21 @@ export type DataSettingsModel = {
         omnifocusImportLabel: string; omnifocusImportDescription: string;
         tasknotesLabel: string; tasknotesDescription: string; tasknotesFailed: string;
         mergeLabel: string; mergeDescription: string; mergeFailed: string; snapshotsLabel: string; restoreLabel: string;
-        /** RN's toast titles when Restore backup or a snapshot restore fails. */
+
         restoreFailed: string;
+
+
+        gettingStarted: { label: string; description: string; language: string; ready: string; notCreated: string; failed: string; open: string };
     };
-    /** RN's second folded card: the import guide link, then one row per importer. */
-    importData: { title: string; description: string; guide: { title: string; description: string; url: string } };
+
+
+    archiveRetention: ArchiveRetentionCard;
+
+    importData: { title: string; description: string; guide: { title: string; description: string; url: string }; failed: string; rows: DataImportRow[] };
     diagnostics: {
         title: string;
-        /**
-         * RN's analytics switch, on while the user opted out of the heartbeat; null in a build without one. Turning it on asks
-         * `confirm` first (its cancel keeps the heartbeat).
-         */
+
+
         analytics: {
             label: string; description: string; value: boolean; edit: DataSettingsEdit;
             confirm: { title: string; message: string; keepLabel: string; disableLabel: string };
@@ -52,7 +104,7 @@ export type DataSettingsModel = {
         debugLogging: { label: string; description: string; value: boolean; edit: DataSettingsEdit };
         shareLog: { label: string; description: string } | null;
         clearLog: { label: string } | null;
-        /** RN's toasts after Share and Clear, each titled `toastTitle`. */
+
         toastTitle: string;
         logMissing: string;
         shareUnavailable: string;
@@ -61,7 +113,92 @@ export type DataSettingsModel = {
     };
 };
 
-/** `analyticsAvailable`: the build sends the heartbeat (isMobileAnalyticsHeartbeatConfigured). */
+
+export function buildGettingStartedRow(t: Translate, language: string) {
+    return {
+        label: t('settings.gettingStartedContentAction'),
+        description: t('settings.gettingStartedContentDesc'),
+        language,
+        ready: t('onboarding.toastReady'),
+        notCreated: t('onboarding.toastNotCreated'),
+        failed: t('onboarding.toastFailed'),
+        open: t('common.open'),
+    };
+}
+
+
+export const archiveRetentionDaysOf = (settings: AppSettings): number => {
+    const days = settings.gtd?.archiveRetentionDays;
+    return isArchiveRetentionDays(days) ? days : 0;
+};
+
+export function buildArchiveRetentionCard(settings: AppSettings, t: Translate): ArchiveRetentionCard {
+    const tr = createSyncSettingsTranslator(t);
+    const days = archiveRetentionDaysOf(settings);
+    return {
+        title: tr('settings.archiveRetention'),
+        description: tr('settings.archiveRetentionDesc'),
+        safety: tr('settings.archiveRetentionSafety'),
+        current: `${tr('settings.archiveRetentionCurrent')}: ${days > 0
+            ? tr('settings.archiveRetentionDays', { days }) : tr('settings.archiveRetentionNever')}`,
+        days,
+        daysLabel: tr('settings.archiveRetentionDaysLabel'),
+        invalid: tr('settings.archiveRetentionInvalid'),
+        save: tr('settings.archiveRetentionSave'),
+        never: { label: tr('settings.archiveRetentionNever'), edit: { type: 'archiveRetentionDays', value: 0 } },
+        saveFailed: tr('settings.archiveRetentionSaveFailed'),
+    };
+}
+
+
+export type DataSettingsGuide = { title: string; description: string; url: string };
+
+export const buildArchiveRetentionGuide = (t: Translate, language = 'en'): DataSettingsGuide => ({
+    title: t('settings.archiveRetentionLearnMore'),
+    description: t('settings.archiveRetention'),
+    url: getDocsGuideUrl('data-sync/data-lifecycle', language),
+});
+
+export type ArchiveRetentionReview = {
+    days: number; title: string; description: string; counts: string; legacy: string; heading: string; lines: string[];
+    cancel: string; confirm: string; edit: DataSettingsEdit;
+};
+
+
+export function buildArchiveRetentionReview(
+    data: { tasks: Task[]; projects: Project[]; sections: Section[]; settings: AppSettings },
+    nextDays: number,
+    t: Translate,
+    nowMs = Date.now(),
+): ArchiveRetentionReview | null {
+    const days = archiveRetentionDaysOf(data.settings);
+    if (!(nextDays > 0 && (days === 0 || nextDays < days))) return null;
+    const tr = createSyncSettingsTranslator(t);
+    const preview = getArchiveRetentionPreview(data, nextDays, nowMs);
+    const taskTitles = new Map(data.tasks.map((task) => [task.id, task.title]));
+    const projectTitles = new Map(data.projects.map((project) => [project.id, project.title]));
+    const sectionTitles = new Map(data.sections.map((section) => [section.id, section.title]));
+    const lines = [
+        ...preview.projectIds.map((id) => `${tr('projects.title')}: ${projectTitles.get(id) ?? id}`),
+        ...preview.sectionIds.map((id) => `${tr('settings.archiveRetentionSection')}: ${sectionTitles.get(id) ?? id}`),
+        ...preview.taskIds.map((id) => `${tr('calendar.tasks')}: ${taskTitles.get(id) ?? id}`),
+    ];
+    return {
+        days: nextDays,
+        title: tr('settings.archiveRetentionConfirmTitle'),
+        description: tr('settings.archiveRetentionConfirmDescription', { days: nextDays }),
+        counts: tr('settings.archiveRetentionCounts', {
+            tasks: preview.taskIds.length, projects: preview.projectIds.length, sections: preview.sectionIds.length,
+        }),
+        legacy: tr('settings.archiveRetentionLegacyCount', { count: preview.legacyTaskIds.length + preview.legacyProjectIds.length }),
+        heading: lines.length ? tr('settings.archiveRetentionCandidates') : tr('settings.archiveRetentionNoCandidates'),
+        lines,
+        cancel: tr('common.cancel'),
+        confirm: tr('settings.archiveRetentionConfirmAction'),
+        edit: { type: 'archiveRetentionDays', value: nextDays },
+    };
+}
+
 export function buildDataSettingsModel(settings: AppSettings, t: Translate, analyticsAvailable = false, language = 'en'): DataSettingsModel {
     const on = isDiagnosticsLoggingEnabled(settings);
     const optedOut = analyticsAvailable && !isAnalyticsHeartbeatEnabled(settings);
@@ -99,11 +236,21 @@ export function buildDataSettingsModel(settings: AppSettings, t: Translate, anal
             snapshotsLabel: t('settings.recoverySnapshots'),
             restoreLabel: t('settings.recoverySnapshotsRestore'),
             restoreFailed: t('settings.backupMobile.restoreFailed'),
+            gettingStarted: buildGettingStartedRow(t, language),
         },
+        archiveRetention: buildArchiveRetentionCard(settings, t),
         importData: {
             title: t('settings.importData'),
             description: t('settings.importDataDesc'),
             guide: { title: t('settings.importSetupGuideTitle'), description: t('settings.importSetupGuideDesc'), url: getDocsGuideUrl('import/', language) },
+            failed: t('settings.backupMobile.importFailed'),
+            rows: [
+                { key: 'todoist', mode: 'todoist', label: tr('settings.syncMobile.importFromTodoist'), description: tr('settings.syncMobile.importTodoistCsvOrZipExportsIntoMindwtrProjects') },
+                { key: 'ticktick', mode: 'ticktick', label: tr('settings.syncMobile.importFromTicktick'), description: tr('settings.syncMobile.importTicktickCsvOrZipBackupsIntoMindwtrAreas') },
+                { key: 'dgt', mode: 'dgt', label: tr('settings.syncMobile.importFromDgtGtd'), description: tr('settings.syncMobile.importDgtGtdJsonOrZipExportsIntoMindwtrAreas') },
+                { key: 'omnifocus', mode: 'omnifocus', label: tr('settings.syncMobile.importFromOmnifocus'), description: tr('settings.syncMobile.importOmnifocusCsvJsonOrZipExportsIntoMindwtrProjects') },
+                { key: 'mindwtr-csv', mode: 'csv', label: tr('settings.syncMobile.importFromMindwtrCsv'), description: tr('settings.syncMobile.importMindwtrCsvFileIntoMindwtrAreasProjectsAndTasks') },
+            ].map((row) => ({ ...row, mimeTypes: IMPORT_PICKER_MIME_TYPES[row.key as ImportPickerSourceId] })) as DataImportRow[],
         },
         diagnostics: {
             title: t('settings.diagnostics'),
@@ -136,20 +283,18 @@ export function buildDataSettingsModel(settings: AppSettings, t: Translate, anal
     };
 }
 
-/** RN's: the heartbeat is on unless the user turned it off. */
+
 export const isAnalyticsHeartbeatEnabled = (settings: AppSettings): boolean => settings.analytics?.heartbeatEnabled !== false;
 
 export const isDataSettingStored = (settings: AppSettings, edit: DataSettingsEdit): boolean => (
-    edit.type === 'analyticsOptOut'
-        ? !isAnalyticsHeartbeatEnabled(settings) === edit.value
-        : isDiagnosticsLoggingEnabled(settings) === edit.value
+    edit.type === 'archiveRetentionDays' ? archiveRetentionDaysOf(settings) === edit.value
+        : edit.type === 'analyticsOptOut'
+            ? !isAnalyticsHeartbeatEnabled(settings) === edit.value
+            : isDiagnosticsLoggingEnabled(settings) === edit.value
 );
 
-/**
- * RN's toggleDebugLogging (the switch's value, the other diagnostics fields kept) and its analytics switch (heartbeatEnabled
- * set to the opposite of the opt-out, the other analytics fields kept).
- */
-export const buildDataSettingsUpdate = (settings: AppSettings, edit: DataSettingsEdit): Partial<AppSettings> => (
+
+export const buildDataSettingsUpdate = (settings: AppSettings, edit: Exclude<DataSettingsEdit, { type: 'archiveRetentionDays' }>): Partial<AppSettings> => (
     edit.type === 'analyticsOptOut'
         ? { analytics: { ...(settings.analytics ?? {}), heartbeatEnabled: !edit.value } }
         : { diagnostics: { ...(settings.diagnostics ?? {}), loggingEnabled: edit.value } }

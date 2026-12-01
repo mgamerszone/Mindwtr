@@ -24,10 +24,23 @@ if [ -z "${JS_BUNDLE:-}" ] || [ ! -s "$JS_BUNDLE" ]; then
   exit 1
 fi
 
+capture_screenshot() {
+  local image
+  local status
+  image="$(mktemp "${RUNNER_TEMP:?}/mindwtr-screen.XXXXXX")"
+  if xcrun simctl io "$SIMULATOR_UDID" screenshot --type=png "$image"; then
+    mv -- "$image" "$1"
+  else
+    status=$?
+    rm -f -- "$image"
+    return "$status"
+  fi
+}
+
 collect_diagnostics() {
   local status=$?
   trap - EXIT
-  xcrun simctl io "$SIMULATOR_UDID" screenshot "$ARTIFACTS_DIR/final-screen.png" >/dev/null 2>&1 || true
+  capture_screenshot "$ARTIFACTS_DIR/final-screen.png" >/dev/null 2>&1 || true
   xcrun simctl spawn "$SIMULATOR_UDID" log show \
     --style compact \
     --last 10m \
@@ -101,8 +114,7 @@ approve_url_scheme() {
     return 1
   fi
 
-  # Use the selected simulator's preferences daemon. This changes one scheme
-  # binding on that disposable simulator, not the host defaults database.
+
   if ! xcrun simctl spawn "$SIMULATOR_UDID" defaults write \
     "$SCHEME_APPROVAL_DOMAIN" \
     "$SCHEME_APPROVAL_KEY" \
@@ -139,8 +151,8 @@ xcrun simctl install "$SIMULATOR_UDID" "$APP_PATH"
 approve_url_scheme
 
 running_pid() {
-  # awk reads the whole list: exiting at the first match sent launchctl SIGPIPE, and with pipefail the smoke exited 141
-  # (Mac mini run 36273206485, while the simulator's data migration made the list long).
+
+
   xcrun simctl spawn "$SIMULATOR_UDID" launchctl list 2>/dev/null \
     | awk -v bundle="$BUNDLE_ID" '!found && index($3, bundle) > 0 && $1 ~ /^[0-9]+$/ { print $1; found = 1 }'
 }
@@ -199,7 +211,7 @@ wait_for_marker '[MindwtrScene] stage=sceneConnected deliveryKind=url count='
 wait_for_marker '[MindwtrScene] stage=rootStarted deliveryKind=url count='
 wait_for_marker '[MindwtrScene] stage=coldDelivery deliveryKind=url count='
 wait_for_marker '[MindwtrScene] stage=bridgeReady deliveryKind=none count='
-xcrun simctl io "$SIMULATOR_UDID" screenshot "$ARTIFACTS_DIR/cold-link-screen.png"
+capture_screenshot "$ARTIFACTS_DIR/cold-link-screen.png"
 
 open_url "$WARM_URL"
 sleep 5
@@ -212,5 +224,5 @@ wait_for_marker '[MindwtrScene] stage=warmDelivery deliveryKind=url count='
 wait_for_marker_count '[MindwtrScene] stage=bridgeReady deliveryKind=none count=' 2
 echo "warm_pid=$WARM_PID" | tee -a "$ARTIFACTS_DIR/simulator-smoke.txt"
 
-xcrun simctl io "$SIMULATOR_UDID" screenshot "$ARTIFACTS_DIR/warm-link-screen.png"
+capture_screenshot "$ARTIFACTS_DIR/warm-link-screen.png"
 echo "Release simulator cold/warm deep-link smoke passed without an early process exit."

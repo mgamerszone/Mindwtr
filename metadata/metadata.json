@@ -30,7 +30,7 @@
           "列表、日历与看板视图，支持提醒与重复任务",
           "免费开源、无广告"
         ],
-        "ReleaseNotes": "时间线支持按状态筛选、显示已完成工作、拖动和调整日期并撤销。批量整理自动补全情境与标签，支持将任务拖到情境。复制任务链接，用 /estimate:45m 输入估算，将清单转换为项目任务。Obsidian 导入支持指定行内标签。内置 MCP 直接在应用中运行，改进 HTTP 连接信息，Local API 支持编辑领域。附件同步、加密及归档保留更安全。",
+        "ReleaseNotes": "保留未完成番茄钟的有效工作时间。可为无具体时间的日期设置提醒，或只提醒开始/截止时间。收集时显示目标位置，日历事件可关联项目，支持批量整理聚焦任务和复制任务详情。同步更可靠，附件打开更安全。加密同步用户：先更新所有设备，再到设置 > 同步中执行一次「升级同步加密」。",
         "Images": [
           {
             "FileName": "2026-01-27_22-59-40.png",
@@ -82,7 +82,7 @@
           "List, calendar, and kanban views with reminders and repeating tasks",
           "Free and open source, no ads"
         ],
-        "ReleaseNotes": "Filter Timeline by status, show completed work, and drag or resize dates with Undo. Autocomplete contexts and tags in bulk organize; drag tasks onto contexts. Copy task links, add /estimate:45m, and turn checklists into project tasks. Filter Obsidian imports by an inline tag. Built-in MCP runs inside the app with improved HTTP connection details and Area edits through the Local API. Safer attachment sync, encryption and archive retention.",
+        "ReleaseNotes": "Keep partial Pomodoro work, choose date-only or Start/Due reminders, and see capture destinations. Link calendar events to projects, organize Focus tasks, and copy task details. More reliable sync and safer attachments. Encrypted sync: update every device, then choose Upgrade sync encryption once in Settings > Sync.",
         "Images": [
           {
             "FileName": "2026-01-27_22-59-40.png",
@@ -131,7 +131,7 @@
           "Listen-, Kalender- und Kanban-Ansichten mit Erinnerungen und Wiederholungen",
           "Kostenlos und Open Source, ohne Werbung"
         ],
-        "ReleaseNotes": "Timeline nach Status filtern, erledigte Aufgaben zeigen und Termine mit Rückgängig verschieben. Autovervollständigung für Kontexte und Tags; Aufgaben auf Kontexte ziehen. Aufgabenlinks, /estimate:45m und Checklisten als Projektaufgaben. Obsidian-Import nach Inline-Tag filtern. MCP läuft direkt in der App, mit verbesserten HTTP-Verbindungsdaten und Bereichsänderungen über die Local API. Sicherere Anhänge, Verschlüsselung und Archivaufbewahrung.",
+        "ReleaseNotes": "Teilweise Pomodoro-Arbeit bleibt erhalten. Erinnerungen für reine Datumsangaben oder nur Start/Fälligkeit wählen, Ziele beim Erfassen sehen und Kalenderereignisse mit Projekten verknüpfen. Fokus-Aufgaben gemeinsam ordnen, Aufgabendetails kopieren. Zuverlässigerer Sync und sicherere Anhänge. Verschlüsselter Sync: alle Geräte aktualisieren, dann einmal unter Einstellungen > Sync die Verschlüsselung aktualisieren.",
         "Images": [],
         "RecommendedHardware": [],
         "MinimumHardware": [],
@@ -161,7 +161,7 @@
           "Vues liste, calendrier et kanban, rappels et tâches répétées",
           "Gratuit et open source, sans publicité"
         ],
-        "ReleaseNotes": "Filtrez Timeline par statut, affichez le travail terminé et déplacez les dates avec Annuler. Autocomplétion des contextes et tags ; glissez les tâches vers un contexte. Liens de tâches, /estimate:45m et checklists converties en projets. Filtrez les imports Obsidian par tag. MCP intégré à l’app, connexion HTTP améliorée et modification des domaines via Local API. Pièces jointes, chiffrement et archives plus sûrs.",
+        "ReleaseNotes": "Conservez le travail Pomodoro partiel. Choisissez des rappels sans heure ou début/échéance uniquement. Voyez la destination à la capture, liez des événements aux projets, organisez les tâches Focus et copiez leurs détails. Sync plus fiable, pièces jointes plus sûres. Sync chiffrée : mettez tous les appareils à jour, puis choisissez une fois Mettre à niveau le chiffrement dans Réglages > Sync.",
         "Images": [],
         "RecommendedHardware": [],
         "MinimumHardware": [],
@@ -190,7 +190,7 @@
           "Vistas de lista, calendario y kanban, con recordatorios y tareas repetidas",
           "Gratis y de código abierto, sin anuncios"
         ],
-        "ReleaseNotes": "Filtra Timeline por estado, muestra tareas completadas y arrastra fechas con Deshacer. Autocompleta contextos y etiquetas; arrastra tareas a contextos. Enlaces de tareas, /estimate:45m y listas convertidas en tareas de proyecto. Filtra importaciones de Obsidian por etiqueta. MCP integrado en la app, conexión HTTP mejorada y edición de áreas por Local API. Mejoras en adjuntos, cifrado y conservación del archivo.",
+        "ReleaseNotes": "Conserva el trabajo parcial de Pomodoro. Elige avisos para fechas sin hora o solo inicio/vencimiento. Ve el destino al capturar, vincula eventos a proyectos, organiza tareas de Enfoque y copia detalles. Sincronización más fiable y adjuntos más seguros. Sync cifrado: actualiza todos los dispositivos y usa Actualizar cifrado una vez en Ajustes > Sincronización.",
         "Images": [
           {
             "FileName": "2026-01-27_22-59-40.png",

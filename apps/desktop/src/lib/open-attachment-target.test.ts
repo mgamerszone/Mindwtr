@@ -2,6 +2,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const invokeMock = vi.hoisted(() => vi.fn());
 const openShellMock = vi.hoisted(() => vi.fn());
+const logInfoMock = vi.hoisted(() => vi.fn());
+
+vi.mock('./app-log', () => ({
+    logInfo: logInfoMock,
+    logWarn: vi.fn(),
+}));
 
 vi.mock('@tauri-apps/api/core', () => ({
     invoke: invokeMock,
@@ -17,9 +23,40 @@ describe('openAttachmentTarget', () => {
     beforeEach(() => {
         invokeMock.mockReset();
         openShellMock.mockReset();
+        logInfoMock.mockReset();
         vi.restoreAllMocks();
         delete (window as any).__TAURI_INTERNALS__;
         delete (window as any).__TAURI__;
+    });
+
+    it('hands a Joplin attachment unchanged to the OS before logging success without its URI', async () => {
+        Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+        const uri = 'joplin://x-callback-url/openNote?id=Note%2FCase%2520';
+        openShellMock.mockImplementation(async () => {
+            expect(logInfoMock).not.toHaveBeenCalled();
+        });
+
+        await openAttachmentTarget(uri, 'joplin-note-link');
+
+        expect(openShellMock).toHaveBeenCalledWith(uri);
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(logInfoMock).toHaveBeenCalledExactlyOnceWith('Joplin link handed to the OS', {
+            scope: 'links', force: true,
+            extra: { },
+        });
+    });
+
+    it('propagates a Joplin handoff failure without logging success or opening a browser', async () => {
+        Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+        const error = new Error('No installed handler');
+        openShellMock.mockRejectedValue(error);
+        const openSpy = vi.spyOn(window, 'open');
+
+        await expect(openAttachmentTarget('joplin://x-callback-url/openNote?id=a')).rejects.toBe(error);
+
+        expect(logInfoMock).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(invokeMock).not.toHaveBeenCalled();
     });
 
     it('passes an UpNote attachment to the OS without decoding its noteId', async () => {
@@ -59,6 +96,17 @@ describe('openAttachmentTarget', () => {
         expect(openShellMock).not.toHaveBeenCalled();
     });
 
+    it.each(['\\\\host\\share\\report.pdf', 'file://host/share/report.pdf', 'file:////host/share/report.pdf'])('does not hand %s to a native or browser opener', async (uri) => {
+        Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} });
+        const openSpy = vi.spyOn(window, 'open');
+
+        await expect(openAttachmentTarget(uri, 'remote')).rejects.toThrow('Only local file paths');
+
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(openShellMock).not.toHaveBeenCalled();
+        expect(openSpy).not.toHaveBeenCalled();
+    });
+
     it('passes a folder link and its id to open_path unchanged', async () => {
         (window as any).__TAURI_INTERNALS__ = {};
 
@@ -76,8 +124,26 @@ describe('openAttachmentTarget', () => {
 
         await openAttachmentTarget('/tmp/My Doc.pdf');
 
-        expect(openSpy).toHaveBeenCalledWith('file:///tmp/My Doc.pdf', '_blank');
+        expect(openSpy).toHaveBeenCalledWith('file:///tmp/My Doc.pdf', '_blank', 'noopener,noreferrer');
         expect(invokeMock).not.toHaveBeenCalled();
         expect(openShellMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['javascript:document.body.dataset.proof="ran"', 'data:text/html,<p>active</p>', 'blob:https://example.com/active', 'vbscript:active', 'about:blank'])('rejects active or unsupported attachment scheme %s before any opener', async (uri) => {
+        const openSpy = vi.spyOn(window, 'open');
+
+        await expect(openAttachmentTarget(uri, 'unsafe-link')).rejects.toThrow('Attachment link protocol is not supported.');
+
+        expect(openSpy).not.toHaveBeenCalled();
+        expect(invokeMock).not.toHaveBeenCalled();
+        expect(openShellMock).not.toHaveBeenCalled();
+    });
+
+    it.each(['https://example.com/report.pdf', 'mailto:someone@example.com', 'tel:+15550000', 'mid:message-id', 'obsidian://open?vault=sample', 'joplin://x-callback-url/openNote?id=a', 'ms-windows-store://pdp/?productid=sample'])('preserves browser handoff for supported link %s', async (uri) => {
+        const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
+
+        await openAttachmentTarget(uri);
+
+        expect(openSpy).toHaveBeenCalledWith(uri, '_blank', 'noopener,noreferrer');
     });
 });

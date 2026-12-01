@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm';
 import { isSafeMarkdownExternalHref, normalizeMarkdownInternalLinks, tFallback, type Attachment } from '@mindwtr/core';
 import { AttachmentImage } from './Task/AttachmentImage';
 import { isImageAttachment } from './Task/task-item-attachment-utils';
-import { isLocalAttachmentPath } from '../lib/attachment-paths';
+import { isLocalAttachmentPath, resolveAttachmentOpenTarget } from '../lib/attachment-paths';
 import { Copy } from 'lucide-react';
 
 import { useLanguage } from '../contexts/language-context';
@@ -100,8 +100,7 @@ function CodeBlock({ children, className, ...props }: any) {
     );
 }
 
-// Markdown parsing runs during render; a bad regex or plugin failure on one
-// task's notes must degrade to plain text, not take down the whole view.
+
 class MarkdownFallbackBoundary extends Component<{ markdown: string; children: ReactNode }, { failed: boolean }> {
     state = { failed: false };
 
@@ -135,11 +134,16 @@ export function RichMarkdown({ markdown, attachments }: { markdown: string; atta
                 img: ({ src, alt }) => {
                     const id = /^mindwtr:\/\/attachment\/([a-zA-Z0-9-]+)$/.exec(src || '')?.[1];
                     const attachment = id && attachments?.find((item) => item.id === id);
-                    // Only task-owned files render; remote image URLs stay blocked to avoid tracking.
+                    const uri = attachment ? resolveAttachmentOpenTarget(attachment.uri) : '';
+
+                    // eslint-disable-next-line no-control-regex
+                    const hasControlCharacters = /[\u0000-\u001f\u007f]/.test(`${attachment ? attachment.uri : ''}${uri}`);
+
                     if (!attachment || attachment.deletedAt || attachment.kind !== 'file'
                         || !isImageAttachment(attachment)
-                        || /[\t\r\n]/.test(attachment.uri)
-                        || /^[/\\]{2}/.test(attachment.uri.trim())
+                        || hasControlCharacters
+                        || /^file:\/\/[^/]/i.test(attachment.uri.trim())
+                        || /^[/\\]{2}/.test(uri)
                         || (attachment.uri && !isLocalAttachmentPath(attachment.uri))) return <span>{alt}</span>;
                     return <AttachmentImage attachment={attachment} alt={alt || attachment.title || ''} className="my-2 max-h-80 max-w-full rounded-md object-contain" />;
                 },

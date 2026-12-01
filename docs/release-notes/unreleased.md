@@ -1,10 +1,3 @@
 # Mindwtr Unreleased
 
 Changes collected since the latest stable release.
-
-- Mobile: a recovery snapshot taken right after the phone's clock went back is no longer deleted at once. Before, five snapshots named for the later time outranked it, so Undo on that import or restore could not find its snapshot.
-- Mobile: restoring a recovery snapshot larger than the backup limit (128 MB) now stops with the backup's "file is too large" message before it is read into memory, as a picked backup file already does.
-- Mobile: a failed Restore backup, Merge backup or snapshot restore shows the failure's own words, without the "Error:" prefix.
-- Android: a backup cut short while it was written into a picked folder (the app was closed mid-write) is deleted when Settings › Data opens again or the next export starts, so a partial file no longer looks like a finished backup.
-- Mobile: restoring a backup or a recovery snapshot no longer turns App Lock off. App Lock belongs to the phone: a restore keeps it on, whatever the backup file says.
-- Mobile: an import or backup preview and its result leave a blank line before the project list and before the warnings, as they always meant to; the lines ran together before.

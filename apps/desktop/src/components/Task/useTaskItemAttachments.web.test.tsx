@@ -5,7 +5,7 @@ import { useTaskItemAttachments } from './useTaskItemAttachments';
 
 const fetchWebCloudAttachmentBlobMock = vi.fn();
 const fetchWebCloudAttachmentTextMock = vi.fn();
-const retainOpenedWebAttachmentUrlMock = vi.fn();
+const openWebCloudAttachmentMock = vi.fn();
 const openAttachmentTargetMock = vi.fn(async (..._args: unknown[]) => undefined);
 const revokeObjectUrlMock = vi.fn();
 
@@ -20,7 +20,12 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
     remove: vi.fn(),
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
-vi.mock('../../lib/app-log', () => ({ logWarn: vi.fn() }));
+vi.mock('../../lib/app-log', () => ({ logWarn: vi.fn(), logInfo: vi.fn() }));
+vi.mock('../../lib/sync-service', () => ({ SyncService: {
+    getSyncBackend: async () => 'cloud', getCloudProvider: async () => 'selfhosted',
+    getSyncEncryptionStatus: async () => ({ state: 'off' }),
+    getCloudConfig: async () => ({ url: 'https://cloud.example.com', token: 'test-token-1234567890' }),
+} }));
 vi.mock('../../lib/ai-config', () => ({ loadAIKey: vi.fn(async () => '') }));
 vi.mock('../../lib/speech-to-text', () => ({ processAudioCapture: vi.fn(), resolveSpeechCapture: vi.fn() }));
 
@@ -35,7 +40,7 @@ vi.mock('../../lib/open-attachment-target', () => ({
 vi.mock('../../lib/web-attachment-source', () => ({
     fetchWebCloudAttachmentBlob: (...args: unknown[]) => fetchWebCloudAttachmentBlobMock(...args),
     fetchWebCloudAttachmentText: (...args: unknown[]) => fetchWebCloudAttachmentTextMock(...args),
-    retainOpenedWebAttachmentUrl: (...args: unknown[]) => retainOpenedWebAttachmentUrlMock(...args),
+    openWebCloudAttachment: (...args: unknown[]) => openWebCloudAttachmentMock(...args),
 }));
 
 const task = {
@@ -49,8 +54,36 @@ const task = {
 
 const t = (key: string) => key;
 
-// Real synced records carry `mimeType` (the importer sets it); with a metadata-only
-// attachment that is the only thing the web build can classify on, since `uri` is empty.
+it('stages dropped browser files, uploads on Save only, and retains admitted bytes on discard', async () => {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }));
+    const { result } = renderHook(() => useTaskItemAttachments({ task, t }));
+    await act(async () => { await result.current.addDroppedFileAttachments([new File(['report'], 'report.pdf', { type: 'application/pdf' })]); });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(result.current.editAttachments).toHaveLength(1);
+    act(() => result.current.openAttachment(result.current.editAttachments[0]));
+    expect(result.current.attachmentError).toBe('attachments.webUploadRetry');
+    let prepared: Attachment[] = [];
+    await act(async () => { prepared = await result.current.prepareAttachmentsForSave(); });
+    expect(prepared[0]).toMatchObject({ uri: '', cloudKey: expect.stringMatching(/^attachments\/.+\.pdf$/) });
+    result.current.retainWebAttachmentsBeforeStore(prepared);
+    act(() => result.current.resetAttachmentState([]));
+    expect(fetcher.mock.calls.map(([, init]) => init?.method)).toEqual(['PUT']);
+    fetcher.mockRestore();
+});
+
+it('preserves the draft after upload failure and permits explicit removal', async () => {
+    const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 503 }));
+    const { result } = renderHook(() => useTaskItemAttachments({ task, t }));
+    await act(async () => { await result.current.addDroppedFileAttachments([new File(['report'], 'report.pdf')]); });
+    const id = result.current.editAttachments[0].id;
+    await expect(result.current.prepareAttachmentsForSave()).rejects.toThrow();
+    expect(result.current.editAttachments[0]).toMatchObject({ id, uri: '' });
+    act(() => result.current.removeAttachment(id));
+    expect(await result.current.prepareAttachmentsForSave()).toEqual([expect.objectContaining({ id, deletedAt: expect.any(String) })]);
+    fetcher.mockRestore();
+});
+
+
 const makeAttachment = (title: string, mimeType?: string): Attachment => ({
     id: 'attachment-1',
     kind: 'file',
@@ -66,15 +99,15 @@ describe('useTaskItemAttachments in the web build', () => {
     beforeEach(() => {
         fetchWebCloudAttachmentBlobMock.mockReset();
         fetchWebCloudAttachmentTextMock.mockReset();
-        retainOpenedWebAttachmentUrlMock.mockReset();
+        openWebCloudAttachmentMock.mockReset();
         openAttachmentTargetMock.mockClear();
-        // jsdom has neither; the hook revokes the blob URLs it is handed.
+
         (URL as unknown as { revokeObjectURL: unknown }).revokeObjectURL = revokeObjectUrlMock;
         revokeObjectUrlMock.mockClear();
     });
 
-    it('opens a metadata-only attachment as a blob URL in a new tab', async () => {
-        fetchWebCloudAttachmentBlobMock.mockResolvedValue('blob:cloud-bytes');
+    it('opens a metadata-only attachment through the browser content policy', async () => {
+        openWebCloudAttachmentMock.mockResolvedValue(true);
         const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
         const { result } = renderHook(() => useTaskItemAttachments({ task, t }));
 
@@ -82,15 +115,15 @@ describe('useTaskItemAttachments in the web build', () => {
             result.current.openAttachment(makeAttachment('report.pdf'));
         });
 
-        await waitFor(() => expect(openSpy).toHaveBeenCalledWith('blob:cloud-bytes', '_blank'));
-        expect(retainOpenedWebAttachmentUrlMock).toHaveBeenCalledWith('blob:cloud-bytes');
+        await waitFor(() => expect(openWebCloudAttachmentMock).toHaveBeenCalledWith(makeAttachment('report.pdf')));
+        expect(openSpy).not.toHaveBeenCalled();
         expect(openAttachmentTargetMock).not.toHaveBeenCalled();
         expect(result.current.attachmentError).toBeNull();
         openSpy.mockRestore();
     });
 
     it('surfaces the unsupported message when the bytes cannot be fetched', async () => {
-        fetchWebCloudAttachmentBlobMock.mockResolvedValue(null);
+        openWebCloudAttachmentMock.mockResolvedValue(false);
         const openSpy = vi.spyOn(window, 'open').mockReturnValue(null);
         const { result } = renderHook(() => useTaskItemAttachments({ task, t }));
 
@@ -125,7 +158,7 @@ describe('useTaskItemAttachments in the web build', () => {
 
         await waitFor(() => expect(result.current.audioSource).toBe('blob:audio-bytes'));
 
-        // The hook owns the URL it was handed: closing the player revokes it.
+
         act(() => result.current.closeAudio());
         expect(revokeObjectUrlMock).toHaveBeenCalledWith('blob:audio-bytes');
     });

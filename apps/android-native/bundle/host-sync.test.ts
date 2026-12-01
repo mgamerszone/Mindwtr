@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createContext, runInContext } from 'node:vm';
+import { transform } from 'esbuild';
 import { afterEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import * as core from '@mindwtr/core';
 import {
@@ -15,13 +20,15 @@ import {
     resetForTests,
     setSha256HexProvider,
     setLogger,
+    consoleLogger,
     type AppData,
 } from '@mindwtr/core';
-import { createDeadlineFetch, createNativeSync } from './host-sync';
+import { createDeadlineFetch, createIosDirectoryFileSync, createNativeSync } from './host-sync';
+import { serveWebdav, webdavDocument } from '../scripts/webdav-harness.mjs';
 import type { NativeAttachmentBindings } from './host-attachments';
 import { createMemoryFileSystem, CACHE, DOCUMENTS, MANAGED } from '../../../packages/core/src/__fixtures__/mobile-attachment-fakes';
 
-// The native app's background sync binding (S4a): core's runner and schedule decision on the host's ports.
+
 const globals = globalThis as unknown as Record<string, unknown>;
 const realFetch = globalThis.fetch;
 const nativeGlobals = ['__mindwtrHostPlatform', '__mindwtrNative', '__mindwtrFileCall', '__mindwtrInstallerCall'];
@@ -48,7 +55,12 @@ const host = (stored: Record<string, string> = {}, refuseSchedule = false, getDa
             setSecret: async () => { calls.push('setSecret'); },
             deleteSecret: async () => { calls.push('deleteSecret'); },
         },
-        localData: () => ({ getData: getData ?? (async () => { throw new Error('no local data in this test'); }), saveData: async () => undefined }),
+        localData: () => ({
+            getData: getData ?? (async () => { throw new Error('no local data in this test'); }),
+            saveData: async () => undefined,
+            readTokenOf: () => undefined,
+            prepareSaveRows: function* () {                          },
+        }),
         networkState: () => { calls.push('networkState'); return { isConnected: true, isInternetReachable: true }; },
         appendLog: async (entry) => { calls.push('appendLog'); lines.push(entry.message); entries.push(entry); return null; },
         translate: (key) => key,
@@ -68,6 +80,7 @@ const host = (stored: Record<string, string> = {}, refuseSchedule = false, getDa
 
 it.each(['android', 'ios'] as const)('forwards the shared WebDAV setup failure receipt through the %s log binding', async (platform) => {
     resetForTests();
+    core.useTaskStore.setState({ _allTasks: [], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {} } as never);
     if (platform === 'ios') iosFiles();
     globals.__mindwtrHostPlatform = platform;
     const data: AppData = { tasks: [], projects: [], sections: [], areas: [], settings: {} };
@@ -117,7 +130,7 @@ it('records bounded iOS unlock only after the shared service confirms completion
         const provide = sync.settingsHost.encryption.transitions!.provide;
         sync.settingsHost.encryption.unlockOnly = true;
         for (outcome of ['wrong-passphrase', 'no-encrypted-remote', new Error('synthetic failure')] as const) {
-            try { await provide('synthetic secret'); } catch { /* Shared failure stays a failure. */ }
+            try { await provide('synthetic secret'); } catch {                                       }
             expect(entries.filter((entry) => entry.message === 'Native iOS encrypted unlock service completed')).toHaveLength(0);
         }
         outcome = 'ok';
@@ -159,6 +172,7 @@ it.each(['saved-webdav', 'saved-webdav-or-local'] as const)('records selected iO
     spyOn(core, 'createSyncEncryptionService').mockImplementation((options) => ({
         ...create(options),
         enableSyncEncryption: async () => { await held; },
+        upgradeSyncEncryption: async () => { await held; },
         changeSyncEncryptionPassphrase: async () => { await held; },
         disableSyncEncryption: async () => { await held; },
         abandonSyncEncryptionTransition: async () => 'enable' as const,
@@ -172,20 +186,22 @@ it.each(['saved-webdav', 'saved-webdav-or-local'] as const)('records selected iO
     bindings.appendLog = async (entry) => { entries.push(entry); return null; };
     const transitions = sync.settingsHost.encryption.transitions!;
     const pending = transitions.enable('synthetic secret', {});
+    const upgrading = transitions.upgrade('synthetic secret', {});
     const changing = transitions.change('synthetic current', 'synthetic next', {});
     const disabling = transitions.disable({});
     await Promise.resolve();
     expect(entries).toHaveLength(0);
     release();
-    await Promise.all([pending, changing, disabling]);
+    await Promise.all([pending, upgrading, changing, disabling]);
     expect(await transitions.abandon()).toBe('enable');
     expect(await transitions.recheck()).toBe('mixed');
-    expect(entries.map((entry) => entry.context)).toEqual(['enable', 'change', 'disable', 'abandon', 'recheck'].map((operation) => ({
+    expect(entries.map((entry) => entry.context)).toEqual(['enable', 'upgrade', 'change', 'disable', 'abandon', 'recheck'].map((operation) => ({
         releaseCheck: 'v1.3.5/ios-encryption-selected', operation, outcome: 'confirmed',
     })));
     expect(JSON.stringify(entries)).not.toContain('synthetic secret');
     bindings.appendLog = () => { throw new Error('synthetic diagnostic failure'); };
     await transitions.enable('synthetic secret', {});
+    await transitions.upgrade('synthetic secret', {});
     await transitions.change('synthetic current', 'synthetic next', {});
     await transitions.disable({});
     expect(await transitions.abandon()).toBe('enable');
@@ -226,7 +242,7 @@ it('binds the iOS encrypted-output capacity and preserves refusal if diagnostics
     }
     expect(capacities).toEqual([8 * 1024 * 1024, undefined]);
 });
-/** A server that refuses the password: a failure core does not retry, so a cycle fails at once. */
+
 const failingFetch = (async (input: RequestInfo | URL) => {
     fetches.push(String(input));
     return new Response('', { status: 401, statusText: 'Unauthorized' });
@@ -237,7 +253,7 @@ afterEach(() => {
     globalThis.fetch = realFetch;
     fetches.length = 0;
     delete globals.__mindwtrCryptoCall;
-    setLogger(null);
+    setLogger(consoleLogger);
     setSha256HexProvider(null);
     for (const name of nativeGlobals) {
         const original = originalGlobals.get(name);
@@ -246,7 +262,7 @@ afterEach(() => {
     }
 });
 
-/** The same file-call wire read by nativeFileChannels, over existing memory files. */
+
 const iosFiles = () => {
     setLogger(() => undefined);
     const memory = createMemoryFileSystem();
@@ -256,11 +272,12 @@ const iosFiles = () => {
         fileDirectories: () => JSON.stringify({ document: DOCUMENTS, cache: CACHE }),
         fileDeleteNow: () => { calls.push('deleteNow'); throw new Error('Unexpected raw delete'); },
     };
-    globals.__mindwtrFileCall = async (request: Record<string, unknown>) => {
+    globals.__mindwtrFileCall = async (request: Record<string, unknown>, bytes?: Uint8Array) => {
         const op = String(request.op);
         const uri = String(request.uri ?? '');
         calls.push(op);
         switch (op) {
+            case 'sha256': if (!bytes) throw new Error('Missing hash body'); return createHash('sha256').update(bytes).digest('hex');
             case 'getInfo': return memory.fs.getInfo(uri);
             case 'makeDirectory': return memory.fs.makeDirectory(uri);
             case 'readDirectory': return memory.fs.readDirectory(uri);
@@ -287,6 +304,7 @@ describe('explicit iOS foreground sync factory', () => {
             const options = captured.at(-1)![0];
             expect(options.maxCloudBufferedUploadBytes).toBe(platform === 'ios' ? 8 * 1024 * 1024 : undefined);
             expect(options.maxWebdavBufferedUploadBytes).toBe(platform === 'ios' ? 8 * 1024 * 1024 : undefined);
+            expect(options.boundedWebdavResponses).toBe(true);
         }
         expect(captured).toHaveLength(2);
     });
@@ -402,6 +420,8 @@ describe('iOS self-hosted foreground admission', () => {
     const data = (): AppData => ({ tasks: [], projects: [], sections: [], areas: [], settings: {} });
     const configured = async (extra: Record<string, string> = {}, local = data()) => {
         resetForTests(); iosFiles();
+
+        core.useTaskStore.setState({ _allTasks: [], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {} } as never);
         const fixture = host({ [SYNC_BACKEND_KEY]: 'cloud', [CLOUD_URL_KEY]: endpoint, ...extra }, false,
             async () => structuredClone(local), async () => false);
         fixture.sync.settingsHost.encryption.mode = 'saved-webdav-or-local';
@@ -619,6 +639,395 @@ describe('event-owned iOS stored/resume pacing', () => {
         })) as typeof fetch;
     };
     afterEach(() => resetForTests());
+
+    it('runs iCloud startup and resume through the shared automatic controller like RN', async () => {
+        resetForTests();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        iosFiles();
+        const calls: string[] = [];
+        let account: 'available' | 'noAccount' = 'available';
+        const port = {
+            isAvailable: () => true,
+            getAccountStatus: async () => account,
+            ensureReady: async () => { calls.push('ensureReady'); if (account !== 'available') throw new Error('Native CloudKit account is unavailable'); },
+            read: async () => { calls.push('read'); return null; },
+            write: async () => { calls.push('write'); },
+            assets: { saveAttachmentAsset: async () => {}, fetchAttachmentAsset: async () => { throw new Error('no asset'); },
+                deleteAttachmentAssets: async () => {}, isAttachmentNotFoundError: () => false },
+        };
+        const fixture = host({ [SYNC_BACKEND_KEY]: 'cloudkit' }, false, async () => data(), async () => false);
+        const sync = createNativeSync({ ...fixture.bindings, cloudKit: port });
+
+        expect(await sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        expect(calls).toContain('ensureReady');
+        expect(calls).toContain('read');
+        expect(sync.state().cycles).toBe(1);
+        now += 1_000;
+        expect(await sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: true });
+        expect(sync.state().cycles).toBe(1);
+        now += 60_000;
+        account = 'noAccount';
+        calls.length = 0;
+        expect(await sync.performStoredAutomaticSync('resume')).toEqual({ success: false, skipped: false });
+        expect(calls).toEqual(['ensureReady']);
+        expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('cloudkit');
+        expect(fixture.schedules).toEqual([]);
+    });
+
+    it('runs a CloudKit push sync at once like RN\'s cloudkit trigger, and skips it for any other provider', async () => {
+        resetForTests();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        iosFiles();
+        const calls: string[] = [];
+        const port = {
+            isAvailable: () => true,
+            getAccountStatus: async () => 'available' as const,
+            ensureReady: async () => { calls.push('ensureReady'); },
+            read: async () => { calls.push('read'); return null; },
+            write: async () => { calls.push('write'); },
+            assets: { saveAttachmentAsset: async () => {}, fetchAttachmentAsset: async () => { throw new Error('no asset'); },
+                deleteAttachmentAssets: async () => {}, isAttachmentNotFoundError: () => false },
+        };
+        const fixture = host({ [SYNC_BACKEND_KEY]: 'cloudkit' }, false, async () => data(), async () => false);
+        const sync = createNativeSync({ ...fixture.bindings, cloudKit: port });
+        expect(await sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        now += 1_000;
+        expect(await sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: true });
+        calls.length = 0;
+        expect(await sync.performStoredAutomaticSync('push')).toEqual({ success: true, skipped: false });
+        expect(calls).toContain('read');
+        expect(sync.state().cycles).toBe(2);
+
+        resetForTests(); serve();
+        const webdav = configured();
+        expect(await webdav.sync.performStoredAutomaticSync('push')).toEqual({ success: true, skipped: true });
+        expect(webdav.sync.state().cycles).toBe(0);
+    });
+
+    it('reports an unsynced local edit and syncs it when the app leaves like RN', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const edit = () => core.useTaskStore.setState((state) => ({
+            _allTasks: [...state._allTasks, { id: `local-${now}`, title: 'Synthetic', status: 'inbox', tags: [], contexts: [],
+                createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() }],
+            lastDataChangeAt: core.getNextDataChangeAt(state.lastDataChangeAt, now) }) as never);
+        const fixture = configured();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+        now += 1_000;
+        edit();
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: true });
+        expect(await fixture.sync.performStoredAutomaticSync('leave')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+        expect(fixture.schedules).toEqual([]);
+    });
+
+    it('keeps an edit made while a successful cycle finishes pending, because the cycle never read it', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const edit = () => core.useTaskStore.setState((state) => ({
+            _allTasks: [...state._allTasks, { id: `finalize-${now}`, title: 'Synthetic', status: 'inbox', tags: [], contexts: [],
+                createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() }],
+            lastDataChangeAt: core.getNextDataChangeAt(state.lastDataChangeAt, now) }) as never);
+        const fixture = configured();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        now += 1_000;
+        edit();
+        let lateEdits = 0;
+        const fetchData = core.useTaskStore.getState().fetchData;
+        core.useTaskStore.setState({ fetchData: async (options?: Parameters<typeof fetchData>[0]) => {
+            await fetchData(options);
+            if (!options?.preloadedData || lateEdits > 0) return;
+            lateEdits += 1;
+            now += 1;
+            edit();
+        } } as never);
+        try {
+            expect(await fixture.sync.performStoredAutomaticSync('leave')).toEqual({ success: true, skipped: false });
+        } finally {
+            core.useTaskStore.setState({ fetchData } as never);
+        }
+        expect(lateEdits).toBe(1);
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: true });
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: expect.any(Number) });
+        now += 60_000;
+        expect(await fixture.sync.performStoredAutomaticSync('change')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+    });
+
+    it('keeps an edit made while an unchanged cycle records its status pending', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const fixture = configured();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        now += 10 * 60_000;
+        expect(await fixture.sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: true });
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+        let lateEdits = 0;
+        const unsubscribe = core.useTaskStore.subscribe((state, previous) => {
+            if (lateEdits > 0 || state.settings?.lastSyncAt === previous.settings?.lastSyncAt) return;
+            lateEdits += 1;
+            core.useTaskStore.setState((current) => ({
+                lastDataChangeAt: core.getNextDataChangeAt(current.lastDataChangeAt, now) }) as never);
+        });
+        now += 10 * 60_000;
+        try {
+            expect(await fixture.sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: true });
+        } finally {
+            unsubscribe();
+        }
+        expect(lateEdits).toBe(1);
+        expect(fixture.sync.state().cycles).toBe(3);
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: true });
+    });
+
+    it('ends back-to-back cycles with no edit at no pending change, though each cycle\'s store refresh applies load migrations and moves its own change time', async () => {
+        resetForTests();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        let remoteTasks: AppData['tasks'] = [];
+        globalThis.fetch = (async () => new Response(JSON.stringify({ ...data(), tasks: remoteTasks }), {
+            status: 200, headers: { ETag: `"remote-${remoteTasks.length}"` },
+        })) as typeof fetch;
+        const fixture = configured();
+        const changeTimes = [core.useTaskStore.getState().lastDataChangeAt];
+        const advanced: number[][] = [];
+        const fetchData = core.useTaskStore.getState().fetchData;
+        core.useTaskStore.setState({ fetchData: (options?: Parameters<typeof fetchData>[0]) => fetchData(options?.preloadedData
+            ? { ...options, onDataChangeAdvanced: (previousChangeAt: number, nextChangeAt: number) => {
+                advanced.push([previousChangeAt, nextChangeAt]);
+                options.onDataChangeAdvanced?.(previousChangeAt, nextChangeAt);
+            } }
+            : options) } as never);
+        for (const reason of ['startup', 'resume', 'resume'] as const) {
+            now += 10 * 60_000;
+            const at = new Date(now).toISOString();
+            remoteTasks = [...remoteTasks, { id: `remote-${now}`, title: 'Synthetic', status: 'inbox', tags: [], contexts: [],
+                createdAt: at, updatedAt: at, rev: 1, revBy: 'other-device' } as AppData['tasks'][number]];
+            expect(await fixture.sync.performStoredAutomaticSync(reason)).toEqual({ success: true, skipped: false });
+            changeTimes.push(core.useTaskStore.getState().lastDataChangeAt);
+            expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+            expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+        }
+        core.useTaskStore.setState({ fetchData } as never);
+        expect(fixture.sync.state().cycles).toBe(3);
+        expect(new Set(changeTimes).size).toBe(changeTimes.length);
+        expect(advanced).toEqual(changeTimes.slice(1).map((next, index) => [changeTimes[index], next]));
+    });
+
+    it('keeps an edit to an existing task on screen and pending when it lands in the lock check before the store refresh, which then skips the refresh', async () => {
+        resetForTests();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        let remoteTasks: AppData['tasks'] = [];
+        const addRemoteTask = () => {
+            const at = new Date(now).toISOString();
+            remoteTasks = [...remoteTasks, { id: `refresh-remote-${now}`, title: 'Synthetic', status: 'inbox', tags: [], contexts: [],
+                createdAt: at, updatedAt: at, rev: 1, revBy: 'other-device' } as AppData['tasks'][number]];
+        };
+        globalThis.fetch = (async () => new Response(JSON.stringify({ ...data(), tasks: remoteTasks }), {
+            status: 200, headers: { ETag: `"remote-${remoteTasks.length}"` },
+        })) as typeof fetch;
+        let inLockCheck: (() => Promise<void>) | null = null;
+        const create = core.createMobileSyncService;
+        spyOn(core, 'createMobileSyncService').mockImplementation((options) => create({
+            ...options,
+            ensureWebdavCapabilityProof: async () => 'strong-etag' as never,
+            core: {
+                ...options.core,
+                createWebdavSyncRemoteMutationFencePort: () => ({}) as never,
+                acquireSyncRemoteMutationFence: async () => ({
+                    assertHeld: async () => { await inLockCheck?.(); },
+                    renew: async () => undefined, release: async () => undefined,
+                }) as never,
+            },
+        }));
+        const fixture = configured();
+        addRemoteTask();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        const existingId = remoteTasks[0].id;
+        expect(core.useTaskStore.getState()._allTasks.some((task) => task.id === existingId)).toBe(true);
+        now += 10 * 60_000;
+        addRemoteTask();
+        let editedAt: number | null = null;
+        inLockCheck = async () => {
+            if (editedAt !== null || fixture.entries.filter((entry) => entry.message === 'Sync step').at(-1)?.context?.step !== 'refresh') return;
+            now += 1;
+            await core.useTaskStore.getState().updateTask(existingId, { title: 'Edited before the refresh' });
+            editedAt = core.useTaskStore.getState().lastDataChangeAt;
+        };
+        const refreshes: unknown[] = [];
+        const fetchData = core.useTaskStore.getState().fetchData;
+        core.useTaskStore.setState({ fetchData: (options?: Parameters<typeof fetchData>[0]) => {
+            if (options?.preloadedData) refreshes.push(options);
+            return fetchData(options);
+        } } as never);
+        try {
+            expect(await fixture.sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: false });
+        } finally {
+            core.useTaskStore.setState({ fetchData } as never);
+        }
+        expect(editedAt).not.toBeNull();
+        expect(refreshes).toEqual([]);
+        expect(core.useTaskStore.getState().lastDataChangeAt).toBe(editedAt);
+        expect(core.useTaskStore.getState()._tasksById.get(existingId)?.title).toBe('Edited before the refresh');
+        expect(core.useTaskStore.getState()._allTasks.some((task) => task.id === remoteTasks[1].id)).toBe(true);
+        expect(fixture.entries.find((entry) => entry.message === 'Sync store refresh kept an edit made after the last snapshot check')?.context)
+            .toMatchObject({ releaseCheck: 'v1.3.9/sync-finalize-revert', outcome: 'kept-edit' });
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: true });
+    });
+
+    it('schedules a local change sync with the RN debounce and shared pacing, never for its own writes', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const edit = () => core.useTaskStore.setState((state) => ({
+            _allTasks: [...state._allTasks, { id: `local-${now}`, title: 'Synthetic', status: 'inbox', tags: [], contexts: [],
+                createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString() }],
+            lastDataChangeAt: core.getNextDataChangeAt(state.lastDataChangeAt, now) }) as never);
+        const fixture = configured();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+        now += 10_000;
+        edit();
+        expect(fixture.sync.syncChangeSchedule(false)).toEqual({ delayMs: null });
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+        edit();
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 2_000 });
+        now += 1_000;
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 1_000 });
+        edit();
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 5_000 });
+        now += 5_000;
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 0 });
+        expect(await fixture.sync.performStoredAutomaticSync('change')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+
+        now += 1_000;
+        edit();
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 4_000 });
+        expect(await fixture.sync.performStoredAutomaticSync('change')).toEqual({ success: true, skipped: true });
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 5_000 });
+        now += 5_000;
+        expect(await fixture.sync.performStoredAutomaticSync('change')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.state().cycles).toBe(3);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+        expect(fixture.schedules).toEqual([]);
+    });
+
+    it('schedules one sync for a deferred remote write once its retry time arrives, and none while sync is off', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const fixture = configured();
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        const deferUntil = (at: number) => core.useTaskStore.setState((state) => ({
+            settings: { ...state.settings, pendingRemoteWriteRetryAt: new Date(at).toISOString() } }) as never);
+        deferUntil(now + 20_000);
+        expect(fixture.sync.syncChangeObservation()).toEqual({ pending: false });
+        expect(fixture.sync.syncChangeSchedule(false)).toEqual({ delayMs: null });
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 21_000 });
+        deferUntil(now + 60_000);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 61_000 });
+        const retryAt = now + 60_000;
+        now += 61_000;
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 0 });
+        expect(await fixture.sync.performStoredAutomaticSync('change')).toMatchObject({ success: true });
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect(fixture.entries.find((entry) => entry.message === 'Native iOS sync retried a deferred remote write')?.context)
+            .toMatchObject({ releaseCheck: 'v1.3.9/deferred-write-retry', outcome: 'ran' });
+        deferUntil(retryAt);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: null });
+        deferUntil(now + 10_000);
+        expect(fixture.sync.syncChangeSchedule(true)).toEqual({ delayMs: 11_000 });
+    });
+
+    it('reports the Menu tab sync badge from the stored sync, an unsynced edit and a failed sync like RN', async () => {
+        resetForTests(); serve();
+        let now = 100_000;
+        spyOn(Date, 'now').mockImplementation(() => now);
+        const fixture = configured();
+        expect(fixture.sync.badgeView()).toEqual({ state: 'hidden', color: null, accessibilityLabel: null, icon: null });
+        expect(await fixture.sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        expect(fixture.sync.badgeView()).toEqual({ state: 'healthy', color: '#22C55E', accessibilityLabel: 'settings.syncBadgeHealthy', icon: null });
+        now += 1_000;
+        core.useTaskStore.setState((state) => ({ lastDataChangeAt: core.getNextDataChangeAt(state.lastDataChangeAt, now) }) as never);
+        expect(fixture.sync.badgeView()).toMatchObject({ state: 'syncing', accessibilityLabel: 'settings.syncBadgeSyncing' });
+        globalThis.fetch = (async () => new Response('denied', { status: 403 })) as typeof fetch;
+        now += 60_000;
+        expect(await fixture.sync.performStoredManualSync()).toMatchObject({ success: false });
+        expect(fixture.sync.badgeView()).toEqual({ state: 'attention', color: '#EF4444', accessibilityLabel: 'settings.syncBadgeWarning', icon: null });
+    });
+
+    const silentServer = () => {
+        const requests: string[] = [];
+        globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+            requests.push(String(input));
+            const signal = init?.signal;
+            if (signal?.aborted) { reject(signal.reason); return; }
+            signal?.addEventListener('abort', () => reject(signal.reason ?? Object.assign(new Error('aborted'), { name: 'AbortError' })));
+        })) as typeof fetch;
+        return requests;
+    };
+
+    for (const reason of ['startup', 'resume'] as const) {
+        it(`stops an automatic ${reason} WebDAV sync whose server never answers, reports it and logs it once`, async () => {
+            resetForTests();
+            const requests = silentServer();
+            const fixture = configured();
+            fixture.bindings.serverAnswerWindowMs = 50;
+            const sync = createNativeSync(fixture.bindings);
+            const forced: { message: string; context?: Record<string, unknown>; force?: boolean }[] = [];
+            fixture.bindings.appendLog = async (entry, force) => { forced.push({ message: entry.message, context: entry.context, force }); return null; };
+            const startedAt = performance.now();
+            if (reason === 'resume') spyOn(Date, 'now').mockReturnValue(10_000_000);
+            expect(await sync.performStoredAutomaticSync(reason)).toEqual({ success: false, skipped: false });
+            expect(performance.now() - startedAt).toBeLessThan(10_000);
+            expect(requests.length).toBeGreaterThan(0);
+            expect(core.useTaskStore.getState().settings.lastSyncStatus).toBe('error');
+            const unanswered = forced.filter(({ context }) => context?.releaseCheck === 'v1.3.9/ios-sync-unanswered');
+            expect(unanswered).toEqual([{ message: 'Native iOS automatic sync stopped because the server did not answer', force: true,
+                context: { releaseCheck: 'v1.3.9/ios-sync-unanswered', operation: reason, windowMs: '50' } }]);
+        }, 30_000);
+    }
+
+    it('keeps a slow automatic sync running once the server has answered', async () => {
+        resetForTests();
+        let answered = 0;
+        globalThis.fetch = (async () => {
+            answered += 1;
+            if (answered > 1) await new Promise((resolve) => setTimeout(resolve, 120));
+            return new Response(JSON.stringify(data()), { status: 200, headers: { ETag: '"fixture-data"' } });
+        }) as typeof fetch;
+        const fixture = configured();
+        fixture.bindings.serverAnswerWindowMs = 50;
+        const sync = createNativeSync(fixture.bindings);
+        expect(await sync.performStoredAutomaticSync('startup')).toEqual({ success: true, skipped: false });
+        expect(answered).toBeGreaterThan(1);
+        expect(fixture.lines).not.toContain('Native iOS automatic sync stopped because the server did not answer');
+    });
+
+    it('runs an explicit stored pull despite automatic resume pacing and preserves configuration', async () => {
+        resetForTests(); serve();
+        spyOn(Date, 'now').mockReturnValue(100_000);
+        const fixture = configured();
+        await fixture.sync.performStoredAutomaticSync('startup');
+        const before = [fixture.kv.get(SYNC_BACKEND_KEY), fixture.kv.get(WEBDAV_URL_KEY)];
+        expect(await fixture.sync.performStoredAutomaticSync('resume')).toEqual({ success: true, skipped: true });
+        expect(await fixture.sync.performStoredManualSync()).toMatchObject({ success: true });
+        expect(fixture.sync.state().cycles).toBe(2);
+        expect([fixture.kv.get(SYNC_BACKEND_KEY), fixture.kv.get(WEBDAV_URL_KEY)]).toEqual(before);
+        expect(fixture.schedules).toEqual([]);
+    });
 
     it('seeds resume pacing from cold completion and uses the strict shared 30-second boundary', async () => {
         resetForTests(); serve();
@@ -857,6 +1266,28 @@ describe('invocation-owned iOS service settlement', () => {
     }
 });
 
+
+describe('pull down to sync', () => {
+    it('asks for setup while sync is off, runs no cycle, and logs the outcome', async () => {
+        const fixture = host();
+        expect(await fixture.sync.pullSync()).toEqual({ indicator: 'error', toast: {
+            title: 'Notice', message: 'Please set up sync first', tone: 'warning', durationMs: 3600,
+        } });
+        expect(fixture.sync.state().cycles).toBe(0);
+        expect(fixture.entries.filter((entry) => entry.context?.releaseCheck === 'v1.3.8/native-pull-sync').map((entry) => entry.context))
+            .toEqual([{ releaseCheck: 'v1.3.8/native-pull-sync', outcome: 'error', toast: 'yes' }]);
+    });
+
+    it('runs one manual cycle on a configured backend, and a failed one ends on the error flash', async () => {
+        globalThis.fetch = (async () => new Response('', { status: 404 })) as typeof fetch;
+        const fixture = host({ [SYNC_BACKEND_KEY]: 'webdav', [WEBDAV_URL_KEY]: 'https://dav.example.com' }, false, async () => {
+            throw new Error('ordinary local read failure');
+        });
+        expect(await fixture.sync.pullSync()).toMatchObject({ indicator: 'error', toast: { title: 'Sync failed', tone: 'error' } });
+        expect(fixture.sync.state().cycles).toBe(1);
+    });
+});
+
 describe('native background sync binding', () => {
     it('manual sync preserves fatal cleanup identity without a cycle increment or any post-fatal host work', async () => {
         globalThis.fetch = (async () => new Response('', { status: 404 })) as typeof fetch;
@@ -922,8 +1353,8 @@ describe('native background sync binding', () => {
                 }
                 return value;
             };
-            // Successful verification's finally refresh uses this same path; an Off
-            // cycle admits it here without a second synthetic remote-write fixture.
+
+
             expect(await fixture.sync.settingsHost.performSync(undefined, { manual: true, configOverride: { backend: 'off' } })).toMatchObject({ success: true });
             const reconcile = fixture.sync.settingsHost.reconcileBackgroundSync().catch((error: unknown) => error);
             await entered;
@@ -986,8 +1417,7 @@ describe('native background sync binding', () => {
         expect(file.schedules).toEqual([false]);
     });
 
-    // Review S4a 4: the schedule is reported only once WorkManager stored it; a refusal reaches the caller (and is retried at the
-    // next start, resume or leave, which reconcile again).
+
     it('reports the job scheduled only once the host stored it; a refusal fails the reconcile', async () => {
         const { sync, traces } = host({ [SYNC_BACKEND_KEY]: 'webdav', [WEBDAV_URL_KEY]: 'http://127.0.0.1:1/dav' }, true);
         await expect(sync.settingsHost.reconcileBackgroundSync()).rejects.toThrow('WorkManager did not store the work');
@@ -1033,8 +1463,7 @@ describe('native background sync binding', () => {
         expect(fetches).toEqual(['http://a/1', 'http://a/3']);
     });
 
-    // About 35 s: the aborted cycle's WebDAV read retries (core's backoff) before it ends; none of them is sent (the signal is
-    // aborted, so the host's fetch refuses each before it starts).
+
     it('a run abandoned at its deadline ends its cycle with no follow-up: the job, not a timer, retries it (review S4a 1)', async () => {
         const sent: string[] = [];
         globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_, reject) => {
@@ -1055,4 +1484,462 @@ describe('native background sync binding', () => {
         expect(lines).not.toContain('Sync follow-up scheduled');
         expect(sent).toHaveLength(1);
     }, 60_000);
+});
+
+it.each(['android', 'ios'] as const)('binds a complete CloudKit port only to an explicit iOS invocation on %s', async (platform) => {
+    if (platform === 'ios') iosFiles();
+    globals.__mindwtrHostPlatform = platform;
+    const fixture = host({}, false, undefined, async () => false);
+    const port = {
+        isAvailable: () => true,
+        getAccountStatus: async () => 'available' as const,
+        ensureReady: async () => {}, read: async () => null, write: async () => {},
+        assets: { saveAttachmentAsset: async () => {}, fetchAttachmentAsset: async () => { throw new Error('no asset'); },
+            deleteAttachmentAssets: async () => {}, isAttachmentNotFoundError: () => false },
+    };
+    const create = core.createMobileSyncService;
+    let serviceHost: Parameters<typeof core.createMobileSyncService>[0] | undefined;
+    spyOn(core, 'createMobileSyncService').mockImplementation((options) => {
+        serviceHost = options; return create(options);
+    });
+    const sync = createNativeSync({ ...fixture.bindings, cloudKit: port });
+    if (platform === 'ios') {
+        expect(serviceHost!.cloudKit?.read).toBe(port.read);
+        expect(typeof serviceHost!.cloudKit?.syncAttachments).toBe('function');
+    } else expect(serviceHost!.cloudKit).toBeUndefined();
+    expect(sync.settingsHost.platform.cloudKitAvailable).toBe(platform === 'ios');
+    expect(await sync.settingsHost.cloudKit?.getAccountStatus()).toBe(platform === 'ios' ? 'available' : undefined);
+    expect(fixture.sync.settingsHost.platform.cloudKitAvailable).toBe(false);
+});
+
+it.each(['android', 'ios'] as const)('binds sliceYield on %s only when the host is Android, with the token ports', async (platform) => {
+    if (platform === 'ios') iosFiles();
+    globals.__mindwtrHostPlatform = platform;
+    const create = core.createMobileSyncService;
+    let serviceHost: Parameters<typeof core.createMobileSyncService>[0] | undefined;
+    spyOn(core, 'createMobileSyncService').mockImplementation((options) => {
+        serviceHost = options;
+        return create(options);
+    });
+    host({}, false, undefined, async () => false);
+    expect(serviceHost).toBeDefined();
+    expect(typeof serviceHost!.sliceYield).toBe(platform === 'android' ? 'function' : 'undefined');
+    expect(typeof serviceHost!.localData.readTokenOf).toBe('function');
+    expect(typeof serviceHost!.localData.prepareSave).toBe('function');
+    if (platform === 'android') {
+
+        let resumed = false;
+        const slice = serviceHost!.sliceYield!().then(() => { resumed = true; });
+        await Promise.resolve();
+        expect(resumed).toBe(false);
+        await slice;
+        expect(resumed).toBe(true);
+    }
+});
+
+
+describe('leaving the app during a sync', () => {
+    const waitFor = async (what: string, holds: () => boolean, ms = 20_000) => {
+        for (const deadline = Date.now() + ms; !holds(); await new Promise((done) => setTimeout(done, 50))) {
+            if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+        }
+    };
+
+    it('aborts a write in flight, then publishes the library and leaves no fence', async () => {
+        resetForTests();
+
+        setLogger(() => undefined);
+        globals.__mindwtrHostPlatform = 'android';
+        globalThis.fetch = realFetch;
+        const dav = await serveWebdav({ port: 18_796, username: 'alice', password: 'secret' });
+        const folder = `/dav/leave-${Date.now()}`;
+        const url = `http://127.0.0.1:18796${folder}/data.json`;
+        const task = { id: 't-leave', title: 'Kept through a leave', status: 'inbox', createdAt: '2026-10-25T00:00:00.000Z',
+            updatedAt: '2026-10-25T00:00:00.000Z' };
+        let data: AppData = { tasks: [task as AppData['tasks'][number]], projects: [], sections: [], areas: [], settings: {} };
+        core.setStorageAdapter({ getData: async () => structuredClone(data), saveData: async (next) => { data = structuredClone(next); } });
+        const fixture = host({ [SYNC_BACKEND_KEY]: 'webdav', [WEBDAV_URL_KEY]: url, '@mindwtr_webdav_username': 'alice' }, false,
+            async () => structuredClone(data));
+        fixture.bindings.secrets.getSecret = async (key) => (key.includes('webdav_password') ? 'secret' : null);
+
+        fixture.bindings.localData = () => ({
+            getData: async () => structuredClone(data),
+            saveData: async (next: AppData) => { data = structuredClone(next); },
+            readTokenOf: () => ({ epoch: 0, generation: 0 }),
+            prepareSaveRows: function* () {                          },
+        }) as unknown as ReturnType<typeof fixture.bindings.localData>;
+        let release!: () => void;
+        dav.state.holdWrites = new Promise<void>((done) => { release = done; });
+        const fences = () => [...dav.state.files.keys()].filter((path) => path.startsWith(`${folder}/`) && path.includes('fence'));
+        try {
+            await core.useTaskStore.getState().fetchData();
+            fixture.sync.start('active');
+            await waitFor('the cycle\'s write of the sync document', () => dav.state.heldAt.length > 0);
+
+            fixture.sync.appState('background');
+            release();
+            dav.state.holdWrites = null;
+            await waitFor('the library in the folder', () => webdavDocument(dav, folder)?.tasks?.some((row: { id: string }) => row.id === 't-leave') === true, 60_000);
+            await waitFor('the fence released', () => fences().length === 0, 20_000);
+
+            const document = webdavDocument(dav, folder);
+
+            expect(document.tasks.map((row: { id: string }) => row.id)).toContain('t-leave');
+            expect(data.tasks.map((row) => row.id)).toContain('t-leave');
+            fixture.sync.appState('active');
+        } finally {
+            release?.();
+            dav.state.holdWrites = null;
+            await dav.close();
+            resetForTests();
+        }
+    }, 90_000);
+});
+
+
+describe('a keystore error, then a restart', () => {
+    it('fails the sync without deleting anything, and the restarted app syncs with the same secret', async () => {
+        resetForTests();
+        setLogger(() => undefined);
+        globals.__mindwtrHostPlatform = 'android';
+        globalThis.fetch = realFetch;
+        const dav = await serveWebdav({ port: 18_797, username: 'alice', password: 'secret' });
+        const folder = `/dav/keystore-${Date.now()}`;
+        const stored = { [SYNC_BACKEND_KEY]: 'webdav', [WEBDAV_URL_KEY]: `http://127.0.0.1:18797${folder}/data.json`, '@mindwtr_webdav_username': 'alice' };
+        const task = { id: 't-keystore', title: 'Kept through a keystore error', status: 'inbox', createdAt: '2026-10-25T00:00:00.000Z',
+            updatedAt: '2026-10-25T00:00:00.000Z' };
+        let data: AppData = { tasks: [task as AppData['tasks'][number]], projects: [], sections: [], areas: [], settings: {} };
+        core.setStorageAdapter({ getData: async () => structuredClone(data), saveData: async (next) => { data = structuredClone(next); } });
+        const secrets = new Map([['mindwtr_webdav_password', 'secret']]);
+        const deleted: string[] = [];
+        const boot = (keystoreFails: boolean) => {
+            const fixture = host(stored, false, async () => structuredClone(data));
+            fixture.bindings.localData = () => ({
+                getData: async () => structuredClone(data),
+                saveData: async (next: AppData) => { data = structuredClone(next); },
+                readTokenOf: () => ({ epoch: 0, generation: 0 }),
+                prepareSaveRows: function* () {                          },
+            }) as unknown as ReturnType<typeof fixture.bindings.localData>;
+            fixture.bindings.secrets = {
+                getSecret: async (key) => {
+                    if (keystoreFails) throw new Error('android.security.KeyStoreException: Keystore operation failed');
+                    return [...secrets].find(([name]) => key.includes(name) || name.includes(key))?.[1] ?? null;
+                },
+                setSecret: async (key, value) => { secrets.set(key, value); },
+                deleteSecret: async (key) => { deleted.push(key); secrets.delete(key); },
+            };
+            return fixture;
+        };
+        try {
+            await core.useTaskStore.getState().fetchData();
+            const failing = boot(true);
+            const failed = await failing.sync.settingsHost.performSync(undefined, { manual: true }).catch((error: unknown) => ({ success: false, error }));
+            expect(failed).toMatchObject({ success: false });
+            expect(deleted).toEqual([]);
+            expect(secrets.get('mindwtr_webdav_password')).toBe('secret');
+            expect(Object.fromEntries([...failing.kv].filter(([key]) => key in stored))).toEqual(stored);
+            expect(webdavDocument(dav, folder)).toBeNull();
+
+
+            const restarted = boot(false);
+            for (const [key, value] of failing.kv) restarted.kv.set(key, value);
+            expect(await restarted.sync.settingsHost.performSync(undefined, { manual: true })).toMatchObject({ success: true });
+
+            expect(webdavDocument(dav, folder)).not.toBeNull();
+            expect(deleted).toEqual([]);
+        } finally {
+            await dav.close();
+            resetForTests();
+        }
+    }, 60_000);
+});
+
+
+describe('the store content a finished cycle reports', () => {
+    const AT = '2026-01-01T00:00:00.000Z';
+    const task = { id: 't1', title: 'Task', status: 'inbox', tags: [], contexts: [], createdAt: AT, updatedAt: AT, rev: 1 };
+    const start = () => {
+        resetForTests();
+        globals.__mindwtrHostPlatform = 'android';
+        core.useTaskStore.setState({ _allTasks: [task], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {} } as never);
+        return host({ [SYNC_BACKEND_KEY]: 'off' }, false, undefined, async () => false).sync;
+    };
+
+    const moved = async (sync: ReturnType<typeof start>, write?: () => void) => {
+        const before = sync.state();
+        const running = sync.settingsHost.performSync(undefined, { manual: true });
+        write?.();
+        await running;
+        const after = sync.state();
+        expect(after.cycles).toBe(before.cycles + 1);
+        return after.contentRevision !== before.contentRevision;
+    };
+    afterEach(() => resetForTests());
+
+    it('keeps it for a cycle that wrote nothing', async () => {
+        expect(await moved(start())).toBe(false);
+    });
+    it('moves it for a merge that brought a task', async () => {
+        expect(await moved(start(), () => core.useTaskStore.setState((state) => ({ _allTasks: [...state._allTasks, { ...task, id: 't2' }] }) as never))).toBe(true);
+    });
+    it('moves it for a settings-only write (a sync status or error)', async () => {
+        expect(await moved(start(), () => core.useTaskStore.setState({ settings: { lastSyncStatus: 'error', lastSyncError: 'offline' } } as never))).toBe(true);
+    });
+    it("moves it for an attachment's local state with no revision change", async () => {
+        expect(await moved(start(), () => core.useTaskStore.setState((state) => ({ _allTasks: state._allTasks.map((row) => ({ ...row,
+            attachments: [{ id: 'a', kind: 'file', title: 'a.pdf', uri: 'file:///a.pdf', localStatus: 'available', createdAt: AT, updatedAt: AT }] })) }) as never))).toBe(true);
+    });
+});
+
+
+it('requires an exact injected File path while default and saved File admission stay closed', async () => {
+    resetForTests(); iosFiles();
+    const data: AppData = { tasks: [], projects: [], sections: [], areas: [], settings: {} };
+    core.setStorageAdapter({ getData: async () => structuredClone(data), saveData: async () => undefined });
+    const fixture = host({ [SYNC_BACKEND_KEY]: 'file' }, false, async () => structuredClone(data), async () => false);
+    const path = 'file:///app/Sync%20%E8%B3%87%E6%96%99/data.json';
+    let admitted = 0;
+    const port: core.MobileSyncFileSyncPort<import('./host-file-sync').NativeFileSyncLease> = {
+        acquireLease: async () => { admitted += 1; throw new Error('Reached actual service lease seam'); },
+        revalidateLease: async () => {}, releaseLease: async () => {},
+        readVersioned: async () => { throw new Error('No owner'); }, write: async () => { throw new Error('No owner'); },
+        resolveUri: async () => { throw new Error('No owner'); }, isBookmarksAvailable: () => false, resolveBookmark: async () => null,
+    };
+    await expect(fixture.sync.settingsHost.performSync(undefined, { manual: true })).rejects.toThrow('not available');
+    const explicit = createNativeSync({ ...fixture.bindings, fileSync: { canonicalPath: path, port } });
+    await expect(explicit.settingsHost.performSync(undefined, { manual: true, configOverride: { backend: 'file', syncPath: path + '.other' } })).rejects.toThrow('not available');
+    expect(admitted).toBe(0);
+    const result = await explicit.settingsHost.performSync(undefined, { manual: true, configOverride: { backend: 'file', syncPath: path } });
+    expect(result.success).toBe(false); expect(admitted).toBe(1);
+    expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('file'); expect(fixture.kv.has('@mindwtr_sync_path')).toBe(false);
+});
+
+
+it('runs picked activation through two fresh real shared File cycles, then one saved manual cycle', async () => {
+    resetForTests(); iosFiles();
+    const data: AppData = { tasks: [], projects: [], sections: [], areas: [], settings: {} };
+    core.setStorageAdapter({ getData: async () => structuredClone(data), saveData: async () => undefined });
+    const fixture = host({ [SYNC_BACKEND_KEY]: 'off' }, false, async () => structuredClone(data), async () => false);
+    const root = 'file:///app/selected/', path = root + 'data.json', bookmark = 'b3JpZ2luYWw=';
+    core.useTaskStore.setState({ _allTasks: [], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {}, error: null, persistenceFailure: null, isLoading: false, editLockCount: 0, lastDataChangeAt: 0 } as never);
+    await core.useTaskStore.getState().fetchData({ throwOnError: true });
+    await core.flushPendingSave();
+    const files = new Map<string, Uint8Array>(), phases: string[] = [], requests: string[] = [];
+    let turn = 0, active: string | null = null, opens = 0;
+    const control = (text: string) => {
+        const request = JSON.parse(text);
+        if (request.phase === 'begin') {
+            expect(active).toBeNull(); active = 'directory-' + (++turn);
+            phases.push('begin:' + turn + ':' + fixture.kv.get(SYNC_BACKEND_KEY));
+            return JSON.stringify({ turn: active, bookmark, expectedPath: request.picked ? null : fixture.kv.get('@mindwtr_sync_path') });
+        }
+        expect(request.turn).toBe(active);
+        phases.push('finish:' + turn + ':' + fixture.kv.get(SYNC_BACKEND_KEY) + ':' + request.admit);
+        active = null;
+        return JSON.stringify({ closed: true });
+    };
+    const call: import('./host-file-sync').NativeFileSyncCall = async (request) => {
+        expect(request.turn).toBe(active); requests.push(String(request.op));
+        const uri = String(request.uri), bytes = files.get(uri);
+        const reply = (value: unknown) => ({ id: 'reply', value });
+        switch (request.op) {
+        case 'prepare': return reply({ rootURI: root, canonicalPath: path });
+        case 'open': opens += 1; return reply(null);
+        case 'revalidate': case 'close': return reply(null);
+        case 'list': return reply([...files.keys()].map((name) => name.slice(root.length)));
+        case 'info': return reply(uri === root ? { exists: true, size: 0 } : bytes ? { exists: true, size: bytes.length } : { exists: false });
+        case 'read': return bytes ? { id: 'reply', value: 'bytes', body: true, base64: core.bytesToBase64(bytes) } : reply('absent');
+        case 'create': if (files.has(uri)) return reply('exists'); files.set(uri, new Uint8Array()); return reply('created');
+        case 'writeCreated': files.set(uri, core.base64ToBytes(String(request.base64))); return reply(null);
+        case 'renameObserved': {
+            expect(bytes).toEqual(core.base64ToBytes(String(request.base64)));
+            const target = root + encodeURIComponent(String(request.name)); expect(files.has(target)).toBe(false);
+            files.set(target, bytes!); files.delete(uri); return reply(target);
+        }
+        case 'deleteOwned': expect(bytes).toEqual(core.base64ToBytes(String(request.base64))); files.delete(uri); return reply(null);
+        default: throw new Error('Unexpected native operation');
+        }
+    };
+    const directory = createIosDirectoryFileSync(fixture.bindings, call, control);
+    const sync = createNativeSync({ ...fixture.bindings, ...directory });
+    const contract = core.createNativeHostContract({ syncSettings: sync.settingsHost });
+    const activation = await contract.activate({ writeSafetyReady: true });
+    expect(activation).toEqual({ ok: true, value: null });
+    expect((await contract.openSyncSettings({})).ok).toBe(true);
+    expect((await contract.selectSyncBackend({ requestId: crypto.randomUUID(), option: 'file' })).ok).toBe(true);
+    expect(turn).toBe(0); expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('off');
+    const read = contract.getSyncSettings(); if (!read.ok) throw new Error('No Settings view');
+    const picked = await contract.pickSyncFolder({ requestId: crypto.randomUUID(), revision: read.value.configRevision });
+    expect(picked).toMatchObject({ ok: true, value: { toasts: expect.not.arrayContaining([expect.objectContaining({ tone: 'error' })]) } });
+    expect(phases).toEqual(['begin:1:off', 'finish:1:off:true', 'begin:2:file', 'finish:2:file:true']);
+    expect(turn).toBe(2); expect(opens).toBe(2);
+    expect(fixture.kv.get('@mindwtr_sync_path')).toBe(path);
+    expect(fixture.kv.get('@mindwtr_sync_path_bookmark')).toBe(bookmark);
+    const first = core.bytesToBase64(files.get(path)!);
+    const fresh = contract.getSyncSettings(); if (!fresh.ok) throw new Error('No Settings view');
+    expect((await contract.syncNow({ requestId: crypto.randomUUID(), revision: fresh.value.configRevision })).ok).toBe(true);
+    expect(turn).toBe(3); expect(opens).toBe(3); expect(core.bytesToBase64(files.get(path)!)).toBe(first);
+    expect(requests.filter((op) => op === 'prepare')).toHaveLength(3);
+    await contract.closeSyncSettings({});
+    expect(await sync.performStoredManualSync()).toEqual({ success: true, skipped: false });
+    expect(turn).toBe(4); expect(opens).toBe(4); expect(active).toBeNull();
+    expect(core.bytesToBase64(files.get(path)!)).toBe(first);
+    expect(fixture.kv.get('@mindwtr_sync_path_bookmark')).toBe(bookmark);
+    await contract.openSyncSettings({});
+    expect((await contract.selectSyncBackend({ requestId: crypto.randomUUID(), option: 'off' })).ok).toBe(true);
+    expect(turn).toBe(4); expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('off');
+    directory.close(); resetForTests();
+});
+
+const missingFilesFolder = async (stored: Record<string, string>) => {
+    resetForTests(); iosFiles();
+    const at = '2026-11-01T00:00:00.000Z';
+    const task = { id: 't-old-file', title: 'Tax return', status: 'inbox', tags: [], contexts: [], createdAt: at, updatedAt: at,
+        attachments: [{ id: 'att-1', kind: 'file', title: 'scan.pdf', uri: '', cloudKey: 'attachments/att-1.pdf', localStatus: 'missing', createdAt: at, updatedAt: at }] };
+    const data = { tasks: [task], projects: [], sections: [], areas: [], settings: {} } as unknown as AppData;
+    core.setStorageAdapter({ getData: async () => structuredClone(data), saveData: async () => undefined });
+    const fixture = host(stored, false, async () => structuredClone(data), async () => false);
+    const root = 'file:///app/selected/', path = root + 'data.json', bookmark = 'b3JpZ2luYWw=';
+    core.useTaskStore.setState({ _allTasks: [], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {}, error: null, persistenceFailure: null, isLoading: false, editLockCount: 0, lastDataChangeAt: 0 } as never);
+    await core.useTaskStore.getState().fetchData({ throwOnError: true });
+    await core.flushPendingSave();
+    const files = new Map<string, Uint8Array>(), phases: string[] = [];
+    let turn = 0;
+    const state = { active: null as string | null };
+    const control = (text: string) => {
+        const request = JSON.parse(text);
+        if (request.phase === 'begin') {
+            state.active = 'directory-' + (++turn);
+            phases.push('begin:' + turn + ':' + request.picked);
+            return JSON.stringify({ turn: state.active, bookmark, expectedPath: request.picked ? null : fixture.kv.get('@mindwtr_sync_path') });
+        }
+        phases.push('finish:' + turn + ':' + request.admit);
+        state.active = null;
+        return JSON.stringify({ closed: true });
+    };
+    const call: import('./host-file-sync').NativeFileSyncCall = async (request) => {
+        const uri = String(request.uri), bytes = files.get(uri);
+        const reply = (value: unknown) => ({ id: 'reply', value });
+        switch (request.op) {
+        case 'prepare': return reply({ rootURI: root, canonicalPath: path });
+        case 'open': case 'revalidate': case 'close': return reply(null);
+        case 'list': return reply([...files.keys()].map((name) => name.slice(root.length)));
+        case 'info': return reply(uri === root ? { exists: true, size: 0 } : bytes ? { exists: true, size: bytes.length } : { exists: false });
+        case 'read': return bytes ? { id: 'reply', value: 'bytes', body: true, base64: core.bytesToBase64(bytes) } : reply('absent');
+        case 'create': if (files.has(uri)) return reply('exists'); files.set(uri, new Uint8Array()); return reply('created');
+        case 'writeCreated': files.set(uri, core.base64ToBytes(String(request.base64))); return reply(null);
+        case 'renameObserved': {
+            const target = root + encodeURIComponent(String(request.name));
+            files.set(target, bytes!); files.delete(uri); return reply(target);
+        }
+        case 'deleteOwned': files.delete(uri); return reply(null);
+        case 'attachmentDirectory': return reply(null);
+        case 'attachmentInfo': return reply(uri.endsWith('/attachments/') ? { exists: true, isDirectory: true, size: 0, modificationTime: 1 } : { exists: false });
+        case 'attachmentList': return reply([]);
+        case 'attachmentRead': return reply('absent');
+        default: throw new Error('Unexpected native operation');
+        }
+    };
+    const directory = createIosDirectoryFileSync(fixture.bindings, call, control);
+    const sync = createNativeSync({ ...fixture.bindings, ...directory });
+    const contract = core.createNativeHostContract({ syncSettings: sync.settingsHost });
+    expect(await contract.activate({ writeSafetyReady: true })).toEqual({ ok: true, value: null });
+    expect((await contract.openSyncSettings({})).ok).toBe(true);
+    const ask = async () => {
+        const read = contract.getSyncSettings(); if (!read.ok) throw new Error('No Settings view');
+        expect(await contract.pickSyncFolder({ requestId: crypto.randomUUID(), revision: read.value.configRevision })).toEqual({ ok: true, value: { toasts: [] } });
+        const asked = contract.getSyncSettings(); if (!asked.ok) throw new Error('No Settings view');
+        expect(asked.value.missingFiles?.message).toContain('• scan.pdf (Tax return)');
+        return asked.value.missingFiles!.questionId;
+    };
+    return { fixture, sync, directory, contract, phases, state, path, ask };
+};
+
+it('returns a picked folder\'s missing attachment files to core, then activates it on Continue with the same pick', async () => {
+    const { fixture, sync, directory, contract, phases, state, path, ask } = await missingFilesFolder({ [SYNC_BACKEND_KEY]: 'off' });
+    expect(sync.settingsHost.defersMissingFilesQuestion).toBe(true);
+    expect(sync.settingsHost.answersMissingFilesQuestion).toBe(false);
+    expect((await contract.selectSyncBackend({ requestId: crypto.randomUUID(), option: 'file' })).ok).toBe(true);
+    const questionId = await ask();
+    expect(phases).toEqual(['begin:1:true', 'finish:1:false']);
+    expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('off'); expect(state.active).toBeNull();
+    const storedBefore = new Map(fixture.kv);
+    await directory.pickSyncFolder();
+    const continued = await contract.continueSyncWithoutFiles({ requestId: crypto.randomUUID(), questionId });
+    expect(continued).toMatchObject({ ok: true, value: { toasts: expect.not.arrayContaining([expect.objectContaining({ tone: 'error' })]) } });
+    expect(phases).toEqual(['begin:1:true', 'finish:1:false', 'begin:2:true', 'finish:2:true', 'begin:3:false', 'finish:3:true']);
+    expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('file');
+    expect(fixture.kv.get('@mindwtr_sync_path')).toBe(path);
+    expect(fixture.kv.get('mindwtr-unreachable-attachments')).toContain('att-1');
+    const swiftKV = readFileSync(join(import.meta.dir, '../../ios-native/Sources/MindwtrNativeCore/NativeDeviceKV.swift'), 'utf8');
+    const writableList = /static let writable: Set<Data> = Set\(\[([\s\S]*?)\]\.map/.exec(swiftKV)![1];
+    const writable = new Set([...writableList.matchAll(/"([^"]+)"/g)].map((match) => match[1]));
+    const written = [...fixture.kv].filter(([name, value]) => storedBefore.get(name) !== value).map(([name]) => name);
+    expect(written.filter((name) => !writable.has(name))).toEqual([]);
+    const settled = contract.getSyncSettings(); if (!settled.ok) throw new Error('No Settings view');
+    expect(settled.value.missingFiles).toBeNull();
+    directory.close(); resetForTests();
+});
+
+it('cancels a new folder\'s missing-files question through the foreground entry while a stored folder stays as it was', async () => {
+    const stored = { [SYNC_BACKEND_KEY]: 'file', '@mindwtr_sync_path': 'file:///app/old/data.json', '@mindwtr_sync_path_bookmark': 'b2xkLWZvbGRlcg==' };
+    const { fixture, directory, contract, phases, ask } = await missingFilesFolder(stored);
+    const manifest = () => JSON.stringify([...fixture.kv.entries()].filter(([name]) => name.startsWith('@mindwtr_sync') || name === 'mindwtr-unreachable-attachments').sort());
+    const before = manifest();
+    const questionId = await ask();
+    directory.close();
+    expect(phases).toEqual(['begin:1:true', 'finish:1:false']);
+
+    const source = readFileSync(join(import.meta.dir, 'host-entry.ts'), 'utf8');
+    const capabilityStart = source.indexOf('let iosDropboxControl:');
+    const capabilityEnd = source.indexOf('const ensureIosManualSync', capabilityStart);
+    const methodStart = source.indexOf('    iosForegroundSync(name:');
+    const methodEnd = source.indexOf('    gettingStartedOutcome(json: string): string {', methodStart);
+    expect([capabilityStart, capabilityEnd, methodStart, methodEnd].every((value) => value >= 0)).toBe(true);
+    const sandbox = createContext({ TextEncoder, AbortController, JSON, Error, Object, Array,
+        readNativeIosDropboxConfiguration: () => null, __mindwtrHostPlatform: 'ios', __mindwtrSyncSecrets: {},
+        submit: (work: (signal: AbortSignal) => Promise<unknown>) => work(new AbortController().signal),
+        localAttachments: {}, nativeSync: null, bootAdapter: {}, iosForegroundFailure: null,
+        iosCleanupCallback: null, iosTaskAttachmentPreparation: false, iosProjectFilePreparation: false,
+        isSandboxMode: () => false, isWorkspaceTransitionActive: () => false, native: () => ({ kvMultiGet: () => '' }),
+        iosCloudKitAvailable: () => false, requireSaved: () => undefined, getPersistenceStatus: () => ({}),
+        keyValue: { get: async (name: string) => fixture.kv.get(name) ?? null }, SYNC_BACKEND_KEY, CLOUD_PROVIDER_KEY,
+        isNativeIosSelfHostedProvider: () => false, contract,
+        iosManualSync: { settingsHost: { encryption: { mode: 'saved-webdav-or-local' } } },
+        ensureIosManualSync: () => undefined, diagnosticsLog: { append: async () => undefined },
+        NativeAttachmentCleanupUnconfirmedError, MENU_COMMANDS: {
+            answerSyncMissingFiles: (input: { questionId: string; continue: boolean }) => contract.answerSyncMissingFiles(input),
+            saveSyncBackend: () => { throw new Error('A stored folder refuses other foreground commands'); },
+        },
+    });
+    const program = source.slice(capabilityStart, capabilityEnd) + '\n' + 'globalThis.entry = {' + source.slice(methodStart, methodEnd) + '};';
+    runInContext((await transform(program, { loader: 'ts', target: 'es2022' })).code, sandbox);
+
+    const cancelled = await sandbox.entry.iosForegroundSync('answerSyncMissingFiles', JSON.stringify({ questionId, continue: false }), () => '{}');
+    const refused = await sandbox.entry.iosForegroundSync('saveSyncBackend', JSON.stringify({ requestId: crypto.randomUUID(), revision: 'r',
+        webdav: { url: 'https://dav.example.com', username: 'u', password: null, allowInsecureHttp: false } }), () => '{}');
+
+    expect(cancelled).toEqual({ ok: true, value: null });
+    expect(refused).toMatchObject({ ok: false, error: { code: 'ACTION_FAILED' } });
+    const after = contract.getSyncSettings(); if (!after.ok) throw new Error('No Settings view');
+    expect(after.value.missingFiles).toBeNull();
+    expect(manifest()).toBe(before);
+    expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('file');
+    resetForTests();
+});
+
+it('native directory projection failure closes before core can activate a picked target', async () => {
+    resetForTests(); iosFiles();
+    const fixture = host({ [SYNC_BACKEND_KEY]: 'off' }, false, undefined, async () => false);
+    const phases: string[] = [];
+    const directory = createIosDirectoryFileSync(fixture.bindings,
+        async () => ({ id: 'reply', value: { rootURI: 'file:///app/folder/', canonicalPath: 'file:///app/other/data.json' } }),
+        (text) => {
+            const request = JSON.parse(text); phases.push(request.phase);
+            return JSON.stringify(request.phase === 'begin' ? { turn: 'one', bookmark: 'b3JpZ2luYWw=', expectedPath: null } : { closed: true });
+        });
+    await expect(directory.pickSyncFolder()).rejects.toThrow();
+    expect(phases).toEqual(['begin', 'finish']);
+    expect(fixture.kv.get(SYNC_BACKEND_KEY)).toBe('off');
+    directory.close(); resetForTests();
 });

@@ -1,4 +1,4 @@
-import { getClipboardImageFiles, getImageExtension } from '../../lib/clipboard-images';
+import { getClipboardImageFiles, getImageExtension, isEmptyPasteEvent, readAsyncClipboardImageFiles } from '../../lib/clipboard-images';
 import { Calendar, CalendarClock, CalendarDays, Navigation, type LucideIcon } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react';
 import {
@@ -14,14 +14,15 @@ import {
     getProjectedRecurringTaskCalendarDate,
     getRecurrenceCompletedOccurrencesValue,
     getTaskDateCoherenceIssues,
+    getTaskEditorReminders,
     hasTimeComponent,
     isMarkdownEditorAssistEnabled,
     parseRRuleString,
-    REPEAT_REMINDER_INTERVAL_OPTIONS,
     resolveAutoTextDirection,
     safeFormatDate,
     safeParseDate,
     tFallback,
+    updateTaskFromLatest,
     useTaskStore,
     type Attachment,
     type MarkdownSelection,
@@ -44,6 +45,7 @@ import { joinDateTime, splitDateTime } from '@mindwtr/core/date-draft';
 import { remove } from '@tauri-apps/plugin-fs';
 
 import { useMarkdownReferenceAutocomplete } from '../MarkdownReferenceAutocomplete';
+import { isImeComposing } from '../../lib/ime';
 import { DateField } from '../ui/DateField';
 import { TimeInput } from '../ui/TimeInput';
 import { AttachmentsField } from './TaskForm/AttachmentsField';
@@ -101,7 +103,7 @@ export type MonthlyRecurrenceInfo = {
     interval: number;
 };
 
-/** Locale- and settings-derived facts the field editors render against. */
+
 export type TaskEditorEnv = {
     t: (key: string) => string;
     language: string;
@@ -112,7 +114,7 @@ export type TaskEditorEnv = {
     showObsidianNoteAttachment: boolean;
 };
 
-/** Token/person option lists (lazily loaded by useTaskItemProjectContext). */
+
 export type TaskEditorOptionLists = {
     allContextOptions: string[];
     allTagOptions: string[];
@@ -121,7 +123,7 @@ export type TaskEditorOptionLists = {
     assignedToOptions: string[];
 };
 
-/** The slice of useTaskItemAttachments the attachments field consumes. */
+
 export type TaskEditorAttachments = {
     attachmentError: string | null;
     visibleEditAttachments: Attachment[];
@@ -146,7 +148,6 @@ export type TaskEditorActions = {
     openCustomRecurrence: () => void;
     createAssignedToPerson: (name: string) => void | Promise<void>;
     requestBackdatedComplete?: () => void;
-    updateTask: (taskId: string, updates: Partial<Task>) => void;
     resetTaskChecklist: (taskId: string) => void;
 };
 
@@ -210,15 +211,14 @@ export function TaskItemFieldRenderer({
         openCustomRecurrence,
         createAssignedToPerson,
         requestBackdatedComplete,
-        updateTask,
         resetTaskChecklist,
     } = actions;
     const taskId = task.id;
     const showDescriptionPreview = descriptionPreview.visible;
     const toggleDescriptionPreview = descriptionPreview.toggle;
     const editDescriptionFromPreview = descriptionPreview.editSource;
-    // Draft values and their setField bindings, under the names the field
-    // editors below were written against.
+
+
     const {
         description: editDescription,
         startTime: editStartTime,
@@ -226,7 +226,6 @@ export function TaskItemFieldRenderer({
         dueDate: editDueDate,
         reviewAt: editReviewAt,
         repeatReminderMinutes: editRepeatReminderMinutes,
-        suppressMindwtrReminders: editSuppressMindwtrReminders,
         status: editStatus,
         priority: editPriority,
         energyLevel: editEnergyLevel,
@@ -247,7 +246,6 @@ export function TaskItemFieldRenderer({
     const setEditDueDate = (value: string) => setField('dueDate', value);
     const setEditReviewAt = (value: string) => setField('reviewAt', value);
     const setEditRepeatReminderMinutes = (value: number | undefined) => setField('repeatReminderMinutes', value);
-    const setEditSuppressMindwtrReminders = (value: boolean) => setField('suppressMindwtrReminders', value);
     const setEditStatus = (value: TaskStatus) => setField('status', value);
     const setEditPriority = (value: TaskPriority | '') => setField('priority', value);
     const setEditEnergyLevel = (value: NonNullable<TaskEnergyLevel> | '') => setField('energyLevel', value);
@@ -263,6 +261,8 @@ export function TaskItemFieldRenderer({
     const setEditLocation = (value: string) => setField('location', value);
 
     const markdownEditorAssist = useTaskStore((state) => isMarkdownEditorAssistEnabled(state.settings));
+    const reminderSettings = useTaskStore((state) => state.settings);
+    const reminders = getTaskEditorReminders(draft, t, reminderSettings);
 
     const [remindersExpanded, setRemindersExpanded] = useState(false);
     const [descriptionExpanded, setDescriptionExpanded] = useState(false);
@@ -437,6 +437,7 @@ export function TaskItemFieldRenderer({
         },
     });
     const handleDescriptionKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+        if (isImeComposing(event)) return;
         if (descriptionAutocomplete.handleKeyDown(event)) {
             return;
         }
@@ -517,27 +518,47 @@ export function TaskItemFieldRenderer({
         lastDescriptionPairSelectionRef.current = null;
         applyDescriptionKeyboardResult(next);
     };
+    const pasteDescriptionImages = (
+        textarea: HTMLTextAreaElement,
+        pastedValue: string,
+        pastedSelection: { start: number; end: number },
+        images: File[],
+        text: string,
+    ) => {
+        const files = images.map((file) => new File([file], file.name || `clipboard.${getImageExtension(file)}`, { type: file.type }));
+        void addDroppedFileAttachments(files).then((imported) => {
+            if (!descriptionRendererActiveRef.current || !imported || (imported.length === 0 && !text)) return;
+            const value = latestDescriptionRef.current;
+            const start = value === pastedValue ? pastedSelection.start : value.length;
+            const end = value === pastedValue ? pastedSelection.end : value.length;
+            const insertion = `${text}${text ? '\n\n' : ''}${imported.map((attachment) => `![Image](mindwtr://attachment/${attachment.id})`).join('\n\n')}`;
+            const selection = { start: start + insertion.length, end: start + insertion.length };
+            applyDescriptionValue(`${value.slice(0, start)}${insertion}${value.slice(end)}`, { baseSelection: { start, end }, nextSelection: selection });
+            void logInfo('Description clipboard image references inserted', {
+                scope: 'attachment',
+                extra: { releaseCheck: 'v1.3.8/description-clipboard-images', count: imported.length },
+            });
+            if (textarea.isConnected && document.activeElement === textarea) restoreDescriptionTextareaSelection(textarea, selection);
+        }).catch((error) => {
+            if (descriptionRendererActiveRef.current) setDescriptionAudioError(error instanceof Error ? error.message : t('attachments.fileNotReadable'));
+        });
+    };
     const handleDescriptionPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+        const textarea = event.currentTarget;
         const images = getClipboardImageFiles(event.clipboardData);
+        const pastedValue = textarea.value;
+        const pastedSelection = { start: textarea.selectionStart, end: textarea.selectionEnd };
         if (images.length > 0) {
             event.preventDefault();
-            const textarea = event.currentTarget;
-            const pastedValue = textarea.value;
-            const pastedSelection = { start: textarea.selectionStart, end: textarea.selectionEnd };
-            const text = event.clipboardData.getData('text/plain');
-            const files = images.map((file) => new File([file], file.name || `clipboard.${getImageExtension(file)}`, { type: file.type }));
-            // ponytail: clipboard events carrying images are supported; empty WebKit paste events need the Quick Add fallback.
-            void addDroppedFileAttachments(files).then((imported) => {
-                // ponytail: collapsing Details during import keeps the image as an attachment; skip stale draft callbacks.
-                if (!descriptionRendererActiveRef.current || !imported || (imported.length === 0 && !text)) return;
-                const value = latestDescriptionRef.current;
-                const start = value === pastedValue ? pastedSelection.start : value.length;
-                const end = value === pastedValue ? pastedSelection.end : value.length;
-                const insertion = `${text}${text ? '\n\n' : ''}${imported.map((attachment) => `![Image](mindwtr://attachment/${attachment.id})`).join('\n\n')}`;
-                const selection = { start: start + insertion.length, end: start + insertion.length };
-                applyDescriptionValue(`${value.slice(0, start)}${insertion}${value.slice(end)}`, { baseSelection: { start, end }, nextSelection: selection });
-                if (textarea.isConnected && document.activeElement === textarea) restoreDescriptionTextareaSelection(textarea, selection);
-            }).catch((error) => setDescriptionAudioError(error instanceof Error ? error.message : t('attachments.fileNotReadable')));
+            pasteDescriptionImages(textarea, pastedValue, pastedSelection, images, event.clipboardData.getData('text/plain'));
+            return;
+        }
+        if (isEmptyPasteEvent(event.clipboardData)) {
+            void readAsyncClipboardImageFiles().then((files) => {
+                if (files.length > 0 && descriptionRendererActiveRef.current) {
+                    pasteDescriptionImages(textarea, pastedValue, pastedSelection, files, '');
+                }
+            });
             return;
         }
         const pastedText = event.clipboardData.getData('text/plain');
@@ -621,9 +642,8 @@ export function TaskItemFieldRenderer({
         if (descriptionAudioState !== 'recording') {
             setDescriptionAudioError(null);
             try {
-                // No fixed name: a failed transcription keeps this file as an
-                // attachment (below), and a reused name would let the next take
-                // overwrite it and a later success delete it (#1245).
+
+
                 descriptionCaptureRef.current = await startAudioCapture();
                 setDescriptionAudioState('recording');
             } catch (error) {
@@ -682,12 +702,9 @@ export function TaskItemFieldRenderer({
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             setDescriptionAudioError(message || tFallback(t, 'attachments.transcriptionFailed', 'Transcription failed. Please try again.'));
-            // The transcript was the only thing that would have carried the
-            // words, and it never arrived. Keep the recording and attach it to
-            // the task instead of deleting it (#1245). Transcription runs for
-            // many seconds, so the list to append to is the one the store holds
-            // now, never the one captured when this callback was built.
-            const { tasks: currentTasks, updateTask: updateTaskNow } = useTaskStore.getState();
+
+
+            const { tasks: currentTasks } = useTaskStore.getState();
             const existing = currentTasks.find((item) => item.id === taskId);
             if (capture && existing) {
                 const nowIso = new Date().toISOString();
@@ -703,9 +720,11 @@ export function TaskItemFieldRenderer({
                 };
                 appendRetainedAttachment(retainedAttachment, existing.attachments ?? []);
                 try {
-                    const updateResult = await updateTaskNow(taskId, {
-                        attachments: [...(existing.attachments ?? []), retainedAttachment],
-                    });
+
+
+                    const updateResult = await updateTaskFromLatest(taskId, (latest) => ({
+                        attachments: [...(latest.attachments ?? []), retainedAttachment],
+                    }));
                     if (!updateResult.success) {
                         throw new Error(updateResult.error || tFallback(t, 'task.updateFailed', 'Could not update task.'));
                     }
@@ -893,7 +912,7 @@ export function TaskItemFieldRenderer({
                     ];
                 const applyRelativeStartOffset = (amountValue: number, unitValue: NonNullable<Task['relativeStartOffset']>['unit']) => {
                     if (!editDueDate || !Number.isFinite(amountValue)) return;
-                    // 0 is valid: start on the due date itself.
+
                     const magnitude = Math.max(0, Math.floor(amountValue));
                     const offset = { amount: magnitude === 0 ? 0 : -magnitude, unit: unitValue };
                     const computedStart = computeRelativeStartTime(editDueDate, offset);
@@ -931,6 +950,21 @@ export function TaskItemFieldRenderer({
                             hasValue: Boolean(editStartTime),
                             warning: dateIssueLabel,
                         })}
+                        {reminders.startAdvance && (
+                            <label className="mt-2 block text-xs text-muted-foreground">
+                                <span>{reminders.startAdvance.label}</span>
+                                <select
+                                    aria-label={reminders.startAdvance.label}
+                                    disabled={!reminders.startAdvance.enabled}
+                                    value={draft.startReminderLeadMinutes ?? 0}
+                                    onChange={(event) => setField('startReminderLeadMinutes', Number(event.target.value))}
+                                    className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm text-foreground disabled:opacity-50"
+                                >
+                                    {reminders.startAdvance.options.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                                </select>
+                                {reminders.startAdvance.hint && <span className="mt-1 block leading-snug">{reminders.startAdvance.hint}</span>}
+                            </label>
+                        )}
                         {editDueDate && (
                             <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                                 <div className="inline-flex rounded-md border border-border bg-muted/40 p-0.5" aria-label={t('taskEdit.startModeLabel')}>
@@ -983,7 +1017,7 @@ export function TaskItemFieldRenderer({
             {
                 const { date: dateValue, time: timeValue } = splitDateTime(editDueDate);
                 const hasTime = Boolean(timeValue);
-                const hasReminderHandoffSchedule = hasTimeComponent(editStartTime) || hasTime;
+                const hasReminderHandoffSchedule = reminders.showSkip || Boolean(editDueDate) || (draft.dueReminderLeadMinutes ?? 0) > 0;
                 const parsed = editDueDate ? safeParseDate(editDueDate) : null;
                 const updateDueDate = (nextDueDate: string) => {
                     setEditDueDate(nextDueDate);
@@ -1032,30 +1066,15 @@ export function TaskItemFieldRenderer({
                             warning: dateIssueLabel,
                         })}
                         {hasReminderHandoffSchedule && (() => {
-                            const repeatLabel = tFallback(t, 'taskEdit.repeatReminderLabel', 'Repeat reminder');
+                            const repeatLabel = reminders.repeatLabel;
                             const current = editRepeatReminderMinutes ?? 0;
-                            const showRepeat = hasTime && !editSuppressMindwtrReminders;
-                            const formatValue = (minutes: number) => (
-                                minutes === 0
-                                    ? tFallback(t, 'taskEdit.repeatReminderOff', 'Off')
-                                    : tFallback(t, 'taskEdit.repeatReminderEveryMinutes', 'Every {count} min').replace('{count}', String(minutes))
-                            );
-                            const formatOption = (minutes: number) => (
-                                minutes === 0
-                                    ? tFallback(t, 'taskEdit.repeatReminderOff', 'Off')
-                                    : tFallback(t, 'taskEdit.repeatReminderMinutesShort', '{count} min').replace('{count}', String(minutes))
-                            );
-                            // One quiet line for both correction-path options; it has to
-                            // say when either one is off its default without being opened.
-                            // A stored repeat interval is unreachable once the due time is
-                            // gone, so it must not light up a summary that cannot show it.
-                            const isDefault = !editSuppressMindwtrReminders && (!showRepeat || current === 0);
-                            const summary = editSuppressMindwtrReminders
-                                ? tFallback(t, 'taskEdit.suppressMindwtrRemindersViewValue', 'Mindwtr reminders off')
-                                : [
-                                    tFallback(t, 'taskEdit.remindersSummaryOn', 'Reminders on'),
-                                    ...(showRepeat ? [`${repeatLabel}: ${formatValue(current)}`] : []),
-                                ].join(' · ');
+                            const showRepeat = reminders.showRepeat;
+                            const isDefault = draft.reminderPolicy === 'inherit' && (!showRepeat || current === 0) && !(draft.dueReminderLeadMinutes ?? 0);
+                            const summary = [
+                                `${reminders.policyLabel}: ${reminders.policyValueLabel}`,
+                                ...(reminders.showDueAdvance && (draft.dueReminderLeadMinutes ?? 0) > 0 ? [`${reminders.advanceLabel}: ${reminders.advanceValueLabel}`] : []),
+                                ...(showRepeat ? [`${repeatLabel}: ${reminders.repeatValueLabel}`] : []),
+                            ].join(' · ');
                             return (
                                 <div className="mt-1 space-y-1.5">
                                     <button
@@ -1071,27 +1090,40 @@ export function TaskItemFieldRenderer({
                                     </button>
                                     {remindersExpanded && (
                                         <>
-                                            <label className="flex items-start gap-2 rounded border border-border/70 bg-muted/30 px-2 py-1.5 text-xs text-muted-foreground">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={editSuppressMindwtrReminders}
-                                                    onChange={(event) => setEditSuppressMindwtrReminders(event.target.checked)}
-                                                    className="mt-0.5 shrink-0 accent-primary"
-                                                />
-                                                <span className="min-w-0">
-                                                    <span className="block font-medium text-foreground">
-                                                        {tFallback(t, 'taskEdit.suppressMindwtrReminders', 'Skip reminders')}
-                                                    </span>
-                                                    <span className="block leading-snug">
-                                                        {tFallback(t, 'taskEdit.suppressMindwtrRemindersHint', 'Skip start and due reminders for this task. It still appears in Focus and your lists.')}
-                                                    </span>
-                                                </span>
+                                            <label className="block rounded border border-border/70 bg-muted/30 px-2 py-1.5 text-xs text-muted-foreground">
+                                                <span className="block font-medium text-foreground">{reminders.policyLabel}</span>
+                                                <select
+                                                    aria-label={reminders.policyLabel}
+                                                    value={draft.reminderPolicy}
+                                                    onChange={(event) => setField('reminderPolicy', event.target.value as TaskDraft['reminderPolicy'])}
+                                                    className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm text-foreground"
+                                                >
+                                                    {reminders.policyOptions.map((option) => (
+                                                        <option key={option.value} value={option.value}>{option.label}</option>
+                                                    ))}
+                                                </select>
+                                                <span className="mt-1 block leading-snug">{reminders.hint}</span>
+                                                {reminders.disabledHint && <span className="mt-1 block leading-snug">{reminders.disabledHint}</span>}
                                             </label>
+                                            {reminders.showDueAdvance && <label className="block text-xs text-muted-foreground">
+                                                <span>{reminders.advanceLabel}</span>
+                                                <select
+                                                    aria-label={reminders.advanceLabel}
+                                                    disabled={!reminders.showAdvance}
+                                                    value={draft.dueReminderLeadMinutes ?? 0}
+                                                    onChange={(event) => setField('dueReminderLeadMinutes', Number(event.target.value))}
+                                                    className="mt-1 w-full rounded border border-border bg-background px-2 py-1 text-sm text-foreground disabled:opacity-50"
+                                                >
+                                                    {reminders.advanceOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+                                                </select>
+                                                {reminders.advanceHint && <span className="mt-1 block leading-snug">{reminders.advanceHint}</span>}
+                                            </label>}
                                             {showRepeat && (
                                                 <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label={repeatLabel}>
                                                     <span className="text-xs text-muted-foreground">{repeatLabel}</span>
-                                                    {[0, ...REPEAT_REMINDER_INTERVAL_OPTIONS].map((minutes) => {
-                                                        const active = current === minutes;
+                                                    {reminders.repeatOptions.map((option) => {
+                                                        const minutes = option.value ?? 0;
+                                                        const active = option.selected;
                                                         return (
                                                             <button
                                                                 key={minutes}
@@ -1103,7 +1135,7 @@ export function TaskItemFieldRenderer({
                                                                     }`}
                                                                 onClick={() => setEditRepeatReminderMinutes(minutes > 0 ? minutes : undefined)}
                                                             >
-                                                                {formatOption(minutes)}
+                                                                {option.label}
                                                             </button>
                                                         );
                                                     })}
@@ -1194,8 +1226,8 @@ export function TaskItemFieldRenderer({
                 />
             );
         case 'timeEstimate':
-            // Time spent is opt-in: it only appears while the Pomodoro timer's
-            // task linking is engaged, so the default editor stays estimate-only.
+
+
             if (!timeSpentEnabled) {
                 return <TimeEstimateField t={t} value={editTimeEstimate} onChange={setEditTimeEstimate} />;
             }
@@ -1241,14 +1273,25 @@ export function TaskItemFieldRenderer({
             );
         case 'checklist':
             return (
-                <ChecklistField
-                    t={t}
-                    taskId={taskId}
-                    checklist={task.checklist}
-                    plainList={editStatus === 'reference'}
-                    updateTask={updateTask}
-                    resetTaskChecklist={resetTaskChecklist}
-                />
+                <div className="flex flex-col gap-2">
+                    {editRecurrence && task.taskMode !== 'list' && editStatus !== 'reference' && Boolean(task.checklist?.length) && (
+                        <label className="flex flex-col gap-1 text-xs">
+                            <span className="flex items-center gap-2">
+                                <input type="checkbox" aria-label={t('taskEdit.resetChecklistOnRepeat')} checked={!draft.preserveChecklistOnRepeat}
+                                    onChange={(event) => setField('preserveChecklistOnRepeat', !event.target.checked)} />
+                                {t('taskEdit.resetChecklistOnRepeat')}
+                            </span>
+                            <span className="text-muted-foreground">{t('taskEdit.resetChecklistOnRepeatHint')}</span>
+                        </label>
+                    )}
+                    <ChecklistField
+                        t={t}
+                        taskId={taskId}
+                        checklist={task.checklist}
+                        isReference={editStatus === 'reference'}
+                        resetTaskChecklist={resetTaskChecklist}
+                    />
+                </div>
             );
         default:
             return null;

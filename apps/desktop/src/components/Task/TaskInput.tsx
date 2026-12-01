@@ -1,8 +1,9 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, ClipboardEvent, ClipboardEventHandler, KeyboardEvent, KeyboardEventHandler, MouseEvent, RefObject, SyntheticEvent } from 'react';
-import { getTaskContextMatches, resolveFeatureFlags, useTaskStore, type Area, type Project, type TaskPriority } from '@mindwtr/core';
+import { captureAutocompleteTrigger, getTaskContextMatches, resolveFeatureFlags, useTaskStore, type Area, type Project, type TaskPriority } from '@mindwtr/core';
 import { AutosizeTextarea } from '../ui/AutosizeTextarea';
 import { cn } from '../../lib/utils';
+import { isImeComposing } from '../../lib/ime';
 import {
     compareAutocompleteLabels,
     matchesAutocompleteQuery,
@@ -15,7 +16,7 @@ type InputElement = HTMLInputElement | HTMLTextAreaElement;
 
 type TriggerType = 'project' | 'context' | 'tag' | 'area' | 'person' | 'command';
 type SlashCommand =
-    | 'due' | 'start' | 'review' | 'note' | 'link' | 'energy' | 'priority' | 'area'
+    | 'due' | 'start' | 'review' | 'remind-due' | 'remind-start' | 'note' | 'link' | 'energy' | 'priority' | 'area' | 'estimate' | 'duration'
     | 'inbox' | 'next' | 'waiting' | 'someday' | 'reference' | 'done' | 'archived' | '*';
 
 interface TriggerState {
@@ -50,8 +51,7 @@ type Option =
     | { kind: 'person'; label: string; value: string }
     | { kind: 'command'; label: string; value: string; command: SlashCommand; requiresArgument: boolean; priority?: TaskPriority };
 
-// WebKit does not scroll an input to a caret set via setSelectionRange, so we
-// measure the caret's pixel offset and adjust scrollLeft ourselves (LTR only).
+
 let caretMeasureContext: CanvasRenderingContext2D | null | undefined;
 
 const ensureCaretVisible = (input: InputElement, caret: number) => {
@@ -117,10 +117,14 @@ const SLASH_COMMANDS: Array<{
     { command: 'due', hint: '<when>', requiresArgument: true },
     { command: 'start', hint: '<when>', requiresArgument: true },
     { command: 'review', hint: '<when>', requiresArgument: true },
+    { command: 'remind-due', hint: '1d', requiresArgument: true },
+    { command: 'remind-start', hint: '30m', requiresArgument: true },
     { command: 'note', hint: '<text>', requiresArgument: true },
     { command: 'link', hint: '<url>', requiresArgument: true },
     { command: 'energy', hint: '<level>', requiresArgument: true },
     { command: 'priority', hint: '<level>', requiresArgument: true },
+    { command: 'estimate', hint: '<duration>', requiresArgument: true },
+    { command: 'duration', hint: '<duration>', requiresArgument: true },
     { command: 'area', hint: '<name>', requiresArgument: true },
     { command: 'next', requiresArgument: false },
     { command: 'waiting', requiresArgument: false },
@@ -132,12 +136,11 @@ const SLASH_COMMANDS: Array<{
     { command: '*', requiresArgument: false },
 ];
 
-// The parser only accepts these exact tokens for /energy: — suggest them so
-// a partial token like "l" never ends up in the task title.
+
 const ENERGY_LEVEL_VALUES = ['low', 'medium', 'high'];
 const PRIORITY_VALUES: TaskPriority[] = ['low', 'medium', 'high', 'urgent'];
 
-function getSlashCommandOptions(query: string, prioritiesEnabled: boolean): Option[] {
+function getSlashCommandOptions(query: string, prioritiesEnabled: boolean, timeEstimatesEnabled: boolean): Option[] {
     const separatorIndex = query.indexOf(':');
     const rawCommandQuery = (separatorIndex >= 0 ? query.slice(0, separatorIndex) : query).trim().toLowerCase();
     const rawValue = separatorIndex >= 0 ? query.slice(separatorIndex + 1).trim() : '';
@@ -168,13 +171,15 @@ function getSlashCommandOptions(query: string, prioritiesEnabled: boolean): Opti
     }
 
     return SLASH_COMMANDS
-        // The parser ignores /priority: while the feature is off, so suggesting
-        // it would hand the user a token that stays in their title (#1107).
+
+
         .filter(({ command }) => command !== 'priority' || prioritiesEnabled)
+        .filter(({ command }) => (command !== 'estimate' && command !== 'duration') || timeEstimatesEnabled)
         .filter(({ command }) => (
             rawCommandQuery.length === 0
-            || command.startsWith(rawCommandQuery)
-            || command.includes(rawCommandQuery)
+            || (separatorIndex >= 0 && SLASH_COMMANDS.some(option => option.command === rawCommandQuery)
+                ? command === rawCommandQuery
+                : command.startsWith(rawCommandQuery) || command.includes(rawCommandQuery))
         ))
         .map(({ command, hint, requiresArgument }) => {
             const label = requiresArgument
@@ -193,9 +198,9 @@ function getSlashCommandOptions(query: string, prioritiesEnabled: boolean): Opti
 function getTrigger(text: string, caret: number): TriggerState | null {
     if (caret < 0) return null;
     const before = text.slice(0, caret);
-    // A value may hold spaces ("/start:next friday"), but it ends where the next
-    // command starts, or "/start:now /no" would still be the /start trigger (#1259).
-    const commandMatch = /(?:^|\s)\/(\*|[a-z-]*)(?::((?:(?!\s\/(?:\*|[a-z-]*)(?::|$))[\s\S])*))?$/i.exec(before);
+
+
+    const commandMatch = /(?:^|\s)\/(\*|[a-z-]*)(?::((?:(?!\s(?:\/(?:\*|[a-z-]*)(?::|$)|[+@#!%]))[\s\S])*))?$/i.exec(before);
     if (commandMatch) {
         const rawMatch = commandMatch[0] ?? '';
         const slashOffset = rawMatch.indexOf('/');
@@ -209,6 +214,13 @@ function getTrigger(text: string, caret: number): TriggerState | null {
             };
         }
     }
+    const captureTrigger = captureAutocompleteTrigger(text, caret);
+    if (captureTrigger) return {
+        type: captureTrigger.marker === '+' ? 'project' : captureTrigger.marker === '@' ? 'context' : 'tag',
+        start: captureTrigger.start,
+        end: captureTrigger.end,
+        query: captureTrigger.query,
+    };
     const lastSpace = Math.max(before.lastIndexOf(' '), before.lastIndexOf('\n'), before.lastIndexOf('\t'));
     const start = lastSpace + 1;
     const token = before.slice(start);
@@ -294,13 +306,16 @@ export function TaskInput({
     });
     const pendingSelectionRef = useRef<PendingSelectionRestore | null>(null);
     const undoRef = useRef<Array<{ value: string; selection: InputSelection }>>([]);
+    const blurCloseTimerRef = useRef<number | undefined>(undefined);
+    useEffect(() => () => window.clearTimeout(blurCloseTimerRef.current), []);
     const prioritiesEnabled = useTaskStore((state) => resolveFeatureFlags(state.settings).priorities);
+    const timeEstimatesEnabled = useTaskStore((state) => resolveFeatureFlags(state.settings).timeEstimates);
 
     const options = useMemo<Option[]>(() => {
         if (!trigger) return [];
         const query = trigger.query.trim().toLowerCase();
         if (trigger.type === 'command') {
-            return getSlashCommandOptions(trigger.query, prioritiesEnabled);
+            return getSlashCommandOptions(trigger.query, prioritiesEnabled, timeEstimatesEnabled);
         }
         if (trigger.type === 'project') {
             const activeProjects = projects.filter((project) => project.status !== 'archived');
@@ -362,7 +377,7 @@ export function TaskInput({
             label: token,
             value: token,
         }));
-    }, [trigger, projects, contexts, contextHistory, areas, people, prioritiesEnabled]);
+    }, [trigger, projects, contexts, contextHistory, areas, people, prioritiesEnabled, timeEstimatesEnabled]);
 
     const closeTrigger = () => {
         setTrigger(null);
@@ -530,20 +545,14 @@ export function TaskInput({
                 return;
             }
         }
-        if (activeTrigger.type === 'project') {
-            tokenValue = `+${tokenValue}`;
-        } else if (activeTrigger.type === 'area') {
-            tokenValue = `!${tokenValue}`;
-        } else if (activeTrigger.type === 'person') {
-            // Quote multi-word names so the parser never swallows title words
-            // at call sites that do not pass knownPeople.
-            tokenValue = /\s/.test(tokenValue) ? `%"${tokenValue}"` : `%${tokenValue}`;
-        } else if (activeTrigger.type === 'tag') {
-            tokenValue = tokenValue.startsWith('#') ? tokenValue : `#${tokenValue}`;
-        } else if (activeTrigger.type === 'command' && option.kind === 'command') {
+        if (activeTrigger.type === 'command' && option.kind === 'command') {
             tokenValue = option.requiresArgument ? `/${option.command}:${option.value}` : `/${option.command}`;
         } else {
-            tokenValue = tokenValue.startsWith('@') ? tokenValue : `@${tokenValue}`;
+            const marker = activeTrigger.type === 'project' ? '+' : activeTrigger.type === 'area' ? '!'
+                : activeTrigger.type === 'person' ? '%' : activeTrigger.type === 'tag' ? '#' : '@';
+            const name = (activeTrigger.type === 'tag' || activeTrigger.type === 'context') && tokenValue.startsWith(marker)
+                ? tokenValue.slice(1) : tokenValue;
+            tokenValue = marker + (/\s|["\\]/u.test(name) ? JSON.stringify(name) : name);
         }
 
         const before = active.text.slice(0, activeTrigger.start);
@@ -559,6 +568,7 @@ export function TaskInput({
     };
 
     const handleKeyDown: KeyboardEventHandler<InputElement> = async (event) => {
+        if (isImeComposing(event)) return;
         const lowerKey = event.key.toLowerCase();
         if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && lowerKey === 'z') {
             const previousEntry = undoRef.current[undoRef.current.length - 1];
@@ -571,10 +581,6 @@ export function TaskInput({
                 scheduleSelectionRestore(previousEntry.selection);
                 return;
             }
-        }
-        if (event.nativeEvent.isComposing || event.key === 'Process') {
-            onKeyDown?.(event as KeyboardEvent<HTMLInputElement>);
-            return;
         }
         if (trigger && options.length > 0) {
             if (event.key === 'ArrowDown') {
@@ -589,8 +595,8 @@ export function TaskInput({
                 setSelectedIndex((prev) => (prev - 1 + options.length) % options.length);
                 return;
             }
-            // Only plain Enter picks a suggestion; modified Enter falls through
-            // so consumer shortcuts (Ctrl+Enter save & edit) win over the popup.
+
+
             if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -662,7 +668,7 @@ export function TaskInput({
                     updateTrigger(target.value, target.selectionStart ?? target.value.length);
                 }}
                 onBlur={() => {
-                    window.setTimeout(() => closeTrigger(), 250);
+                    blurCloseTimerRef.current = window.setTimeout(() => closeTrigger(), 250);
                 }}
                 placeholder={placeholder}
                 role="combobox"

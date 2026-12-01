@@ -93,7 +93,37 @@ Or let an MCP client launch it through npx:
 
 The npm package is read-only by default. Add `--write` only when you explicitly want add/update/complete/delete tools enabled.
 
+### Container (Cloud/API only)
+
+Use `ghcr.io/dongdongbh/mindwtr-mcp:1.1.15`. Image tags follow the **MCP helper version**, not the desktop version. The image supports Linux amd64 and arm64, runs as a non-root user, and needs no writable volume. It omits the optional SQLite addon: direct database mode is unsupported. Connect to Cloud through its API; never mount the Cloud data directory into this container.
+
+Set `MINDWTR_MCP_CLOUD_URL` and `MINDWTR_MCP_CLOUD_TOKEN` in the launching environment, then let your MCP client run:
+
+```bash
+docker run --rm -i --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  -e MINDWTR_MCP_CLOUD_URL -e MINDWTR_MCP_CLOUD_TOKEN \
+  ghcr.io/dongdongbh/mindwtr-mcp:1.1.15
+```
+
+Podman accepts the same arguments. Keep stdin open with `-i`; do not allocate a TTY (`-t`). Stdio needs no published port. Add `--write` after the image name only to enable mutations. HTTPS is the default; trusted private HTTP Cloud deployments must explicitly add `--cloud-allow-insecure-http=true`. Backend errors never switch to a local database. Local API mode retains its loopback-only URL restriction, so a separate container network cannot reach a desktop API through an arbitrary service hostname.
+
+For ToolHive on Kubernetes, start with [`docker/mcp/toolhive.yaml`](../../docker/mcp/toolhive.yaml). Install the [ToolHive operator](https://docs.stacklok.com/toolhive/guides-k8s/quickstart), create a Kubernetes Secret named `mindwtr-cloud` with a `token` entry in the same namespace, and replace the example HTTPS Cloud URL before applying the manifest. ToolHive attaches to stdio; no MCP HTTP listener is needed. Use `spec.args: ["--write"]` only when writes are intended, and allow outbound access to the Cloud endpoint in your network policy. No shared task volume is required.
+
+For direct Streamable HTTP, use a separate randomly generated `MINDWTR_MCP_HTTP_TOKEN` of at least 16 characters:
+
+```bash
+docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  -p 127.0.0.1:8722:8722 \
+  -e MINDWTR_MCP_CLOUD_URL -e MINDWTR_MCP_CLOUD_TOKEN \
+  -e MINDWTR_MCP_HTTP_TOKEN \
+  ghcr.io/dongdongbh/mindwtr-mcp:1.1.15 --http --http-host 0.0.0.0
+```
+
+Clients connect to `/mcp` with the HTTP token. The Cloud token authenticates outgoing requests; the HTTP token authenticates incoming MCP clients. Keep them distinct. Use a TLS reverse proxy for remote access. The host port above is published only on loopback.
+
 ### Desktop Local API mode
+
+The updated Bun API helper also supplies task versions and protected writes. Keep version tokens with the server and workspace that issued them; they are not portable between implementations. Its create receipts are separate local records with the same seven-day retention and 10,000-live-receipt limit. Check the connected server’s health capabilities; the helper does not advertise desktop conditional task-list GET support.
 
 > Requires mindwtr-mcp 1.1.11 or later.
 
@@ -121,16 +151,30 @@ Use the port shown in Settings. `MINDWTR_MCP_API_URL` can replace `--api-url`. U
 
 Writes remain disabled unless explicitly enabled with `--write`. If the app is closed or the token is invalid, the helper returns an error. A timed-out write may have reached the app: inspect the task before retrying, as the helper does not retry writes automatically.
 
+Desktop 1.3.8 adds optional protection for task creation and edits in Local API mode:
+
+- `mindwtr_add_task` accepts `idempotencyKey`, 1–128 visible ASCII characters without spaces. Keep the same key and identical input when retrying an uncertain create, including attachment links. The desktop retains the original result for seven days, even if that task is later edited or deleted. Different input with the same key returns `idempotency_conflict`. A full receipt store returns `idempotency_capacity`; retry later with the same key and input.
+- `mindwtr_get_task`, task creation, and task edits return `{ "task": { ... }, "version": "sha256-..." }`. Pass the version unchanged as `expectedVersion` to `mindwtr_update_task`. A stale edit returns `task_version_conflict`; read the task again and review the changes before retrying. An edit that changes nothing preserves the version.
+
+The next desktop release also returns a sibling `versions` map from `mindwtr_list_tasks`, keyed by task ID, so conditional edits do not need a separate read for every listed task. `mindwtr_complete_task` accepts optional `expectedVersion` in Local API mode and uses a protected `/v2` endpoint; a stale completion makes no changes or recurring successor. The built-in desktop MCP server supports the same condition on `mindwtr_archive_task`. Task objects remain unchanged in list responses.
+
+Both arguments are optional. Without them, writes keep their existing behavior. Protected requests use versioned desktop endpoints and fail on older desktop versions without falling back to an unprotected write. Older desktop reads can omit `version`. These arguments are unavailable in Cloud and direct SQLite mode; unsupported task input fields are rejected. Attachment replacement and lifecycle restrictions below still apply.
+
 | MCP capability | Desktop Local API support |
 | --- | --- |
 | List/get tasks | Supported, including rich search operators, date filters, sorting and pagination |
 | Create tasks | Explicit title and fields; `quickAdd` is unavailable |
 | Update/complete/delete/restore tasks | Supported through the API's corresponding endpoints; terminal status changes cannot be submitted as ordinary edits |
 | List/get/create/update/delete projects | Supported for the API's basic project fields: title, color, status, Area and sequential behavior |
-| List areas | Supported |
-| Sections, managed people, Area writes | Unavailable; these tools are hidden in API mode |
-| GTD availability `view` | Unavailable because the API does not expose the required section snapshot |
+| List/create areas | Supported; creation reuses a live same-name area unchanged or restores a deleted same-name identity |
+| View section catalogue and project assignments | Unavailable; task assignments by known ID are supported |
+| Sections, managed people, remaining Area writes | Section/people lists are supported; single lookups and remaining writes are unavailable |
+| GTD availability `view` | Unavailable because the API does not expose the required view-section and settings snapshot |
 | Replacing attachment links | Unavailable because the API does not provide conditional attachment updates |
+
+`mindwtr_reopen_task` is available in Local API mode for ordinary done/archived tasks. Supply `{id,status?,expectedVersion?}`; status defaults to `next` and accepts `inbox`, `next`, `waiting`, or `someday`. It uses the new `/tasks/:id/reopen` endpoint without fallback, returns the task/version, and checks the optional condition inside the SQLite transaction. A retry already at that target is unchanged. A different active status conflicts. Parent reactivation restores only eligible archive-owned sections and keeps finished siblings finished. Deleted/purged tasks and terminal tasks with any non-null recurrence metadata are refused; the latter return `recurrence_requires_app` and require the app. This operation does not restore Trash.
+
+`mindwtr_add_area` accepts `{name,color?,icon?}`. Names are trimmed, limited to 200 UTF-16 units, and matched without case. A live match wins over a deleted match and returns unchanged with response-only `existing: true`, ignoring supplied props. A deleted match retains its ID and restores only children carrying its exact legacy cascade deletion timestamp. Independently deleted and detached children stay as they are; supplied color respects project color overrides. Fresh creation follows all retained areas in order. These effects commit atomically and require write permission. Area update/delete remain unavailable in Local API mode.
 
 Other unsupported fields are rejected before a write. The desktop API's recurrence limitations also apply; some recurring completions must be performed in the app. This backend does not promise full SQLite/Cloud tool parity.
 
@@ -141,12 +185,12 @@ Other unsupported fields are rejected before a write. The desktop API's recurren
 Use Cloud mode when you run your own Mindwtr Cloud server and want MCP tools without pointing the helper at a local SQLite database:
 
 ```bash
+MINDWTR_MCP_CLOUD_TOKEN="$MINDWTR_TOKEN" \
 npx -y mindwtr-mcp \
-  --cloud-url "https://mindwtr.example.com" \
-  --cloud-token "$MINDWTR_TOKEN"
+  --cloud-url "https://mindwtr.example.com"
 ```
 
-Or pass the same values through environment variables:
+Pass bearer tokens through the environment to keep them out of process arguments. The `--cloud-token` flag remains supported. You can also pass the URL through the environment:
 
 ```bash
 MINDWTR_MCP_CLOUD_URL="https://mindwtr.example.com" \
@@ -165,8 +209,11 @@ For private HTTP test deployments, local/private HTTP URLs are allowed by the sh
 By default `mindwtr-mcp` only speaks stdio. Pass `--http` to also (instead of stdio) serve a stateless streamable-HTTP MCP endpoint, so you can point a remote MCP client at a URL — the motivating case is [Gemini Spark](https://gemini.google.com) "custom apps", which take an MCP server URL. HTTP mode works with all three backends.
 
 ```bash
-mindwtr-mcp --http --http-token "$(openssl rand -hex 32)" --db "/path/to/mindwtr.db"
+export MINDWTR_MCP_HTTP_TOKEN="$(openssl rand -hex 32)"
+mindwtr-mcp --http --db "/path/to/mindwtr.db"
 ```
+
+Configure the remote MCP client with the same token from `MINDWTR_MCP_HTTP_TOKEN`. Use a randomly generated token; the minimum length does not guarantee a strong secret. Passing it through the environment keeps it out of process arguments; `--http-token` remains supported.
 
 Flags (all have `MINDWTR_MCP_HTTP*` env var equivalents):
 
@@ -177,7 +224,7 @@ Flags (all have `MINDWTR_MCP_HTTP*` env var equivalents):
 
 The desktop app's built-in MCP server also uses port `8722`. If it is on, pass another port with `--http-port`, for example `--http-port 8723`.
 
-The MCP endpoint is `POST /mcp` and requires `Authorization: Bearer <token>` on every request; `GET /healthz` returns `200 ok` without auth for reverse-proxy health checks. Requests without a valid token get `401`; repeated authentication failures get `429` with a `Retry-After` header. Bodies over 1 MiB get `413`. When HTTP mode is on, the server does not also connect a stdio transport — it stays alive as long as the HTTP server is listening, not stdin.
+The MCP endpoint is `POST /mcp` and requires `Authorization: Bearer <token>` on every request; `GET /healthz` returns `200 ok` without auth for reverse-proxy health checks. Requests without a valid token get `401`; repeated authentication failures get `429` with a `Retry-After` header. This response does not block further token checks: a valid token still succeeds, so it is not a brute-force lockout. Bodies over 1 MiB get `413`. When HTTP mode is on, the server does not also connect a stdio transport — it stays alive as long as the HTTP server is listening, not stdin.
 
 There is no built-in TLS termination or rate limiting for authenticated requests. If you're exposing this beyond localhost, put a reverse proxy (e.g. Caddy, nginx) in front for TLS and put the resulting `https://` URL (plus your token) into the remote MCP client.
 
@@ -269,11 +316,13 @@ mindwtr-mcp --db "/path/to/mindwtr.db"
 
 ### Desktop app toggle?
 
-The desktop app has **Settings → Integrations → Local MCP server (advanced)**. Access is disabled and read-only by default. Enable it and copy connection details for a client supporting authenticated Streamable HTTP at `http://127.0.0.1:8722/mcp`. Configuration syntax depends on the client; stdio-only clients can continue using this standalone helper.
+The desktop app has **Settings → Integrations → Local MCP server (advanced)**. Access is disabled and read-only by default. Enable it and copy connection details for a client supporting authenticated Streamable HTTP. The default endpoint is `http://127.0.0.1:8722/mcp`; **Advanced** lets you choose a port from 1024 to 65535. Save the port, then update your client's connection details. The server remains bound to loopback.
 
-Enable **Allow changes** only to permit creating, editing, and deleting tasks and projects, including completing tasks. Connected AI clients can read exposed Mindwtr data and may send it to their provider. Keep the copied bearer token private; regenerating it disconnects old clients.
+Starting with v1.3.7, **Allow task and project edits** permits creating, editing, completing, and restoring tasks, and creating or editing projects. **Advanced** has separate **Allow archiving** and **Allow deletion** permissions. Each permission is independent; all start off on a new installation. Existing installations that enabled **Allow changes** retain their previous deletion permission, which can now be disabled separately. Archiving requires an explicit new grant. Updates that combine ordinary edits with archive/cancellation changes require both permissions. The dedicated `mindwtr_archive_task` tool uses the app's archive operation without completing the task or generating a recurring occurrence. Deletion remains soft deletion.
 
-The built-in server runs inside the desktop app and shares its task and project operations with the Local API. You do not need to enable the Local API. Closing to the tray keeps it running; disabling MCP or quitting stops it. A startup failure or occupied port is shown in Settings with Retry. The app must stay available. This mode does not provide remote ChatGPT access, a tunnel, or hosting, and has the same supported operations as the Local API backend above.
+**Copy for Codex** provides TOML for `~/.codex/config.toml`. Add or replace the `mcp_servers.mindwtr` entry while preserving your other configuration; Mindwtr does not edit that file. **Copy connection details** retains the JSON format for clients using `mcpServers`. Both include a private bearer token. Connected AI clients can read exposed Mindwtr data and may send it to their provider. Regenerating the token disconnects old clients.
+
+The built-in server runs inside the desktop app and shares its task and project operations with the Local API. You do not need to enable the Local API. Closing to the tray keeps it running; disabling MCP or quitting stops it. A startup failure or occupied port is shown in Settings with Retry. This mode does not provide remote ChatGPT access, a tunnel, or hosting. The standalone helper's backend-specific capabilities and `--write` flag are separate from these desktop permissions.
 
 Source builds compile the built-in server with the desktop Rust application; no separate MCP executable or runtime is bundled.
 
@@ -463,6 +512,7 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
   - Input: `{}`
 - `mindwtr_get_project`
   - Input: `{ id, includeDeleted? }`
+- `mindwtr_list_view_sections` — view section IDs, titles and order; optional `view`: `someday`, `waiting`, or `focus` (SQLite/Cloud)
 - `mindwtr_list_sections`
   - Input: `{ projectId?, includeDeleted? }`
 - `mindwtr_get_section`
@@ -476,9 +526,11 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
 - `mindwtr_get_task`
   - Input: `{ id, includeDeleted? }`
 - `mindwtr_add_task` **(requires `--write`)**
-  - Input: `{ title? | quickAdd?, status?, projectId?, sectionId?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, repeatReminderMinutes?, attachments? }`
+  - Input: `{ title? | quickAdd?, status?, projectId?, sectionId?, viewSectionIds?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, reminderPolicy?, repeatReminderMinutes?, dueReminderLeadMinutes?, startReminderLeadMinutes?, attachments? }`
 - `mindwtr_update_task` **(requires `--write`)**
-  - Input: `{ id, title?, status?, projectId?, sectionId?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, repeatReminderMinutes?, order?, boardOrder?, focusOrder?, attachments? }`
+  - Input: `{ id, title?, status?, projectId?, sectionId?, viewSectionIds?, areaId?, dueDate?, startTime?, cancelledAt?, reviewAt?, recurrence?, contexts?, tags?, description?, priority?, energyLevel?, assignedTo?, timeEstimate?, taskMode?, relativeStartOffset?, showFutureRecurrence?, pushCount?, checklist?, textDirection?, location?, isFocusedToday?, timeSpentMinutes?, suppressMindwtrReminders?, reminderPolicy?, repeatReminderMinutes?, dueReminderLeadMinutes?, startReminderLeadMinutes?, order?, boardOrder?, focusOrder?, attachments? }`
+  - `startReminderLeadMinutes`: `0` (Off), `5`, `15`, `30`, or `60` minutes before an explicit start time. Omitted legacy values remain off; date-only starts do not schedule an alert.
+  - `reminderPolicy` accepts `inherit`, `send`, or `skip` for start/due reminders. Use `inherit` to follow the library default; `null` is not accepted. Existing tasks retain their legacy reminder choice until explicitly changed.
   - `recurrence` accepts a recurrence object or an RFC 5545 RRULE string. Pass `null` to clear it.
   - `attachments` holds link attachments only (`{ id?, title?, uri }`, e.g. `obsidian://`, `file://` or `https://`). The list you pass is the complete set of links: links you leave out are removed, file attachments are never touched, and `null` clears every link.
   - `cancelledAt` is an ISO timestamp with timezone. Setting it closes the task as cancelled (`archived`) without counting it as completed or generating its next recurrence. Moving it to an active status or completing it clears cancellation. Update every syncing client before using cancellation; older writers can discard the marker.
@@ -489,9 +541,9 @@ Any MCP-compatible client can work as long as it can launch a **stdio** server w
 - `mindwtr_restore_task` **(requires `--write`)**
   - Input: `{ id }`
 - `mindwtr_add_project` **(requires `--write`)**
-  - Input: `{ title, color?, status?, areaId?, isSequential?, isFocused?, dueDate?, startDate?, cancelledAt?, reviewAt?, supportNotes?, attachments? }`
+  - Input: `{ title, color?, status?, areaId?, isSequential?, isFocused?, viewSectionIds?, dueDate?, startDate?, cancelledAt?, reviewAt?, supportNotes?, attachments? }`
 - `mindwtr_update_project` **(requires `--write`)**
-  - Input: `{ id, title?, color?, status?, areaId?, isSequential?, isFocused?, dueDate?, startDate?, cancelledAt?, reviewAt?, supportNotes?, attachments? }`
+  - Input: `{ id, title?, color?, status?, areaId?, isSequential?, isFocused?, viewSectionIds?, dueDate?, startDate?, cancelledAt?, reviewAt?, supportNotes?, attachments? }`
   - `attachments` follows the same rule as `mindwtr_update_task`: link attachments only, the list is the complete set of links, and `null` clears them.
 - `mindwtr_delete_project` **(requires `--write`)**
   - Input: `{ id }`
@@ -605,3 +657,24 @@ The SQLite details below apply to direct database mode. Local API mode uses the 
 
 - This MCP server targets the SQLite database used by the desktop app, with mutations routed through `@mindwtr/core`.
 - Keep an eye on schema changes across app versions (update queries if needed).
+
+### View section assignments
+
+In SQLite and Cloud mode, call `mindwtr_list_view_sections` (optionally with
+`{"view":"someday"}`) to resolve section IDs and titles. The result is
+`{"viewSections":[{"view":"someday","id":"books","title":"Books","order":0}]}`.
+These are view headings, separate from project sections returned by
+`mindwtr_list_sections`. Create or rename view headings in the Mindwtr app.
+
+Task and project create/update tools accept `viewSectionIds`, for example
+`{"someday":"books","waiting":"people"}`. Assigning a heading does not change
+the entity's status. Updates replace the **whole map**: include other view
+assignments you want to retain. Omit the field to preserve assignments; pass
+`{}` or, on update, `null` to clear all assignments. To clear one view, send the
+map containing only the other assignments. Values must be nonempty section-ID
+strings; unknown view names remain supported for compatibility with newer apps.
+
+The catalogue works in read-only mode. Assignment writes require `--write`.
+Cloud mode uses the existing data endpoint and works with Mindwtr Cloud 1.3.7.
+Desktop Local API mode supports task assignments by known ID, but does not expose
+the view section catalogue or project assignments; unsupported inputs are rejected.

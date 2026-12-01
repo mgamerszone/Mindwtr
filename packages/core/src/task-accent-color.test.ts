@@ -40,7 +40,7 @@ const maps = (projects: Project[], areas: Area[]) => [
 
 describe('getTaskAccentColor', () => {
     it('uses an explicitly chosen project color', () => {
-        const [projects, areas] = maps([project({ color: '#f97316', areaId: 'a1' })], [area({ color: '#8b5cf6' })]);
+        const [projects, areas] = maps([project({ colorOverride: '#f97316', areaId: 'a1' })], [area({ color: '#8b5cf6' })]);
         expect(getTaskAccentColor(task({ projectId: 'p1' }), projects, areas)).toBe('#f97316');
     });
 
@@ -62,9 +62,16 @@ describe('getTaskAccentColor', () => {
 });
 
 describe('getProjectAccentColor', () => {
+    it('keeps explicit same-hue and default-grey choices independent of the area', () => {
+        const [, areas] = maps([], [area({ color: '#8b5cf6' })]);
+        expect(getProjectAccentColor(project({ colorOverride: '#8b5cf6', areaId: 'a1' }), areas)).toBe('#8b5cf6');
+        expect(getProjectAccentColor(project({ colorOverride: DEFAULT_PROJECT_COLOR, areaId: 'a1' }), areas)).toBe(DEFAULT_PROJECT_COLOR);
+        expect(getProjectAccentColor(project({ color: '#ef4444', areaId: 'a1' }), areas)).toBe('#8b5cf6');
+        expect(getProjectAccentColor(project({ color: '#ef4444' }), areas)).toBe('#ef4444');
+    });
     it('uses an explicitly chosen project color over the area', () => {
         const [, areas] = maps([], [area({ color: '#8b5cf6' })]);
-        expect(getProjectAccentColor(project({ color: '#f97316', areaId: 'a1' }), areas)).toBe('#f97316');
+        expect(getProjectAccentColor(project({ colorOverride: '#f97316', areaId: 'a1' }), areas)).toBe('#f97316');
     });
 
     it('falls through the never-changed default project color to the area color', () => {
@@ -89,5 +96,22 @@ describe('getAccentTint', () => {
         expect(getAccentTint(undefined)).toBeUndefined();
         expect(getAccentTint('hsl(var(--primary))')).toBeUndefined();
         expect(getAccentTint('#fff')).toBeUndefined();
+    });
+});
+
+describe('eink accent colors', () => {
+    it('draws chosen accents black on the eink preset and keeps other themes chromatic', () => {
+        const blue = area({ color: '#0000ff' });
+        const areaById = new Map([[blue.id, blue]]);
+        expect(getProjectAccentColor(project({ colorOverride: '#ff0000' }), areaById, 'eink')).toBe('#000000');
+        expect(getProjectAccentColor(project({ areaId: 'a1' }), areaById, 'eink')).toBe('#000000');
+        expect(getProjectAccentColor(project({ areaId: 'a1' }), areaById)).toBe('#0000ff');
+        expect(getTaskAccentColor(task({ areaId: 'a1' }), new Map(), areaById, 'eink')).toBe('#000000');
+        expect(getTaskAccentColor(task({ areaId: 'a1' }), new Map(), areaById, 'light')).toBe('#0000ff');
+    });
+
+    it('keeps an accent-less task undefined so the themed fallback applies', () => {
+        expect(getTaskAccentColor(task({}), new Map(), new Map(), 'eink')).toBeUndefined();
+        expect(getProjectAccentColor(project({}), new Map(), 'eink')).toBeUndefined();
     });
 });

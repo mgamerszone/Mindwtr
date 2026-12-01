@@ -1,3 +1,5 @@
+import { getProjectAccentColor } from './task-accent-color';
+import { getTaskReminderPolicy } from './task-reminder-policy';
 import { formatTimeEstimateLabel, resolveTimeEstimateOptions } from './calendar-scheduling';
 import { DEFAULT_PROJECT_COLOR } from './color-constants';
 import {
@@ -32,7 +34,7 @@ import {
     type ProcessInboxWorkflowEvent,
     type ProcessInboxWorkflowFields,
 } from './process-inbox-workflow';
-import { filterProjectsBySelectedArea, getProjectChoiceState, isSelectableProjectForTaskAssignment } from './project-utils';
+import { filterProjectsBySelectedArea, getProjectChoiceState, getProjectSectionsForView, groupProjectsForPicker, isSelectableProjectForTaskAssignment } from './project-utils';
 import type { StoreActionResult } from './store-types';
 import { findSimilarTasks, type TaskSimilarityIndex } from './task-similarity';
 import { collectTaskTokenUsage } from './task-token-usage';
@@ -44,6 +46,7 @@ import type {
     Area,
     Person,
     Project,
+    Section,
     Task,
     TaskEnergyLevel,
     TaskPriority,
@@ -51,12 +54,6 @@ import type {
     TimeEstimate,
 } from './types';
 
-/**
- * React Native's Process Inbox, without React: the step sequence, each step's
- * choices, the draft a user edits while clarifying, the suggestions, the store
- * writes each decision becomes, and the labels. The mobile modal and the native
- * host contract both run on these functions.
- */
 
 type Translate = (key: string) => string;
 
@@ -76,15 +73,15 @@ export type ProcessInboxActionabilityChoice = 'actionable' | 'later' | 'incubate
 export type ProcessInboxTwoMinuteChoice = 'yes' | 'no';
 export type ProcessInboxExecutionChoice = 'defer' | 'delegate';
 export type ProcessInboxScheduleField = 'startTime' | 'dueDate' | 'reviewAt';
-/** Which decision landed: it picks the Undo toast wording. */
+
 export type ProcessInboxCommitted = 'trash' | Extract<TaskStatus, 'next' | 'waiting' | 'someday' | 'reference' | 'done'>;
 
-/** The answers given so far for the task on screen. */
+
 export type ProcessInboxAnswers = {
     actionability: ProcessInboxActionabilityChoice | null;
     twoMinute: ProcessInboxTwoMinuteChoice | null;
     execution: ProcessInboxExecutionChoice | null;
-    /** "More than one step?" was answered for this task. */
+
     oneActionAnswered: boolean;
 };
 
@@ -99,19 +96,13 @@ type FlowPlan = Pick<ProcessInboxPlan, 'twoMinuteEnabled' | 'twoMinuteFirst'> & 
     visibleFields: Pick<ProcessInboxPlan['visibleFields'], 'project'>;
 };
 
-// ---------------------------------------------------------------------------
-// The queue and the title parser
 
-/**
- * The processing queue: Inbox items plus Someday items whose return date has
- * come, in store order. Not the area-filtered visible tasks: the queue is global.
- */
 export function selectProcessInboxQueue(tasks: readonly Task[], projects: readonly Project[], now: Date = new Date()): Task[] {
     const projectById = new Map(projects.map((project) => [project.id, project]));
     return selectProcessInboxCandidates(tasks, (task) => isTaskVisibleInInbox(task, { projectById }), now);
 }
 
-/** The processing title's quick-add parser, with the store's known tokens, people, projects and areas. */
+
 export function createProcessInboxTitleParser(input: {
     settings: AppSettings | undefined;
     tasks: Task[];
@@ -123,15 +114,13 @@ export function createProcessInboxTitleParser(input: {
     return (title) => parseProcessInboxTitleInput(title, { projects: input.projects, areas: input.areas, parseOptions });
 }
 
-// ---------------------------------------------------------------------------
-// Steps
 
 export function getProcessInboxEntryStep(mode: ProcessInboxMode, plan: FlowPlan): ProcessInboxStep {
     if (mode === 'quick') return 'decisions';
     return plan.twoMinuteEnabled && plan.twoMinuteFirst ? 'twoMinute' : 'actionable';
 }
 
-/** One question per screen. Quick mode replaces only the entry screen. */
+
 export function resolveProcessInboxStep(
     answers: ProcessInboxAnswers,
     mode: ProcessInboxMode,
@@ -161,7 +150,7 @@ export function isProcessInboxTerminalStep(step: ProcessInboxStep): boolean {
     return step === 'someday' || step === 'later' || step === 'incubate' || step === 'waiting' || step === 'file';
 }
 
-/** The destination the step's File it button commits, for the Undo toast. */
+
 export function getProcessInboxTerminalOutcome(step: ProcessInboxStep): ProcessInboxCommitted {
     if (step === 'waiting') return 'waiting';
     return step === 'incubate' || step === 'someday' ? 'someday' : 'next';
@@ -194,10 +183,7 @@ export function chooseProcessInboxExecution(
     return { ...answers, execution: choice };
 }
 
-/**
- * Step back to an earlier question: clearing one answer clears everything the
- * flow derived from it, so the next step can never be reached out of order.
- */
+
 export function clearProcessInboxDecision(
     answers: ProcessInboxAnswers,
     level: 'actionability' | 'twoMinute' | 'execution',
@@ -211,24 +197,24 @@ export function clearProcessInboxDecision(
     };
 }
 
-/** Quick mode answers the whole tree in one tap and lands on the follow-up, if any. */
+
 export function chooseQuickProcessInboxDestination(
     answers: ProcessInboxAnswers,
     destination: 'next' | 'project' | 'later' | 'delegate',
     plan: FlowPlan,
 ): ProcessInboxAnswers {
     if (destination === 'later') return chooseProcessInboxActionability(answers, 'later', plan);
-    // 'project' falls through to the one-action question so quick mode can
-    // still split a capture into a project; the rest skip straight past it.
+
+
     return {
         actionability: 'actionable',
         twoMinute: 'no',
         execution: destination === 'delegate' ? 'delegate' : 'defer',
-        oneActionAnswered: destination !== 'project',
+        oneActionAnswered: true,
     };
 }
 
-/** The Back button. `cancelProjectConversion` asks the caller to drop the project split. */
+
 export function backProcessInboxStep(
     answers: ProcessInboxAnswers,
     mode: ProcessInboxMode,
@@ -238,7 +224,7 @@ export function backProcessInboxStep(
     if (mode === 'quick') {
         return {
             answers: { ...clearProcessInboxDecision(answers, 'actionability', plan), oneActionAnswered: false },
-            cancelProjectConversion: false,
+            cancelProjectConversion: true,
         };
     }
     if (step === 'file' && answers.oneActionAnswered) {
@@ -253,13 +239,13 @@ export function backProcessInboxStep(
     return { answers: clearProcessInboxDecision(answers, level, plan), cancelProjectConversion: false };
 }
 
-// ---------------------------------------------------------------------------
-// The task's starting values and the decision's store write
 
 export type ProcessInboxTaskDefaults = {
     title: string;
     description: string;
     projectId: string | null;
+
+    sectionId: string | null;
     areaId: string | null;
     contexts: string[];
     tags: string[];
@@ -268,12 +254,13 @@ export type ProcessInboxTaskDefaults = {
     assignedTo: string;
     timeEstimate: TimeEstimate | undefined;
     somedaySectionId: string | undefined;
-    /** "More options" starts open when the capture already carries any detail. */
+
     showAdvancedOptions: boolean;
     dates: Record<ProcessInboxScheduleField, { value: string | null; dateOnly: boolean }>;
 };
 
-export function getProcessInboxTaskDefaults(task: Task | null | undefined): ProcessInboxTaskDefaults {
+
+export function getProcessInboxTaskDefaults(task: Task | null | undefined, defaultAreaId?: string | null): ProcessInboxTaskDefaults {
     const dateDefault = (value: string | undefined) => ({
         value: value || null,
         dateOnly: Boolean(value) && !hasTimeComponent(value),
@@ -282,9 +269,10 @@ export function getProcessInboxTaskDefaults(task: Task | null | undefined): Proc
         title: task?.title ?? '',
         description: task?.description ?? '',
         projectId: task?.projectId ?? null,
-        // Keep an area assigned while the task sat in the Inbox; a project home
-        // outranks the direct area (container exclusivity).
-        areaId: task?.projectId ? null : (task?.areaId ?? null),
+        sectionId: task?.projectId ? (task.sectionId ?? null) : null,
+
+
+        areaId: task?.projectId ? null : (task?.areaId ?? defaultAreaId ?? null),
         contexts: task?.contexts ?? [],
         tags: task?.tags ?? [],
         priority: task?.priority,
@@ -317,32 +305,31 @@ export function getProcessInboxDefaultScheduleTime(settings: AppSettings | undef
     return normalizeClockTimeInput(settings?.gtd?.defaultScheduleTime) || '';
 }
 
-/**
- * A picked date as the store value. Only the calendar day survives: the
- * default schedule time, unless the date is date-only, replaces any clock time.
- */
+
 export function formatProcessInboxScheduleValue(
     value: Date | string,
     dateOnly: boolean,
     defaultScheduleTime: string,
+    time?: string,
 ): string {
     const dateOnlyValue = createDateFormatter({ calendarSystem: 'gregorian' })(value, 'yyyy-MM-dd');
-    return defaultScheduleTime && !dateOnly ? `${dateOnlyValue}T${defaultScheduleTime}` : dateOnlyValue;
+    const clock = time || defaultScheduleTime;
+    return clock && !dateOnly ? `${dateOnlyValue}T${clock}` : dateOnlyValue;
 }
 
 const formatProcessInboxStart = (date: ProcessInboxPendingDate, defaultTime: string, stored?: string): string | undefined => {
     if (!date.value) return undefined;
-    if (!stored || date.dateOnly || date.useDefaultTime || !hasTimeComponent(stored)) {
-        return formatProcessInboxScheduleValue(date.value, date.dateOnly, defaultTime);
+    if (!stored || date.dateOnly || date.useDefaultTime || date.time || !hasTimeComponent(stored)) {
+        return formatProcessInboxScheduleValue(date.value, date.dateOnly, defaultTime, date.time);
     }
     const parsed = safeParseDate(stored);
-    if (!parsed) return formatProcessInboxScheduleValue(date.value, date.dateOnly, defaultTime);
+    if (!parsed) return formatProcessInboxScheduleValue(date.value, date.dateOnly, defaultTime, date.time);
     const formatDate = createDateFormatter({ calendarSystem: 'gregorian' });
     const day = formatDate(date.value, 'yyyy-MM-dd');
     return day === formatDate(parsed, 'yyyy-MM-dd') ? stored : `${day}T${formatDate(parsed, 'HH:mm')}`;
 };
 
-export type ProcessInboxPendingDate = { value: Date | string | null; dateOnly: boolean; useDefaultTime?: boolean };
+export type ProcessInboxPendingDate = { value: Date | string | null; dateOnly: boolean; useDefaultTime?: boolean; time?: string };
 
 export function buildProcessInboxScheduleUpdates(
     plan: Pick<ProcessInboxPlan, 'visibleFields'>,
@@ -354,12 +341,12 @@ export function buildProcessInboxScheduleUpdates(
     const updates: Partial<Task> = {};
     for (const field of ['startTime', 'dueDate', 'reviewAt'] as const) {
         if (!plan.visibleFields[field]) continue;
-        const { value, dateOnly } = dates[field];
+        const { value, dateOnly, time } = dates[field];
         updates[field] = field === 'startTime' && task?.startTime
             ? formatProcessInboxStart(dates.startTime, defaultScheduleTime, task.startTime)
             : !dirtyFields.has(field) && task?.[field]
                 ? task[field]
-                : value ? formatProcessInboxScheduleValue(value, dateOnly, defaultScheduleTime) : undefined;
+                : value ? formatProcessInboxScheduleValue(value, dateOnly, defaultScheduleTime, time) : undefined;
     }
     return updates;
 }
@@ -368,6 +355,8 @@ export type ProcessInboxParsedTitle = { title: string; props: Partial<Task>; inv
 
 export type ProcessInboxSelection = {
     projectId: string | null;
+
+    sectionId?: string | null;
     areaId: string | null;
     contexts: string[];
     tags: string[];
@@ -390,10 +379,7 @@ export type PreparedProcessInboxCommit =
     | { ok: false; reason: 'later-start-required' }
     | { ok: true; event: ProcessInboxWorkflowEvent; taskUpdates: Partial<Task> | undefined };
 
-/**
- * Turn the draft into the decision's store write: the parsed title's tokens,
- * the picked fields, the dates the user touched, and the destination policy.
- */
+
 export function prepareProcessInboxCommit(input: {
     task: Task;
     plan: ProcessInboxPlan;
@@ -440,6 +426,12 @@ export function prepareProcessInboxCommit(input: {
     }
     const dirty = input.dirtyScheduleFields;
     const clearStaleReviewAt = options.clearStaleReviewAt && !edits?.explicitDateFields.reviewAt && !dirty.has('reviewAt');
+
+
+    const sectionId = selection.sectionId || undefined;
+    const writesSection = Object.prototype.hasOwnProperty.call(selection, 'sectionId')
+        && Boolean(sectionId || task.sectionId)
+        && !Object.prototype.hasOwnProperty.call(options.fields ?? {}, 'sectionId');
     const fields = mergeParsedProcessInboxFields({
         projectId: selection.projectId ?? undefined,
         areaId: selection.areaId ?? undefined,
@@ -452,6 +444,9 @@ export function prepareProcessInboxCommit(input: {
         ...input.scheduleUpdates,
         ...options.fields,
     }, edits?.parsedFields ?? {});
+    if (writesSection) {
+        fields.sectionId = fields.projectId && fields.projectId === (selection.projectId ?? undefined) ? sectionId : undefined;
+    }
     const prepared = prepareProcessInboxDecision({
         task,
         draft: {
@@ -484,7 +479,7 @@ export type ProcessInboxCommitKind =
     | 'next'
     | 'skip';
 
-/** Each destination's decision and the draft values it carries. */
+
 export function buildProcessInboxDecisionRequest(
     kind: ProcessInboxCommitKind,
     input: {
@@ -501,7 +496,7 @@ export function buildProcessInboxDecisionRequest(
     },
 ): { ok: true; decision: ProcessInboxDecision; options: ProcessInboxCommitOptions } | { ok: false; reason: 'incubate-date-required' } {
     const format = (date: ProcessInboxPendingDate) => (
-        date.value ? formatProcessInboxScheduleValue(date.value, date.dateOnly, input.defaultScheduleTime) : undefined
+        date.value ? formatProcessInboxScheduleValue(date.value, date.dateOnly, input.defaultScheduleTime, date.time) : undefined
     );
     const staleReviewDate = isDueForReview(input.task.reviewAt, input.now ?? new Date());
     const somedayFields = (): ProcessInboxWorkflowFields => ({
@@ -555,7 +550,7 @@ export type ProcessInboxProjectConversion =
         extraActions: Array<{ draftValue: string; title: string }>;
     };
 
-/** "Yes, make it a project": the project to find or create and the actions to add to it. */
+
 export function prepareProcessInboxProjectConversion(input: {
     task: Task;
     parsedTitle: string;
@@ -585,17 +580,13 @@ export function prepareProcessInboxProjectConversion(input: {
     };
 }
 
-/** Drop one committed extra action, so a retry cannot add it twice. */
+
 export function removeProcessInboxExtraAction(drafts: readonly string[], draftValue: string): string[] {
     const committedIndex = drafts.indexOf(draftValue);
     return committedIndex < 0 ? [...drafts] : drafts.filter((_, index) => index !== committedIndex);
 }
 
-/**
- * The project split's action rows. Enter on the next action, or on the last
- * filled row, opens a new row; Add always does; each row has its own Remove.
- * Each value is the whole list after that control, or null when it does nothing.
- */
+
 export function getProcessInboxConversionRows(nextAction: string, extraActions: readonly string[]): {
     add: string[];
     submitNextAction: string[] | null;
@@ -613,7 +604,7 @@ export function getProcessInboxConversionRows(nextAction: string, extraActions: 
     };
 }
 
-/** Typing in one action row. */
+
 export function replaceProcessInboxExtraAction(extraActions: readonly string[], index: number, value: string): string[] {
     return extraActions.map((current, currentIndex) => (currentIndex === index ? value : current));
 }
@@ -628,7 +619,7 @@ export function startProcessInboxProjectConversion(input: {
     return { convertToProject: true, nextActionDraft: input.nextActionDraft.trim() || baseTitle, projectId: null, projectSearch: '' };
 }
 
-/** A project chip: picking a project home drops a direct area and ends a project split. */
+
 export function selectProcessInboxProject(projectId: string | null): {
     convertToProject: false;
     projectId: string | null;
@@ -638,7 +629,7 @@ export function selectProcessInboxProject(projectId: string | null): {
     return { convertToProject: false, projectId, ...(projectId ? { areaId: null } : {}), projectSearch: '' };
 }
 
-/** The project search's submit: pick the exact match, or create the typed project. */
+
 export function resolveProcessInboxProjectSearchSubmit(
     search: string,
     exactMatch: Project | undefined,
@@ -655,14 +646,12 @@ export function resolveProcessInboxProjectSearchSubmit(
     return { type: 'create', title, color: DEFAULT_PROJECT_COLOR, props: areaId ? { areaId } : undefined };
 }
 
-// ---------------------------------------------------------------------------
-// Suggestions
 
 export const PROCESS_INBOX_SUGGESTION_LIMIT = 6;
 export const PROCESS_INBOX_PRIORITY_OPTIONS: TaskPriority[] = ['low', 'medium', 'high', 'urgent'];
 export const PROCESS_INBOX_ENERGY_LEVEL_OPTIONS: TaskEnergyLevel[] = ['low', 'medium', 'high'];
 
-/** Contexts and tags in use, most recently used first. */
+
 export function getProcessInboxTokenPools(tasks: Task[]): { contexts: string[]; tags: string[] } {
     const pool = (selector: (task: Task) => string[] | undefined, prefix: string) => (
         collectTaskTokenUsage(tasks, selector, { prefix })
@@ -672,7 +661,7 @@ export function getProcessInboxTokenPools(tasks: Task[]): { contexts: string[]; 
     return { contexts: pool((task) => task.contexts, '@'), tags: pool((task) => task.tags, '#') };
 }
 
-/** Words from the title, note and token input that hint at a context or tag. */
+
 export function getProcessInboxSuggestionTerms(title: string, description: string, tokenInput: string): string[] {
     const raw = `${title} ${description} ${tokenInput}`.toLowerCase();
     const parts = raw
@@ -683,10 +672,7 @@ export function getProcessInboxSuggestionTerms(title: string, description: strin
     return Array.from(new Set(parts)).slice(0, 10);
 }
 
-/**
- * Copilot token ranking: drop what is already selected, float the tokens the
- * typed terms hint at, keep the rest in pool order behind them.
- */
+
 export function rankProcessInboxTokenSuggestions(
     pool: readonly string[],
     selected: Iterable<string>,
@@ -706,7 +692,7 @@ export function rankProcessInboxTokenSuggestions(
 
 export type ProcessInboxTokenVisibility = { contexts: boolean; tags: boolean };
 
-/** Matches for the token being typed, from the visible kinds. */
+
 export function getProcessInboxTokenSuggestions(input: {
     tokenInput: string;
     pools: { contexts: readonly string[]; tags: readonly string[] };
@@ -735,11 +721,7 @@ export function toggleProcessInboxToken(list: readonly string[], token: string):
 
 type TokenLists = { contexts: string[]; tags: string[] };
 
-/**
- * The token input's Add. `kind` is how a surface that shows contexts and tags
- * separately says which one an unprefixed entry belongs to; without it the
- * prefix decides. Returns null when there is nothing to add.
- */
+
 export function addProcessInboxToken(input: TokenLists & {
     tokenInput: string;
     kind?: 'context' | 'tag';
@@ -764,7 +746,7 @@ export function addProcessInboxToken(input: TokenLists & {
     return { contexts: input.contexts, tags: input.tags };
 }
 
-/** A suggestion chip. Returns null when the chip does nothing (hidden kind, or a context already picked). */
+
 export function applyProcessInboxTokenSuggestion(input: TokenLists & {
     token: string;
     visible: ProcessInboxTokenVisibility;
@@ -778,10 +760,7 @@ export function applyProcessInboxTokenSuggestion(input: TokenLists & {
     return { contexts: [...input.contexts, token], tags: input.tags };
 }
 
-/**
- * A contexts or tags input's lists. Typed matches show once, above the ranked
- * suggestions; an unprefixed entry belongs to the one kind on screen.
- */
+
 export function getProcessInboxTokenSection(input: {
     showContexts: boolean;
     showTags: boolean;
@@ -792,7 +771,7 @@ export function getProcessInboxTokenSection(input: {
     suggestions: string[];
     contextSuggestions: string[];
     tagSuggestions: string[];
-    /** A literal placeholder, or null for the translated generic one. */
+
     placeholder: '@home' | '#deep-work' | null;
     addKind: 'context' | 'tag' | undefined;
 } {
@@ -808,7 +787,7 @@ export function getProcessInboxTokenSection(input: {
     };
 }
 
-/** A similar task's second line: its status, then its project. */
+
 export function formatProcessInboxSimilarTaskMeta(t: Translate, task: Pick<Task, 'status'>, projectTitle: string | undefined): string {
     const status = tFallback(t, `status.${task.status}`, task.status);
     return projectTitle ? `${status} • ${projectTitle}` : status;
@@ -822,14 +801,21 @@ export function getProcessInboxPersonSuggestions(
     return getPersonSuggestionNames(people as Person[], tasks, value, PROCESS_INBOX_SUGGESTION_LIMIT);
 }
 
-/** The project picker: the selected area's projects, or every match for the search. */
+
+export type ProcessInboxProjectBrowseScope = { kind: 'all' } | { kind: 'none' } | { kind: 'area'; areaId: string };
+
 export function getProcessInboxProjectChoices(
     projects: Project[],
     areaId: string | null,
     search: string,
+    browseScope?: ProcessInboxProjectBrowseScope,
 ): { filteredProjects: Project[]; exactMatch: Project | undefined } {
+    const browseProjects = browseScope?.kind === 'none'
+        ? projects.filter((project) => !project.areaId)
+        : filterProjectsBySelectedArea(projects, browseScope?.kind === 'all' ? undefined
+            : browseScope?.kind === 'area' ? browseScope.areaId : areaId || undefined);
     const { filteredProjects, exactMatch } = getProjectChoiceState(
-        filterProjectsBySelectedArea(projects, areaId || undefined),
+        browseProjects,
         search,
         projects,
     );
@@ -852,7 +838,7 @@ export function getProcessInboxSimilarTasks(
     return { tasks, projectTitles };
 }
 
-/** Which sections the plan shows. Contexts and tags ride their own rows. */
+
 export function getProcessInboxSections(plan: Pick<ProcessInboxPlan, 'visibleFields' | 'showProjectStep' | 'showScheduleFields'>) {
     const fields = plan.visibleFields;
     return {
@@ -863,8 +849,6 @@ export function getProcessInboxSections(plan: Pick<ProcessInboxPlan, 'visibleFie
     };
 }
 
-// ---------------------------------------------------------------------------
-// Messages
 
 export function formatProcessInboxProgressLabel(t: Translate, current: number, total: number): string {
     const taskLabel = t('common.tasks');
@@ -872,11 +856,7 @@ export function formatProcessInboxProgressLabel(t: Translate, current: number, t
     return `${Math.max(0, current)}/${total} ${taskLabel}`;
 }
 
-/**
- * Filed and skipped tasks stay counted when conversion or another capture
- * grows the queue. Visited tasks also count a conversion whose new actions
- * arrive in the same publication as the original task leaves the Inbox.
- */
+
 export function getProcessInboxProgress(
     previous: { total: number; processed: number },
     remaining: number,
@@ -908,7 +888,7 @@ export type ProcessInboxNotice = {
     tone: 'warning' | 'error';
     title: string;
     message: string;
-    /** Set when the toast stays longer than the default. */
+
     durationMs?: number;
 };
 
@@ -943,7 +923,7 @@ export function getProcessInboxNotice(
     }
 }
 
-/** The hand-off message the delegate step shares. */
+
 export function buildProcessInboxDelegateRequest(input: {
     title: string;
     description: string;
@@ -966,7 +946,7 @@ export function buildProcessInboxDelegateRequest(input: {
     return { subject: `Delegation: ${title}`, message };
 }
 
-/** Everything a decision may change, so Undo can put the task back exactly. */
+
 export function buildProcessInboxUndoRestoreUpdates(task: Task): Partial<Task> {
     return {
         title: task.title,
@@ -989,8 +969,11 @@ export function buildProcessInboxUndoRestoreUpdates(task: Task): Partial<Task> {
             ? { ...task.recurrence }
             : task.recurrence,
         relativeStartOffset: task.relativeStartOffset ? { ...task.relativeStartOffset } : undefined,
+        reminderPolicy: getTaskReminderPolicy(task),
         suppressMindwtrReminders: task.suppressMindwtrReminders,
         repeatReminderMinutes: task.repeatReminderMinutes,
+        dueReminderLeadMinutes: task.dueReminderLeadMinutes,
+        startReminderLeadMinutes: task.startReminderLeadMinutes,
         showFutureRecurrence: task.showFutureRecurrence,
         isFocusedToday: task.isFocusedToday,
         focusOrder: task.focusOrder,
@@ -1001,19 +984,19 @@ export function buildProcessInboxUndoRestoreUpdates(task: Task): Partial<Task> {
     };
 }
 
-// ---------------------------------------------------------------------------
-// The draft as plain JSON, and the one commit path both clients run
 
-/** A calendar day, `yyyy-MM-dd` in local time. */
-export type ProcessInboxDateValue = { date: string; dateOnly: boolean; useDefaultTime?: boolean } | null;
+export type ProcessInboxDateValue = { date: string; dateOnly: boolean; useDefaultTime?: boolean; time?: string } | null;
 export type ProcessInboxDateField = ProcessInboxScheduleField | 'followUp';
 
 export type ProcessInboxDraft = {
     title: string;
     description: string;
     projectId: string | null;
+
+    sectionId?: string | null;
     areaId: string | null;
     projectSearch: string;
+    projectBrowseScope?: ProcessInboxProjectBrowseScope;
     contexts: string[];
     tags: string[];
     tokenInput: string;
@@ -1031,7 +1014,7 @@ export type ProcessInboxDraft = {
     extraActions: string[];
     somedaySectionId: string | null;
     showAdvancedOptions: boolean;
-    /** Date controls the user touched: their value is explicit input, even when hidden. */
+
     dirtyScheduleFields: ProcessInboxScheduleField[];
 };
 
@@ -1040,12 +1023,13 @@ const toDateValue = (value: string | null, dateOnly: boolean): ProcessInboxDateV
     return parsed ? { date: safeFormatDate(parsed, 'yyyy-MM-dd'), dateOnly } : null;
 };
 
-export function createProcessInboxDraft(task: Task): ProcessInboxDraft {
-    const defaults = getProcessInboxTaskDefaults(task);
+export function createProcessInboxDraft(task: Task, defaultAreaId?: string | null): ProcessInboxDraft {
+    const defaults = getProcessInboxTaskDefaults(task, defaultAreaId);
     return {
         title: defaults.title,
         description: defaults.description,
         projectId: defaults.projectId,
+        ...(defaults.sectionId ? { sectionId: defaults.sectionId } : {}),
         areaId: defaults.areaId,
         projectSearch: '',
         contexts: defaults.contexts,
@@ -1069,17 +1053,30 @@ export function createProcessInboxDraft(task: Task): ProcessInboxDraft {
     };
 }
 
+
+export function reloadProcessInboxDraft(draft: ProcessInboxDraft, task: Task, defaultAreaId?: string | null): ProcessInboxDraft {
+    return {
+        ...createProcessInboxDraft(task, defaultAreaId),
+        delegateWho: draft.delegateWho,
+        followUp: draft.followUp,
+        convertToProject: draft.convertToProject,
+        nextAction: draft.nextAction,
+        extraActions: draft.extraActions,
+    };
+}
+
 const pendingDate = (value: ProcessInboxDateValue): ProcessInboxPendingDate => (
     value ? { value: value.date, dateOnly: value.dateOnly,
-        ...(value.useDefaultTime ? { useDefaultTime: true } : {}) } : { value: null, dateOnly: false }
+        ...(value.useDefaultTime ? { useDefaultTime: true } : {}),
+        ...(value.time ? { time: value.time } : {}) } : { value: null, dateOnly: false }
 );
 
-/** The collapsed capture card's plain-text, 200 UTF-16-code-unit preview. */
+
 export function getProcessInboxNotePreview(description: string): string {
     return stripMarkdown(description).trim().slice(0, 200);
 }
 
-/** RN's day picker discards the picked time before handing the date to its controller. */
+
 export function normalizeProcessInboxPickedDate(date: Date): Date {
     const next = new Date(date);
     next.setHours(9, 0, 0, 0);
@@ -1094,10 +1091,13 @@ export type ProcessInboxDraftEdit =
     | { type: 'setEnergyLevel'; value: TaskEnergyLevel | null }
     | { type: 'setTimeEstimate'; value: TimeEstimate | null }
     | { type: 'setSomedaySection'; value: string | null }
+
+    | { type: 'setSection'; value: string | null }
     | { type: 'setArea'; value: string | null }
+    | { type: 'setProjectBrowseScope'; value: ProcessInboxProjectBrowseScope }
     | { type: 'selectProject'; value: string | null }
     | { type: 'toggleContext'; value: string }
-    /** Adds a context unless the draft has it (Clarify's suggestion). */
+
     | { type: 'addContext'; value: string }
     | { type: 'toggleTag'; value: string }
     | { type: 'addToken'; kind?: 'context' | 'tag' }
@@ -1105,6 +1105,8 @@ export type ProcessInboxDraftEdit =
     | { type: 'setDate'; field: ProcessInboxDateField; value: string | null }
     | { type: 'setPickedDate'; field: ProcessInboxDateField; day: string }
     | { type: 'setDateOnly'; field: ProcessInboxDateField; value: boolean }
+
+    | { type: 'setTime'; field: ProcessInboxDateField; value: string }
     | { type: 'toggleAdvancedOptions' };
 
 const markDirty = (draft: ProcessInboxDraft, field: ProcessInboxDateField): ProcessInboxScheduleField[] => (
@@ -1113,7 +1115,7 @@ const markDirty = (draft: ProcessInboxDraft, field: ProcessInboxDateField): Proc
         : [...draft.dirtyScheduleFields, field]
 );
 
-/** One edit to the draft, as the mobile controls apply it. Returns the same draft when the edit does nothing. */
+
 export function applyProcessInboxDraftEdit(
     draft: ProcessInboxDraft,
     edit: ProcessInboxDraftEdit,
@@ -1135,11 +1137,19 @@ export function applyProcessInboxDraftEdit(
             return { ...draft, timeEstimate: edit.value };
         case 'setSomedaySection':
             return { ...draft, somedaySectionId: edit.value };
+        case 'setSection':
+            return draft.projectId ? { ...draft, sectionId: edit.value } : draft;
         case 'setArea':
-            return { ...draft, areaId: edit.value };
+            return { ...draft, areaId: edit.value, projectBrowseScope: edit.value ? { kind: 'area', areaId: edit.value } : { kind: 'none' } };
+        case 'setProjectBrowseScope':
+            return { ...draft, projectBrowseScope: edit.value };
         case 'selectProject': {
             const { convertToProject, projectId, areaId, projectSearch } = selectProcessInboxProject(edit.value);
-            return { ...draft, convertToProject, projectId, projectSearch, ...(areaId === null ? { areaId } : {}) };
+            return { ...draft, convertToProject, projectId, projectSearch,
+                projectBrowseScope: draft.projectBrowseScope ?? (draft.areaId ? { kind: 'area', areaId: draft.areaId } : { kind: 'all' }),
+                ...(areaId === null ? { areaId } : {}),
+
+                ...(draft.sectionId && projectId !== draft.projectId ? { sectionId: null } : {}) };
         }
         case 'toggleContext':
             return { ...draft, contexts: toggleProcessInboxToken(draft.contexts, edit.value) };
@@ -1163,12 +1173,15 @@ export function applyProcessInboxDraftEdit(
                 value: createDateFormatter({ calendarSystem: 'gregorian' })(normalizeProcessInboxPickedDate(picked), 'yyyy-MM-dd'),
             }, plan);
         }
-        case 'setDate':
+        case 'setDate': {
+
+            const time = draft[edit.field]?.time;
             return {
                 ...draft,
-                [edit.field]: edit.value ? { date: edit.value, dateOnly: false } : null,
+                [edit.field]: edit.value ? { date: edit.value, dateOnly: false, ...(time ? { time } : {}) } : null,
                 dirtyScheduleFields: markDirty(draft, edit.field),
             };
+        }
         case 'setDateOnly': {
             const current = draft[edit.field];
             return {
@@ -1177,6 +1190,14 @@ export function applyProcessInboxDraftEdit(
                     ...(edit.field === 'startTime' && !edit.value ? { useDefaultTime: true } : {}) } : current,
                 dirtyScheduleFields: markDirty(draft, edit.field),
             };
+        }
+        case 'setTime': {
+            const current = draft[edit.field];
+            return current ? {
+                ...draft,
+                [edit.field]: { date: current.date, dateOnly: false, time: edit.value },
+                dirtyScheduleFields: markDirty(draft, edit.field),
+            } : draft;
         }
         case 'toggleAdvancedOptions':
             return { ...draft, showAdvancedOptions: !draft.showAdvancedOptions };
@@ -1207,7 +1228,7 @@ export type ProcessInboxCommitResult =
     | { ok: true; session: ProcessInboxSession; draft: ProcessInboxDraft }
     | {
         ok: false;
-        /** Null when nothing was said (a project that could not be created without an error). */
+
         reason: ProcessInboxNoticeReason | null;
         notice: ProcessInboxNotice | null;
         draft: ProcessInboxDraft;
@@ -1223,7 +1244,7 @@ const thrownMessage = (error: unknown): string | undefined => {
     return undefined;
 };
 
-/** Apply RN's draft selections and touched-date rules before preparing a decision. */
+
 export function prepareProcessInboxDraftDecision(
     ctx: Pick<ProcessInboxCommitContext<ProcessInboxCandidate>, 'task' | 'draft' | 'plan' | 'settings' | 'parseTitle'>,
     decision: ProcessInboxDecision,
@@ -1239,6 +1260,7 @@ export function prepareProcessInboxDraftDecision(
         parseTitle: ctx.parseTitle,
         selection: {
             projectId: draft.projectId,
+            sectionId: draft.sectionId ?? null,
             areaId: draft.areaId,
             contexts: draft.contexts,
             tags: draft.tags,
@@ -1290,11 +1312,7 @@ async function writeProcessInboxDecision<Candidate extends ProcessInboxCandidate
     }
 }
 
-/**
- * Commit one destination for the task on screen, exactly as the mobile modal
- * does, and advance the session when the write lands. The returned draft
- * drops extra actions that were already added, so a retry cannot repeat them.
- */
+
 export async function commitProcessInboxDecision<Candidate extends ProcessInboxCandidate>(
     kind: ProcessInboxCommitKind | 'convert',
     ctx: ProcessInboxCommitContext<Candidate>,
@@ -1343,9 +1361,8 @@ export async function commitProcessInboxDecision<Candidate extends ProcessInboxC
             conversion.newProjectProps,
         );
         if (!project) return { ok: false, reason: null, notice: null, draft };
-        // Extra actions are independent durable writes. Commit and drop each one
-        // before moving the original Inbox task, so retry cannot lose or
-        // duplicate actions already saved.
+
+
         for (const { draftValue, title } of conversion.extraActions) {
             const result = await ctx.actions.addTask(title, { status: 'inbox', projectId: project.id });
             if (result.success === false) {
@@ -1374,8 +1391,6 @@ export async function commitProcessInboxDecision<Candidate extends ProcessInboxC
     }
 }
 
-// ---------------------------------------------------------------------------
-// The step view a native client renders
 
 export type ProcessInboxChoiceId =
     | 'actionable'
@@ -1395,7 +1410,7 @@ export type ProcessInboxChoiceId =
     | 'createProject'
     | 'back';
 
-/** An option the user taps: the edit to send, or the choice to commit. */
+
 export type ProcessInboxViewOption = {
     label: string;
     selected: boolean;
@@ -1410,10 +1425,13 @@ export type ProcessInboxViewDateRow = {
     display: string;
     dateOnly: boolean;
     clear: ProcessInboxViewOption | null;
-    /** The date-only / default-time switch, shown with a default schedule time. */
+
     timeMode: ProcessInboxViewOption | null;
-    /** Supply the calendar day (yyyy-MM-dd); RN offers no picked time here. */
+
     pick: Pick<Extract<ProcessInboxDraftEdit, { type: 'setPickedDate' }>, 'type' | 'field'>;
+
+
+    time: { label: string; hour: number; minute: number; edit: Pick<Extract<ProcessInboxDraftEdit, { type: 'setTime' }>, 'type' | 'field'> } | null;
     quickDates: ProcessInboxViewOption[];
 };
 
@@ -1442,7 +1460,7 @@ export type ProcessInboxStepView = {
     question: string | null;
     hint: string | null;
     choices: ProcessInboxStepChoice[];
-    /** The bottom commit button's label; absent when the step commits from its choices. */
+
     fileIt: string | null;
     capture: {
         title: string;
@@ -1462,9 +1480,9 @@ export type ProcessInboxStepView = {
         conversion: {
             nextActionLabel: string;
             nextAction: string;
-            /** Enter in the next action field; null when it does nothing. */
+
             nextActionSubmit: ProcessInboxDraftEdit | null;
-            /** Typing in row i sends `{ type: 'setExtraAction', index: i, value }`. */
+
             rows: Array<{ value: string; submit: ProcessInboxDraftEdit | null; remove: ProcessInboxDraftEdit }>;
             addAction: { label: string; edit: ProcessInboxDraftEdit };
             removeActionLabel: string;
@@ -1472,9 +1490,16 @@ export type ProcessInboxStepView = {
         } | null;
         current: ProcessInboxViewOption | null;
         areaLabel: string | null;
+        inheritedArea?: string;
+        projectsLabel?: string;
+        browse?: { label: string; options: ProcessInboxViewOption[] };
         areas: ProcessInboxViewOption[];
         search: { label: string; placeholder: string; value: string; createLabel: string | null } | null;
         projects: ProcessInboxViewOption[];
+
+        sections?: { label: string; options: ProcessInboxViewOption[] };
+
+        deferredFrom?: { index: number; label: string };
     } | null;
     somedaySections: { label: string; options: ProcessInboxViewOption[] } | null;
     delegate: {
@@ -1489,7 +1514,7 @@ export type ProcessInboxStepView = {
         request: { subject: string; message: string };
     } | null;
     contexts: ProcessInboxViewTokens | null;
-    /** On the file step, the project row comes before the contexts row. */
+
     projectFirst: boolean;
     moreOptions: {
         label: string;
@@ -1529,13 +1554,13 @@ const DATED_QUICK_DATES = ALL_QUICK_DATES.filter((preset) => preset !== 'no_date
 export type ProcessInboxStepChoice = {
     id: ProcessInboxChoiceId;
     label: string;
-    /** Icon key: done, project, later, delegate, someday, incubate, reference or trash. */
+
     icon: string | null;
-    /** Shown apart, in the danger color (Trash). */
+
     danger: boolean;
 };
 
-/** The step's question, hint and buttons. Terminal steps have none; they commit with File it. */
+
 export function getProcessInboxStepPrompt(
     step: ProcessInboxStep,
     plan: Pick<ProcessInboxPlan, 'twoMinuteEnabled' | 'visibleFields'>,
@@ -1609,15 +1634,18 @@ export type ProcessInboxViewInput = {
     settings: AppSettings | undefined;
     tasks: Task[];
     projects: Project[];
+
+    sections?: readonly Section[];
     areas: Area[];
     people: readonly Person[];
     similarityIndex: TaskSimilarityIndex | null;
     t: Translate;
     formatDate: DateFormatter;
     now: Date;
+    groupDeferredProjects?: boolean;
 };
 
-/** Everything the mobile step shows for this state, as plain JSON with no policy left to apply. */
+
 export function buildProcessInboxStepView(input: ProcessInboxViewInput): ProcessInboxStepView {
     const { draft, plan, t, mode } = input;
     const tf = (key: string, fallback: string) => tFallback(t, key, fallback);
@@ -1636,10 +1664,10 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
             field,
             label,
             date: value?.date ?? null,
-            display: value ? input.formatDate(value.date, 'P') : t('common.notSet'),
+            display: value ? `${input.formatDate(value.date, 'P')}${value.time ? ` ${value.time}` : ''}` : t('common.notSet'),
             dateOnly: value?.dateOnly ?? false,
             clear: value && allowClear ? { label: t('common.clear'), selected: false, edit: { type: 'setDate', field, value: null } } : null,
-            timeMode: value && defaultScheduleTime
+            timeMode: value && (defaultScheduleTime || value.time)
                 ? {
                     label: value.dateOnly ? defaultScheduleTime : dateOnlyLabel,
                     selected: value.dateOnly,
@@ -1647,6 +1675,10 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
                 }
                 : null,
             pick: { type: 'setPickedDate', field },
+            time: value ? (() => {
+                const [hour, minute] = (value.time || defaultScheduleTime || '09:00').split(':').map(Number);
+                return { label: value.time || tf('calendar.changeTime', 'Add time'), hour, minute, edit: { type: 'setTime', field } };
+            })() : null,
             quickDates: presets.filter((preset) => allowClear || preset !== 'no_date').map((preset) => {
                 const active = isQuickDatePresetSelected(preset, selectedDate, input.now);
                 const picked = active && allowClear ? null : getQuickDate(preset, input.now);
@@ -1719,12 +1751,32 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
         const conversion = fields.project && allowConversion && draft.convertToProject;
         const conversionRows = getProcessInboxConversionRows(draft.nextAction, draft.extraActions);
         const currentProject = draft.projectId ? input.projects.find((project) => project.id === draft.projectId) ?? null : null;
-        const currentArea = draft.areaId ? input.areas.find((area) => area.id === draft.areaId) ?? null : null;
+        const inheritedArea = currentProject?.areaId ? areaById.get(currentProject.areaId) : null;
         const areaLabel = t('taskEdit.areaLabel');
-        const showAreas = fields.area && !draft.projectId;
-        const { filteredProjects, exactMatch } = getProcessInboxProjectChoices(input.projects, draft.areaId, draft.projectSearch);
-        const areaOptions: ProcessInboxViewOption[] = showAreas ? [
-            ...(currentArea ? [{ label: `✓ ${currentArea.name}`, selected: true, color: currentArea.color ?? null, edit: { type: 'setArea' as const, value: currentArea.id } }] : []),
+        const showAreas = fields.area;
+        const requestedScope: ProcessInboxProjectBrowseScope = draft.projectBrowseScope ?? (draft.areaId ? { kind: 'area', areaId: draft.areaId } : { kind: 'all' });
+        const browseScope: ProcessInboxProjectBrowseScope = requestedScope.kind === 'area' && !areaById.has(requestedScope.areaId)
+            ? { kind: 'all' } : requestedScope;
+        const { filteredProjects: matches, exactMatch } = getProcessInboxProjectChoices(input.projects, draft.areaId, draft.projectSearch, browseScope);
+        const projectGroups = input.groupDeferredProjects ? groupProjectsForPicker(matches, input.areas) : null;
+        const filteredProjects = (projectGroups ? [...projectGroups.active, ...projectGroups.deferred] : matches)
+            .filter((project) => project.id !== draft.projectId);
+        const deferredFrom = projectGroups && projectGroups.deferred.length > 0 && !conversion && fields.project
+            ? { index: 1 + projectGroups.active.filter((project) => project.id !== draft.projectId).length, label: tf('projects.deferredSection', 'Someday / Waiting') } : null;
+        const projectSections = !conversion && fields.project && currentProject
+            ? getProjectSectionsForView(currentProject, input.sections ?? [])
+            : [];
+        const sectionOptions: ProcessInboxViewOption[] = projectSections.length === 0 ? [] : [
+            { label: `${!draft.sectionId ? '✓ ' : ''}${t('taskEdit.noSectionOption')}`, selected: !draft.sectionId, color: null,
+                edit: { type: 'setSection', value: null } },
+            ...projectSections.map((section) => ({
+                label: section.title,
+                selected: draft.sectionId === section.id,
+                color: null,
+                edit: { type: 'setSection' as const, value: section.id },
+            })),
+        ];
+        const areaOptions: ProcessInboxViewOption[] = showAreas && !currentProject ? [
             { label: `${!draft.areaId ? '✓ ' : ''}${t('projects.noArea')}`, selected: !draft.areaId, color: null, edit: { type: 'setArea', value: null } },
             ...Array.from(areaById.values()).map((area) => ({
                 label: area.name,
@@ -1754,6 +1806,21 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
                 ? { label: `✓ ${currentProject.title}`, selected: true, edit: { type: 'selectProject', value: currentProject.id } }
                 : null,
             areaLabel: showAreas ? areaLabel : null,
+            ...(showAreas && currentProject ? { inheritedArea: inheritedArea?.name ?? t('projects.noArea') } : {}),
+            ...(!conversion && fields.project ? {
+                projectsLabel: t('projects.title'),
+                browse: {
+                    label: tf('inbox.browseProjects', 'Browse projects'),
+                    options: [
+                        { label: t('projects.allAreas'), selected: browseScope.kind === 'all', edit: { type: 'setProjectBrowseScope' as const, value: { kind: 'all' as const } } },
+                        { label: t('projects.noArea'), selected: browseScope.kind === 'none', edit: { type: 'setProjectBrowseScope' as const, value: { kind: 'none' as const } } },
+                        ...Array.from(areaById.values()).map((area) => ({
+                            label: area.name, selected: browseScope.kind === 'area' && browseScope.areaId === area.id,
+                            edit: { type: 'setProjectBrowseScope' as const, value: { kind: 'area' as const, areaId: area.id } },
+                        })),
+                    ],
+                },
+            } : {}),
             areas: areaOptions,
             search: !conversion && fields.project ? {
                 label: t('projects.search'),
@@ -1766,10 +1833,12 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
                 ...filteredProjects.map((project) => ({
                     label: project.title,
                     selected: draft.projectId === project.id,
-                    color: project.areaId ? areaById.get(project.areaId)?.color ?? null : null,
+                    color: getProjectAccentColor(project, areaById) ?? null,
                     edit: { type: 'selectProject' as const, value: project.id },
                 })),
             ] : [],
+            ...(deferredFrom ? { deferredFrom } : {}),
+            ...(sectionOptions.length > 0 ? { sections: { label: t('taskEdit.sectionLabel'), options: sectionOptions } } : {}),
         };
     };
 
@@ -1834,7 +1903,7 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
                 edit: { type: 'set', field: 'assignedTo', value: name },
             })) : [],
         } : null,
-        // Contexts stay on the step itself; tags ride the disclosure.
+
         tags: draft.showAdvancedOptions && step === 'file' && fields.tags ? tokenRow('tag') : null,
     });
 
@@ -1901,19 +1970,20 @@ export function buildProcessInboxStepView(input: ProcessInboxViewInput): Process
                 who: draft.delegateWho,
             }),
         } : null,
-        contexts: step === 'file' && fields.contexts ? tokenRow('context') : null,
-        projectFirst: plan.projectFirst,
+
+        contexts: (step === 'file' || step === 'later') && fields.contexts ? tokenRow('context') : null,
+        projectFirst: plan.projectFirst && step !== 'later',
         moreOptions: step === 'waiting' || step === 'file' ? moreOptions() : null,
     };
 }
 
-/** Where the step's choice leads: a new flow state, or a destination to commit. */
+
 export type ProcessInboxChoiceOutcome =
     | { type: 'flow'; answers: ProcessInboxAnswers; draft: ProcessInboxDraft }
     | { type: 'commit'; kind: ProcessInboxCommitKind | 'convert'; committed: ProcessInboxCommitted | null }
     | { type: 'invalid' };
 
-/** The step's buttons, as the mobile step flow wires them. */
+
 export function answerProcessInboxStep(input: {
     choice: string;
     answers: ProcessInboxAnswers;
@@ -1931,6 +2001,16 @@ export function answerProcessInboxStep(input: {
     const commit = (kind: ProcessInboxCommitKind | 'convert', committed: ProcessInboxCommitted | null): ProcessInboxChoiceOutcome => (
         { type: 'commit', kind, committed }
     );
+    const startProjectSplit = (): ProcessInboxDraft => {
+        const started = startProcessInboxProjectConversion({
+            parsedTitle: input.parseTitle(draft.title).title,
+            title: draft.title,
+            taskTitle: input.task.title,
+            nextActionDraft: draft.nextAction,
+        });
+        return { ...draft, convertToProject: true, nextAction: started.nextActionDraft, projectId: null, projectSearch: '',
+            ...(draft.sectionId ? { sectionId: null } : {}) };
+    };
     if (choice === 'back') {
         if (step === getProcessInboxEntryStep(mode, plan)) return { type: 'invalid' };
         const back = backProcessInboxStep(answers, mode, plan);
@@ -1947,11 +2027,18 @@ export function answerProcessInboxStep(input: {
             if (choice === 'trash') return commit('trash', 'trash');
             return { type: 'invalid' };
         case 'decisions':
-            if (choice === 'next') return commit('next', 'next');
             if (choice === 'done' && plan.twoMinuteEnabled) return commit('complete', 'done');
-            if ((choice === 'project' && plan.visibleFields.project) || choice === 'later' || choice === 'delegate') {
-                return flow(chooseQuickProcessInboxDestination(answers, choice, plan));
+
+
+            if (choice === 'next') {
+                return flow(chooseQuickProcessInboxDestination(answers, choice, plan),
+                    { ...draft, convertToProject: false, nextAction: '', extraActions: [] });
             }
+
+            if (choice === 'project' && plan.visibleFields.project) {
+                return flow(chooseQuickProcessInboxDestination(answers, choice, plan), startProjectSplit());
+            }
+            if (choice === 'later' || choice === 'delegate') return flow(chooseQuickProcessInboxDestination(answers, choice, plan));
             if (choice === 'someday' || choice === 'incubate') return flow(chooseProcessInboxActionability(answers, choice, plan));
             if (choice === 'reference') return commit('reference', 'reference');
             if (choice === 'trash') return commit('trash', 'trash');
@@ -1967,28 +2054,14 @@ export function answerProcessInboxStep(input: {
             if (choice === 'single') {
                 return flow({ ...answers, oneActionAnswered: true }, { ...draft, convertToProject: false, nextAction: '', extraActions: [] });
             }
-            if (choice === 'project') {
-                const started = startProcessInboxProjectConversion({
-                    parsedTitle: input.parseTitle(draft.title).title,
-                    title: draft.title,
-                    taskTitle: input.task.title,
-                    nextActionDraft: draft.nextAction,
-                });
-                return flow({ ...answers, oneActionAnswered: true }, {
-                    ...draft,
-                    convertToProject: true,
-                    nextAction: started.nextActionDraft,
-                    projectId: null,
-                    projectSearch: '',
-                });
-            }
+            if (choice === 'project') return flow({ ...answers, oneActionAnswered: true }, startProjectSplit());
             return { type: 'invalid' };
         default:
             break;
     }
-    // Terminal steps.
+
     if (step === 'file' && draft.convertToProject) {
-        // The conversion card carries its own commit, with no Undo toast.
+
         return choice === 'createProject' ? commit('convert', null) : { type: 'invalid' };
     }
     if (choice !== 'fileIt') return { type: 'invalid' };

@@ -145,7 +145,7 @@ Mindwtr 适合想在一个应用里用上完整 GTD 方法、并且数据完全�
 
 - Windows：Microsoft Store、Winget、Chocolatey、Scoop 或 GitHub Releases。
 - macOS：Mac App Store、Homebrew、TestFlight 测试版或 GitHub Releases。
-- Linux：Flathub、Snap、AUR、APT/RPM 仓库或 GitHub Releases。
+- Linux：Flathub、Snap、AUR、APT/RPM 仓库、GitHub Releases 或[社区维护的 Nix flake](https://github.com/TheRealGramdalf/mindwtr-flake)。
 - Android：Google Play、F-Droid、IzzyOnDroid 或 GitHub Releases APK。
 - iOS：App Store 或 TestFlight 测试版。
 - Web / 自托管：[云端部署](https://docs.mindwtr.app/data-sync/cloud-deployment)或 [Docker 指南](docker/README.md)。
@@ -239,9 +239,6 @@ Mindwtr 的发展离不开用户与贡献者的支持，感谢大家一起把它
   <a href="https://github.com/PLPeeters" title="@PLPeeters">
     <img src="docs/assets/sponsors/plpeeters-avatar.png" width="60" height="60" alt="@PLPeeters" />
   </a>
-  <a href="https://github.com/danhs" title="@danhs">
-    <img src="docs/assets/sponsors/danhs.png" width="60" height="60" alt="@danhs" />
-  </a>
   <a href="https://github.com/NikoScotch" title="@NikoScotch">
     <img src="docs/assets/sponsors/nikoscotch.png" width="60" height="60" alt="@NikoScotch" />
   </a>
@@ -263,7 +260,7 @@ Mindwtr 的发展离不开用户与贡献者的支持，感谢大家一起把它
 </p>
 
 <p align="center">
-  <sub><a href="https://github.com/jarrydstan">@jarrydstan</a> · <a href="https://github.com/ronmolenda">@ronmolenda</a> · <a href="https://github.com/karl1990">@karl1990</a> · <a href="https://github.com/srijan">@srijan</a> · <a href="https://github.com/davibicudo">@davibicudo</a> · <a href="https://github.com/PLPeeters">@PLPeeters</a> · <a href="https://github.com/danhs">@danhs</a> · <a href="https://github.com/NikoScotch">@NikoScotch</a> · <a href="https://github.com/nicopico-dev">@nicopico-dev</a> · <a href="https://github.com/Hillside502">@Hillside502</a> · <a href="https://github.com/alxgda">@alxgda</a> · <a href="https://github.com/TomLisankie">@TomLisankie</a> · <a href="https://github.com/MrSirMangoo">@MrSirMangoo</a></sub>
+  <sub><a href="https://github.com/jarrydstan">@jarrydstan</a> · <a href="https://github.com/ronmolenda">@ronmolenda</a> · <a href="https://github.com/karl1990">@karl1990</a> · <a href="https://github.com/srijan">@srijan</a> · <a href="https://github.com/davibicudo">@davibicudo</a> · <a href="https://github.com/PLPeeters">@PLPeeters</a> · <a href="https://github.com/NikoScotch">@NikoScotch</a> · <a href="https://github.com/nicopico-dev">@nicopico-dev</a> · <a href="https://github.com/Hillside502">@Hillside502</a> · <a href="https://github.com/alxgda">@alxgda</a> · <a href="https://github.com/TomLisankie">@TomLisankie</a> · <a href="https://github.com/MrSirMangoo">@MrSirMangoo</a></sub>
 </p>
 
 ---

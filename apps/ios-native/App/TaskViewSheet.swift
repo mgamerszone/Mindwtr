@@ -1,3 +1,4 @@
+import MindwtrNativeCore
 import SwiftUI
 import UIKit
 import LinkPresentation
@@ -19,15 +20,18 @@ private struct TaskDraftDirection: ViewModifier {
     }
 }
 
-/// Core owns field layout, draft edits, preview formatting and acknowledged saves.
+
 struct TaskViewSheet: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @State private var editing = false
     @State private var discardConfirm = false
     @State private var fileImporterID: UUID?
     @State private var ownedMenuPromptVisible = false
     @State private var sectionExpanded: [String: Bool] = [:]
+    @State private var sectionHelpExpanded: Set<String> = []
+    @State private var sectionGuideErrors: Set<String> = []
+    @State private var sectionGuideAttempts: [String: UUID] = [:]
     @State private var sectionTaskID = ""
     @State private var datePickerID = ""
     @State private var datePickerValue = Date.distantPast
@@ -35,6 +39,15 @@ struct TaskViewSheet: View {
     @State private var waitingAssignment: String?
     @State private var backdatedCompletion: TaskBackdatedCompletionDraft?
     @State private var checklistReordering = false
+    @State private var checklistRowSession = ChecklistRowSession()
+    @State private var checklistDragRow: String?
+    @State private var checklistDragTarget: String?
+    @State private var checklistDragPointer: CGFloat = 0
+    @State private var checklistDragStartPointer: CGFloat = 0
+    @State private var checklistDragOriginY: CGFloat = 0
+    @State private var checklistFrames: [String: CGRect] = [:]
+    @State private var checklistViewport = CGRect.zero
+    @State private var checklistActionRow: String?
     @FocusState private var focusedChecklistIndex: Int?
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private var value: CoreObject { model.taskView }
@@ -42,11 +55,29 @@ struct TaskViewSheet: View {
     private var busy: Bool { model.busy }
     private var error: String? { model.taskError }
     private var readOnly: Bool { model.taskEditor.flag("readOnly") }
-    private var operationFrozen: Bool { busy || model.retryNeeded || model.taskChecklistReadPending || model.taskPersonCreateOwed || model.taskAttachmentOpening || model.taskReferenceOpening || model.taskSharePayload != nil || model.taskFileOpenPresentation != nil || model.taskAttachmentWorking || model.taskFileImporterPresented }
+    private var operationFrozen: Bool { busy || model.taskPreviewCompleting || model.retryNeeded || model.taskChecklistReadPending || model.taskPersonCreateOwed || model.taskAttachmentOpening || model.taskReferenceOpening || model.taskSharePayload != nil || model.taskFileOpenPresentation != nil || model.taskAttachmentWorking || model.taskFileImporterPresented }
     private var attachmentRecoveryFrozen: Bool {
         model.taskAttachmentState == .interrupted || model.taskAttachmentState == .savedCleanup
             || model.taskAttachmentState == .blocked
     }
+    private var closeDisabled: Bool {
+        (ownedCloseDecision
+            ? busy || model.taskAttachmentOpening || model.taskAttachmentWorking || model.taskFileImporterPresented || modalPresented
+            : frozen) || model.taskScheduleUpdating
+    }
+
+    private func requestClose() {
+        if model.taskDirty || ownedCloseDecision {
+            model.preserveTaskTokenInputForTransientModal()
+            _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                to: nil, from: nil, for: nil)
+            discardConfirm = true
+        } else {
+            endEditingBeforeAction()
+            model.closeTask()
+        }
+    }
+
     private var ownedCloseDecision: Bool {
         model.taskAttachmentState == .active || model.taskAttachmentState == .interrupted
             || model.taskAttachmentState == .blocked
@@ -62,7 +93,17 @@ struct TaskViewSheet: View {
         !model.taskDestinationKind.isEmpty || monthlyCustom != nil || waitingAssignment != nil
             || backdatedCompletion != nil || model.taskLinkSheetActive || model.taskFileImporterPresented
             || model.taskFileOpenPresentation != nil
-            || ownedMenuPromptVisible
+            || ownedMenuPromptVisible || !model.taskAIAnswer.isEmpty || model.taskPromotionPresented
+    }
+    private var navigationLocallyCovered: Bool {
+        discardConfirm || monthlyCustom != nil || waitingAssignment != nil || backdatedCompletion != nil
+            || ownedMenuPromptVisible || !datePickerID.isEmpty || checklistReordering
+    }
+    private var navigationReplayUncovered: Bool {
+        !editing && !discardConfirm && !modalPresented && !attachmentRecoveryFrozen && !checklistReordering
+            && focusedChecklistIndex == nil && model.taskSharePayload == nil
+            && model.taskShareError == nil && model.taskAttachmentOpenError == nil
+            && !model.taskFileImporterPresented
     }
 
     var body: some View {
@@ -89,6 +130,10 @@ struct TaskViewSheet: View {
                     close: { backdatedCompletion = nil })
             }
             if model.taskLinkSheetActive { taskLinkDialog }
+            if model.taskPromotionPresented { TaskPromotionDialog(model: model, palette: palette) }
+            if let ownerID = model.taskAIAnswerID, !model.taskAIAnswer.isEmpty {
+                taskAIDialog(ownerID: ownerID)
+            }
             #if DEBUG && targetEnvironment(simulator)
             if model.entityLinkTestReadEnabled {
                 Text("Entity link read test state").font(.system(size: 1)).frame(width: 1, height: 1)
@@ -97,6 +142,21 @@ struct TaskViewSheet: View {
             }
             #endif
         }
+        #if DEBUG && targetEnvironment(simulator)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if model.quickCaptureIntentFixtureEnabled { NativeQuickCaptureIntentFixtureView(model: model) }
+        }
+        #endif
+        #if DEBUG && (targetEnvironment(simulator) || NATIVE_DEVICE_TEST)
+        .overlay(alignment: .bottomLeading) {
+            if model.navigationReplayFixtureEnabled {
+                NativeNavigationReplayFixtureView(model: model, session: NativeAppModel.session, task: true)
+            }
+        }
+        #endif
+        .onAppear { model.taskSheetLocalCover(navigationLocallyCovered) }
+        .onChange(of: navigationLocallyCovered) { _, covered in model.taskSheetLocalCover(covered) }
+        .onDisappear { model.taskSheetLocalCover(false) }
         .sheet(item: Binding(get: { model.taskSharePayload }, set: { if $0 == nil { model.dismissTaskShare() } })) { payload in
             TaskActivitySheet(payload: payload)
         }
@@ -197,78 +257,85 @@ struct TaskViewSheet: View {
     private var taskContent: some View {
         VStack(spacing: 0) {
             HStack {
-                Button {
-                    if model.taskDirty || ownedCloseDecision {
-                        model.preserveTaskTokenInputForTransientModal()
-                        _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
-                            to: nil, from: nil, for: nil)
-                        discardConfirm = true
-                    } else {
-                        endEditingBeforeAction()
-                        model.closeTask()
-                    }
-                } label: {
+                Button { requestClose() } label: {
                     AppIcon(name: "x", size: 22).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
-                .buttonStyle(.plain).disabled((ownedCloseDecision
-                    ? busy || model.taskAttachmentOpening || model.taskAttachmentWorking || model.taskFileImporterPresented || modalPresented
-                    : frozen) || model.taskScheduleUpdating)
+                .buttonStyle(.plain).disabled(closeDisabled)
                 .accessibilityLabel(strings.text("common.close")).accessibilityIdentifier("task-view-close")
                 Spacer()
-                if !readOnly && !model.taskEditor.isEmpty {
+                if !model.taskEditor.isEmpty {
                     Menu {
-                        if model.taskEditor.flag("canSkipOccurrence") {
-                            Button(strings.text("task.skipOccurrence")) {
-                                endEditingBeforeAction()
-                                Task { await model.saveTask(intent: .skip) }
-                            }.accessibilityIdentifier("task-skip-occurrence")
+                        let taskID = model.taskEditor.text("id")
+                        let session = model.taskEditorSession
+                        if !taskID.isEmpty {
+                            Button(strings.text("task.copyTaskLink")) {
+                                model.copyTaskReference(taskID, link: true, editorSession: session)
+                            }.accessibilityIdentifier("task-editor-copy-link")
+                            Button(strings.text("task.copyTaskId")) {
+                                model.copyTaskReference(taskID, link: false, editorSession: session)
+                            }.accessibilityIdentifier("task-editor-copy-id")
                         }
-                        if model.taskEditor.flag("canCancel") {
-                            Button(model.taskEditor.text("cancelLabel"), role: .destructive) {
-                                endEditingBeforeAction()
-                                Task { await model.saveTask(intent: .cancel) }
-                            }.accessibilityIdentifier("task-cancel")
-                        }
-                        if model.taskEditor.object("draft").text("status") == "reference" {
-                            Button(strings.text("reference.convertToAction")) {
-                                endEditingBeforeAction()
-                                Task { _ = await model.editTaskStatus("next") }
+                        if !readOnly {
+                            if model.taskEditor.flag("canSkipOccurrence") {
+                                Button(strings.text("task.skipOccurrence")) {
+                                    endEditingBeforeAction()
+                                    Task { await model.saveTask(intent: .skip) }
+                                }.accessibilityIdentifier("task-skip-occurrence")
                             }
-                            .disabled(!model.taskStatusEditable("next"))
-                            .accessibilityIdentifier("task-reference-action-menu")
+                            if model.taskEditor.flag("canCancel") {
+                                Button(model.taskEditor.text("cancelLabel"), role: .destructive) {
+                                    endEditingBeforeAction()
+                                    Task { await model.saveTask(intent: .cancel) }
+                                }.accessibilityIdentifier("task-cancel")
+                            }
+                            if model.taskEditor.object("draft").text("status") == "reference" {
+                                Button(strings.text("reference.convertToAction")) {
+                                    endEditingBeforeAction()
+                                    Task { _ = await model.editTaskStatus("next") }
+                                }
+                                .disabled(!model.taskStatusEditable("next"))
+                                .accessibilityIdentifier("task-reference-action-menu")
+                            }
+                            Button(strings.text("taskEdit.duplicateTask")) {
+                                endEditingBeforeAction()
+                                Task { await model.duplicateTask() }
+                            }.accessibilityIdentifier("task-duplicate")
+                            Button(strings.text("task.createProjectFromTask")) {
+                                endEditingBeforeAction()
+                                Task { await model.openTaskPromotion() }
+                            }.accessibilityIdentifier("task-promote")
+                            Button(strings.text("common.share")) {
+                                endEditingBeforeAction()
+                                Task { await model.shareTask() }
+                            }.accessibilityIdentifier("task-share")
+                            Button(strings.text("common.delete"), role: .destructive) {
+                                endEditingBeforeAction()
+                                Task { await model.deleteTask() }
+                            }.accessibilityIdentifier("task-delete")
                         }
-                        Button(strings.text("taskEdit.duplicateTask")) {
-                            endEditingBeforeAction()
-                            Task { await model.duplicateTask() }
-                        }.accessibilityIdentifier("task-duplicate")
-                        Button(strings.text("task.createProjectFromTask")) {
-                            endEditingBeforeAction()
-                            Task { await model.promoteTaskToProject() }
-                        }.accessibilityIdentifier("task-promote")
-                        Button(strings.text("common.share")) {
-                            endEditingBeforeAction()
-                            Task { await model.shareTask() }
-                        }.accessibilityIdentifier("task-share")
-                        Button(strings.text("common.delete"), role: .destructive) {
-                            endEditingBeforeAction()
-                            Task { await model.deleteTask() }
-                        }.accessibilityIdentifier("task-delete")
                     } label: {
                         Image(systemName: "ellipsis").frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .disabled(frozen || modalPresented || model.taskScheduleUpdating || model.taskPersonCreateNeedsReview)
                     .accessibilityLabel(strings.text("common.more")).accessibilityIdentifier("task-more")
+                }
+                if !readOnly && !model.taskEditor.isEmpty {
                     Button {
                         endEditingBeforeAction()
                         Task { await model.saveTask() }
                     } label: {
-                        Text(strings.text("common.save")).rnFont(18, .bold).frame(minWidth: 44, minHeight: 44)
+                        Text(strings.text("common.save")).rnFont(18, .bold).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).disabled(frozen || model.taskPersonCreateNeedsReview || model.taskLinkSheetActive).accessibilityIdentifier("task-editor-save")
                 }
             }
             .foregroundStyle(palette.tint).padding(.horizontal, 16).padding(.vertical, 8)
             Divider().overlay(palette.border)
+            if let notice = model.taskReferenceCopyNotice {
+                Text(notice).rnFont(14).padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(palette.text).background(palette.filter)
+                    .accessibilityIdentifier("task-editor-copy-notice")
+            }
             if !readOnly && !model.taskEditor.isEmpty {
                 Group {
                     if dynamicTypeSize.isAccessibilitySize {
@@ -316,7 +383,14 @@ struct TaskViewSheet: View {
                         if editing && !readOnly {
                             editorFields
                         } else {
-                            ForEach(rows.indices, id: \.self) { index in row(rows[index]) }
+                            ForEach(Array(rows.enumerated()), id: \.offset) { _, entry in row(entry) }
+                                .background {
+                                    if !busy, error == nil, !rows.isEmpty, navigationReplayUncovered,
+                                       let ticket = model.navigationReplayTicket(for: "task") {
+                                        NavigationReplayContentEntry(model: model, ticket: ticket,
+                                            uncovered: { navigationReplayUncovered })
+                                    }
+                                }
                         }
                         if busy {
                             ProgressView(strings.text("common.loading")).tint(palette.tint)
@@ -353,6 +427,17 @@ struct TaskViewSheet: View {
                     .padding(20)
                 }
                 .id(editing)
+                .scrollDisabled(checklistDragRow != nil)
+                .scrollDismissesKeyboard(.interactively)
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: ChecklistViewportPreference.self, value: geometry.frame(in: .global))
+                })
+                .onPreferenceChange(ChecklistViewportPreference.self) { checklistViewport = $0 }
+                .onPreferenceChange(ChecklistRowFramesPreference.self) { checklistFrames = $0 }
+                .onReceive(Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()) { _ in
+                    scrollChecklistDrag(reader)
+                }
+                .onDisappear { checklistDragRow = nil; checklistDragTarget = nil }
                 .onChange(of: focusedChecklistIndex) { _ in scrollChecklistFocus(reader) }
                 .onChange(of: error) { message in
                     guard message != nil else { return }
@@ -375,23 +460,28 @@ struct TaskViewSheet: View {
         .foregroundStyle(palette.text).background(palette.card)
         .tint(palette.tint)
         .interactiveDismissDisabled(frozen || model.taskDirty || ownedCloseDecision || modalPresented)
-        .alert(ownedCloseDecision ? "Finish this draft?" : strings.text("taskEdit.discardChanges"), isPresented: $discardConfirm) {
-            if model.taskAttachmentState == .active {
-                Button(strings.text("common.save")) {
-                    endEditingBeforeAction()
-                    Task { await model.saveTask() }
-                }
-                .disabled(operationFrozen || readOnly || model.taskPersonCreateNeedsReview)
-                .accessibilityIdentifier("task-editor-save-close")
-            }
+        .background(TaskSheetDismissAttempt {
+            guard !closeDisabled, !discardConfirm, model.taskDirty || ownedCloseDecision else { return }
+            requestClose()
+        }.frame(width: 0, height: 0).accessibilityHidden(true))
+        .alert(strings.text(ownedCloseDecision ? "taskEdit.finishDraft" : "taskEdit.discardChanges"), isPresented: $discardConfirm) {
             Button(strings.text("common.discard"), role: .destructive) {
                 endEditingBeforeAction()
                 if ownedCloseDecision { Task { await model.discardTaskRecoveryDraft(close: true) } }
                 else { model.discardTask() }
             }
                 .accessibilityIdentifier("task-editor-discard")
+            if !readOnly && (model.taskAttachmentState == .none || model.taskAttachmentState == .active) {
+                Button(strings.text("common.save")) {
+                    endEditingBeforeAction()
+                    Task { await model.saveTask() }
+                }
+                .disabled(operationFrozen || readOnly || model.taskPersonCreateNeedsReview)
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("task-editor-save-close")
+            }
             if model.taskRecoveryAvailable {
-                Button("Keep for later") {
+                Button(strings.text("taskEdit.keepForLater")) {
                     Task { await model.keepTaskRecoveryForLater() }
                 }
                 .accessibilityIdentifier("task-editor-keep-for-later")
@@ -399,18 +489,18 @@ struct TaskViewSheet: View {
             Button(strings.text("common.cancel"), role: .cancel) {}
                 .accessibilityIdentifier("task-editor-keep-editing")
         } message: {
-            Text(model.taskAttachmentState == .active
-                ? "Save this draft, discard it, or keep it on this device for later."
-                : ownedCloseDecision
-                    ? "Discard this draft or keep it on this device for later. Recovery must finish before editing can continue."
-                    : strings.text("taskEdit.discardChangesDesc"))
+            Text(strings.text(model.taskAttachmentState == .active ? "taskEdit.finishDraftSaveDesc"
+                : ownedCloseDecision ? "taskEdit.finishDraftDesc" : "taskEdit.discardChangesDesc"))
         }
         .onAppear {
             editing = model.taskInitialTab == "task"
             ownedMenuPromptVisible = model.taskOwnedMenuAction != nil
             initializeSections()
         }
-        .onChange(of: model.taskInitialTab) { tab in editing = tab == "task" }
+        .onChange(of: model.taskInitialTab) { tab in
+            editing = tab == "task"
+            if editing { model.refreshTaskAIOptions() }
+        }
         .onChange(of: model.taskEditor.text("id")) { _ in
             cancelFileImporter()
             waitingAssignment = nil; backdatedCompletion = nil; initializeSections()
@@ -418,9 +508,12 @@ struct TaskViewSheet: View {
         .onChange(of: model.taskEditorSession) { _ in
             cancelFileImporter()
             waitingAssignment = nil; backdatedCompletion = nil
+            sectionHelpExpanded = []; sectionGuideErrors = []; sectionGuideAttempts = [:]
         }
         .onChange(of: model.taskOwnedMenuAction) { action in ownedMenuPromptVisible = action != nil }
-        .onDisappear { cancelFileImporter(); backdatedCompletion = nil }
+        .onDisappear { model.retireTaskAI(); cancelFileImporter(); backdatedCompletion = nil; sectionHelpExpanded = []; sectionGuideErrors = []; sectionGuideAttempts = [:] }
+        .onChange(of: model.currentLanguage) { _ in model.refreshTaskAIOptions() }
+        .onChange(of: model.busy) { active in if !active { model.refreshTaskAIOptions() } }
         .onChange(of: model.taskChecklistFocusIndex) { index in focusedChecklistIndex = index }
     }
 
@@ -440,13 +533,15 @@ struct TaskViewSheet: View {
 
     private func scrollChecklistFocus(_ reader: ScrollViewProxy) {
         guard let index = focusedChecklistIndex else { return }
-        // iOS 17 applies the keyboard inset after its notification. Scrolling
-        // in that callback clamps to the old viewport and can hide the new row.
+
+
         DispatchQueue.main.async {
             guard focusedChecklistIndex == index, model.taskChecklistFocusIndex == index,
                   editing, !readOnly, !checklistReordering,
                   model.taskChecklistField.objects("items").contains(where: { $0.number("index") == index }) else { return }
-            reader.scrollTo("task-checklist-row-\(index)", anchor: .center)
+            let rows = checklistRowSession.sync(model.taskChecklistField.objects("items"))
+            guard rows.indices.contains(index) else { return }
+            reader.scrollTo("task-checklist-row-\(rows[index].identity)", anchor: .center)
         }
     }
 
@@ -475,7 +570,11 @@ struct TaskViewSheet: View {
     private var editorFields: some View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 8) {
-                label(strings.text("taskEdit.titleLabel"))
+                HStack(spacing: 12) {
+                    label(strings.text("taskEdit.titleLabel"))
+                    Spacer(minLength: 0)
+                    if model.taskEditorFocusStarShown { focusStarButton }
+                }
                 TextField(strings.text("taskEdit.titleLabel"), text: Binding(
                     get: { model.taskTitleDraft }, set: { model.setTaskTitleDraft($0) }), axis: .vertical)
                     .rnFont(16).lineLimit(2...6).padding(12)
@@ -485,6 +584,38 @@ struct TaskViewSheet: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
                     .accessibilityIdentifier("task-editor-title")
                     .disabled(model.taskScheduleUpdating)
+                if model.taskAIOptions.flag("enabled") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if model.taskAIWorking {
+                            HStack(spacing: 10) {
+                                ProgressView().accessibilityHidden(true)
+                                Text(model.taskAIOptions.text("working")).rnFont(14).fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("task-ai-working")
+                                Spacer(minLength: 8)
+                                Button(strings.text("common.cancel")) { model.retireTaskAI() }
+                                    .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("task-ai-cancel")
+                            }
+                        } else {
+                            Button {
+                                endEditingBeforeAction(); model.requestTaskAI("clarify")
+                            } label: {
+                                Label(model.taskAIOptions.text("clarify"), systemImage: "sparkles")
+                                    .rnFont(14, .semibold).fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).disabled(!model.taskAICanRequest).accessibilityIdentifier("task-ai-clarify")
+                            Button {
+                                endEditingBeforeAction(); model.requestTaskAI("breakdown")
+                            } label: {
+                                Label(model.taskAIOptions.text("breakdown"), systemImage: "list.bullet.indent")
+                                    .rnFont(14, .semibold).fixedSize(horizontal: false, vertical: true)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).disabled(!model.taskAICanRequest).accessibilityIdentifier("task-ai-breakdown")
+                        }
+                    }
+                    .foregroundStyle(palette.tint)
+                }
             }
             if model.taskEditor.object("draft").text("status") == "reference" {
                 Button {
@@ -509,12 +640,56 @@ struct TaskViewSheet: View {
         }
     }
 
+    private func taskAIDialog(ownerID: UUID) -> some View {
+        let answer = model.taskAIAnswer
+        let choices = answer.objects("choices")
+        return GeometryReader { geometry in
+            ZStack {
+                Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { model.dismissTaskAIAnswer() }.accessibilityHidden(true)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(answer.text("title")).rnFont(18, .bold).accessibilityAddTraits(.isHeader)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let message = answer["message"] as? String, !message.isEmpty {
+                            Text(message).rnFont(15).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if answer.text("kind") == "alert" {
+                            Button(strings.text("common.ok")) { model.dismissTaskAIAnswer() }
+                                .rnFont(15, .semibold).frame(maxWidth: .infinity, minHeight: 44)
+                                .accessibilityIdentifier("task-ai-alert-dismiss")
+                        } else {
+                            ForEach(choices.indices, id: \.self) { index in
+                                Button {
+                                    endEditingBeforeAction(); model.applyTaskAIChoice(ownerID: ownerID, index: index)
+                                } label: {
+                                    Text(choices[index].text("label")).rnFont(15, choices[index].text("variant") == "primary" ? .semibold : .regular)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).foregroundStyle(palette.tint).disabled(model.busy)
+                                .accessibilityIdentifier("task-ai-choice-\(index)")
+                            }
+                        }
+                    }
+                    .padding(20)
+                }
+                .frame(maxWidth: 520, maxHeight: max(160, geometry.size.height - 48))
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
+                .padding(24)
+                .accessibilityIdentifier("task-ai-dialog")
+                .accessibilityAction(.escape) { model.dismissTaskAIAnswer() }
+            }
+        }
+    }
+
     private func initializeSections() {
         let id = model.taskEditor.text("id")
         guard !id.isEmpty, sectionTaskID != id else { return }
         sectionTaskID = id
         datePickerID = ""
         sectionExpanded = [:]
+        sectionHelpExpanded = []; sectionGuideErrors = []; sectionGuideAttempts = [:]
         for section in model.taskEditor.object("layout").objects("sections") {
             sectionExpanded[section.text("id")] = section.flag("open")
         }
@@ -532,31 +707,89 @@ struct TaskViewSheet: View {
             let open = sectionExpanded[id] ?? section.flag("open")
             VStack(alignment: .leading, spacing: 16) {
                 if !section.text("titleKey").isEmpty {
-                    Button {
-                        endEditingBeforeAction()
-                        sectionExpanded[id] = !open
-                    } label: {
-                        HStack(spacing: 8) {
-                            AppIcon(name: "chevron", size: 16).rotationEffect(.degrees(open ? 0 : -90))
-                                .foregroundStyle(palette.secondary)
-                            Text(strings.text(section.text("titleKey")).uppercased()).rnFont(12, .bold).tracking(0.6)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            if section.number("filledCount") > 0 {
-                                Text(String(section.number("filledCount"))).rnFont(12, .semibold).foregroundStyle(palette.onTint)
-                                    .padding(.horizontal, 8).padding(.vertical, 2).background(palette.tint, in: Capsule())
+                    HStack(spacing: 4) {
+                        Button {
+                            endEditingBeforeAction()
+                            sectionExpanded[id] = !open
+                        } label: {
+                            HStack(spacing: 8) {
+                                AppIcon(name: "chevron", size: 16).rotationEffect(.degrees(open ? 0 : -90))
+                                    .foregroundStyle(palette.secondary)
+                                Text(strings.text(section.text("titleKey")).uppercased()).rnFont(12, .bold).tracking(0.6)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
+                            .frame(minHeight: 44).contentShape(Rectangle())
                         }
-                        .frame(minHeight: 44).contentShape(Rectangle())
+                        .buttonStyle(.plain).disabled(frozen).layoutPriority(1)
+                        .accessibilityLabel(strings.text(section.text("titleKey")))
+                        .accessibilityValue(strings.text(open ? "markdown.collapse" : "markdown.expand"))
+                        .accessibilityIdentifier("task-editor-section-" + id)
+                        let help = model.taskEditorSectionHelp.object(id)
+                        if !help.isEmpty {
+                            Button {
+                                if sectionHelpExpanded.contains(id) { sectionHelpExpanded.remove(id) }
+                                else { sectionHelpExpanded.insert(id) }
+                            } label: {
+                                Image(systemName: "questionmark.circle").font(.system(size: 16))
+                                    .foregroundStyle(palette.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).disabled(frozen)
+                            .accessibilityLabel(model.taskEditorSectionHelp.text("help") + ": " + help.text("title"))
+                            .accessibilityValue(strings.text(sectionHelpExpanded.contains(id) ? "markdown.collapse" : "markdown.expand"))
+                            .accessibilityIdentifier("task-editor-section-help-" + id)
+                        }
+                        Button {
+                            endEditingBeforeAction()
+                            sectionExpanded[id] = !open
+                        } label: {
+                            HStack {
+                                Spacer(minLength: 0)
+                                if section.number("filledCount") > 0 {
+                                    Text(String(section.number("filledCount"))).rnFont(12, .semibold).foregroundStyle(palette.onTint)
+                                        .padding(.horizontal, 8).padding(.vertical, 2).background(palette.tint, in: Capsule())
+                                }
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(frozen).accessibilityHidden(true)
                     }
-                    .buttonStyle(.plain).disabled(frozen)
-                    .accessibilityLabel(strings.text(section.text("titleKey")))
-                    .accessibilityValue(strings.text(open ? "markdown.collapse" : "markdown.expand"))
-                    .accessibilityIdentifier("task-editor-section-" + id)
                     .padding(.top, 8).overlay(alignment: .top) { palette.border.frame(height: 1) }
+                }
+                if sectionHelpExpanded.contains(id), !model.taskEditorSectionHelp.object(id).isEmpty {
+                    editorSectionHelp(id)
                 }
                 if section.text("titleKey").isEmpty || open {
                     ForEach(fields, id: \.self) { field in editorField(field) }
                 }
+            }
+        }
+    }
+
+    private func editorSectionHelp(_ id: String) -> some View {
+        let help = model.taskEditorSectionHelp
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(help.object(id).text("body")).rnFont(13).foregroundStyle(palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("task-editor-section-help-body-" + id)
+            Button {
+                sectionGuideErrors.remove(id)
+                let attempt = UUID()
+                sectionGuideAttempts[id] = attempt
+                model.openTaskEditorSectionGuide(id) { opened in
+                    guard sectionGuideAttempts[id] == attempt else { return }
+                    if !opened { sectionGuideErrors.insert(id) }
+                }
+            } label: {
+                Label(help.text("readGuide"), systemImage: "arrow.up.right.square").rnFont(13, .semibold)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(palette.tint).disabled(frozen)
+            .accessibilityAddTraits(.isLink).accessibilityIdentifier("task-editor-section-guide-" + id)
+            if sectionGuideErrors.contains(id) {
+                Text(help.text("guideError")).rnFont(13).foregroundStyle(palette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("task-editor-section-guide-error-" + id)
             }
         }
     }
@@ -574,7 +807,7 @@ struct TaskViewSheet: View {
                                 let current = model.taskTokenInputs["assignedTo"] ?? model.taskEditor.object("draft").text("assignedTo")
                                 model.preserveTaskTokenInputForTransientModal()
                                 _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                                waitingAssignment = current
+                                model.retireTaskAI(); waitingAssignment = current
                             } else {
                                 endEditingBeforeAction()
                                 Task { _ = await model.editTaskStatus(status) }
@@ -608,15 +841,13 @@ struct TaskViewSheet: View {
         } else if field == "description" {
             VStack(alignment: .leading, spacing: 8) {
                 label(strings.text("taskEdit.descriptionLabel"))
-                TextEditor(text: Binding(get: { model.taskNoteDraft }, set: { model.setTaskNoteDraft($0) }))
-                    .rnFont(16).scrollContentBackground(.hidden).frame(minHeight: 220)
-                    .modifier(TaskDraftDirection(direction: model.taskEditorDraftDirection == "rtl"
-                        ? .rightToLeft : .leftToRight))
+                NativeMarkdownTextEditor(text: Binding(get: { model.taskNoteDraft }, set: { model.setTaskNoteDraft($0) }),
+                    enabled: !model.taskScheduleUpdating, pairs: true, fontSize: 16, minHeight: 220,
+                    rightToLeft: model.taskEditorDraftDirection == "rtl", palette: palette,
+                    label: strings.text("taskEdit.descriptionLabel"), identifier: "task-editor-note",
+                    read: { await model.markdownEditorRead($0, $1) })
                     .padding(8).background(palette.input, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
-                    .accessibilityLabel(strings.text("taskEdit.descriptionLabel"))
-                    .accessibilityIdentifier("task-editor-note")
-                    .disabled(model.taskScheduleUpdating)
             }
         } else if field == "location" {
             VStack(alignment: .leading, spacing: 8) {
@@ -638,7 +869,7 @@ struct TaskViewSheet: View {
         } else if field == "recurrence" {
             TaskRecurrenceField(model: model, palette: palette, pickerID: $datePickerID,
                 pickerValue: $datePickerValue, beforeAction: endEditingBeforeAction,
-                openCustom: { monthlyCustom = $0 })
+                openCustom: { model.retireTaskAI(); monthlyCustom = $0 })
         } else if field == "checklist" {
             checklistEditor
         } else if field == "attachments" {
@@ -708,13 +939,15 @@ struct TaskViewSheet: View {
             showMinutes: model.taskEditor.object("fields").object("timeSpent").flag("enabled"))
         model.preserveTaskTokenInputForTransientModal()
         _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        backdatedCompletion = draft
+        model.retireTaskAI(); backdatedCompletion = draft
     }
 
     private var checklistEditor: some View {
         let field = model.taskChecklistField
         let labels = field.object("labels")
         let items = field.objects("items")
+        let sessionRows = checklistRowSession.sync(items)
+        let order = sessionRows.map(\.identity)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 label(field.text("label"))
@@ -732,13 +965,31 @@ struct TaskViewSheet: View {
                     .accessibilityIdentifier("task-checklist-reorder")
                 }
             }
-            ForEach(items.indices, id: \.self) { offset in
-                let item = items[offset]
-                if checklistReordering {
-                    checklistOrderRow(item)
-                } else {
-                    checklistEditRow(item, placeholder: labels.text("placeholder"), bullets: field.flag("bullets"))
+            if model.taskEditor.flag("canPreserveChecklistOnRepeat"), !items.isEmpty {
+                Toggle(model.label("taskEdit.resetChecklistOnRepeat"), isOn: Binding(
+                    get: { !model.taskEditor.object("draft").flag("preserveChecklistOnRepeat") },
+                    set: { _ in endEditingBeforeAction(); model.toggleTaskChecklistRecurrence() }))
+                    .disabled(frozen)
+                Text(model.label("taskEdit.resetChecklistOnRepeatHint")).rnFont(12).foregroundStyle(palette.secondary)
+            }
+            ForEach(sessionRows, id: \.identity) { row in
+                let item = row.item
+                HStack(spacing: 0) {
+                    checklistHandle(row.identity, index: item.number("index"), labels: labels)
+                    if checklistReordering {
+                        checklistOrderRow(item)
+                    } else {
+                        checklistEditRow(item, placeholder: labels.text("placeholder"), bullets: field.flag("bullets"))
+                    }
                 }
+                .background(checklistDragRow == row.identity ? palette.card : Color.clear)
+                .offset(y: checklistDragOffset(row.identity, order: order))
+                .id("task-checklist-row-\(row.identity)")
+                .background(GeometryReader { geometry in
+                    Color.clear.preference(key: ChecklistRowFramesPreference.self,
+                        value: [row.identity: geometry.frame(in: .global)])
+                })
+                .zIndex(checklistDragRow == row.identity ? 1 : 0)
             }
             if !checklistReordering, field.flag("canAdd") {
                 Button {
@@ -765,7 +1016,102 @@ struct TaskViewSheet: View {
                 .accessibilityIdentifier("task-checklist-reset")
             }
         }
-        .onChange(of: model.taskEditor.text("id")) { _ in checklistReordering = false }
+        .onChange(of: model.taskEditorSession) { _ in
+            checklistReordering = false; checklistRowSession = ChecklistRowSession()
+            checklistDragRow = nil; checklistDragTarget = nil; checklistActionRow = nil
+        }
+        .confirmationDialog(labels.text("actions"), isPresented: Binding(
+            get: { checklistActionRow != nil }, set: { if !$0 { checklistActionRow = nil } }), titleVisibility: .visible) {
+            if let identity = checklistActionRow,
+               let index = sessionRows.firstIndex(where: { $0.identity == identity }) {
+                Button(model.label("projects.moveUp")) { moveChecklistItem(from: index, to: index - 1) }.disabled(index == 0)
+                Button(model.label("projects.moveDown")) { moveChecklistItem(from: index, to: index + 1) }.disabled(index == items.count - 1)
+                Button(labels.text("moveTop")) { moveChecklistItem(from: index, to: 0) }.disabled(index == 0)
+                Button(labels.text("moveBottom")) { moveChecklistItem(from: index, to: items.count - 1) }.disabled(index == items.count - 1)
+                Button(labels.text("addBelow")) {
+                    endEditingBeforeAction()
+                    Task { await model.editTaskChecklist(["kind": "insertAfter", "index": index]) }
+                }.disabled((model.taskChecklistInputs[index] ?? items[index].text("title")).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            Button(strings.text("common.cancel"), role: .cancel) { checklistActionRow = nil }
+        }
+    }
+
+    private func checklistHandle(_ identity: String, index: Int, labels: CoreObject) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .foregroundStyle(palette.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
+            .accessibilityElement().accessibilityLabel(labels.text("drag"))
+            .accessibilityHint(labels.text("actions")).accessibilityAddTraits(.isButton)
+            .accessibilityIdentifier("task-checklist-drag-\(index)")
+            .accessibilityAction { if !frozen { endEditingBeforeAction(); checklistActionRow = identity } }
+            .overlay(ChecklistHandleDrag(enabled: !frozen, tap: {
+                endEditingBeforeAction(); checklistActionRow = identity
+            }, moved: { start, pointer in
+                guard model.taskChecklistField.objects("items").count > 1 else { return }
+                if checklistDragRow == nil {
+                    endEditingBeforeAction(); focusedChecklistIndex = nil; checklistActionRow = nil
+                    checklistDragStartPointer = start
+                    checklistDragOriginY = checklistFrames[identity]?.minY ?? 0
+                    checklistDragRow = identity
+                }
+                checklistDragPointer = pointer
+                checklistDragTarget = checklistDropTarget()
+            }, ended: { finished in
+                guard finished, !frozen, checklistDragRow == identity else {
+                    checklistDragRow = nil; checklistDragTarget = nil
+                    return
+                }
+                let rows = checklistRowSession.sync(model.taskChecklistField.objects("items"))
+                let from = rows.firstIndex { $0.identity == identity }
+                let target = checklistDropTarget()
+                let to = rows.firstIndex { $0.identity == target }
+                checklistDragRow = nil; checklistDragTarget = nil
+                if let from, let to, from != to { moveChecklistItem(from: from, to: to, dragged: true) }
+            }))
+            .disabled(frozen)
+    }
+
+    private func checklistDragOffset(_ identity: String, order: [String]) -> CGFloat {
+        guard let dragged = checklistDragRow, let frame = checklistFrames[dragged] else { return 0 }
+        if identity == dragged { return checklistDragPointer - checklistDragStartPointer + checklistDragOriginY - frame.minY }
+        guard let target = checklistDragTarget, let from = order.firstIndex(of: dragged),
+              let to = order.firstIndex(of: target), let index = order.firstIndex(of: identity) else { return 0 }
+        let slot = frame.height + 8
+        if from < index && index <= to { return -slot }
+        if to <= index && index < from { return slot }
+        return 0
+    }
+
+    private func checklistDropTarget() -> String? {
+        let rows = checklistRowSession.sync(model.taskChecklistField.objects("items"))
+        return rows.compactMap { row -> (String, CGFloat)? in
+            guard let frame = checklistFrames[row.identity] else { return nil }
+            return (row.identity, abs(frame.midY - checklistDragPointer))
+        }.min(by: { $0.1 < $1.1 })?.0
+    }
+
+    private func scrollChecklistDrag(_ reader: ScrollViewProxy) {
+        guard checklistDragRow != nil, !frozen, checklistViewport.height > 0 else { return }
+        checklistDragTarget = checklistDropTarget()
+        let rows = checklistRowSession.sync(model.taskChecklistField.objects("items"))
+        guard let index = rows.firstIndex(where: { $0.identity == checklistDragTarget }) else { return }
+        let edge = min(CGFloat(72), checklistViewport.height / 4)
+        if checklistDragPointer > checklistViewport.maxY - edge, index + 1 < rows.count {
+            reader.scrollTo("task-checklist-row-\(rows[index + 1].identity)", anchor: .bottom)
+        } else if checklistDragPointer < checklistViewport.minY + edge, index > 0 {
+            reader.scrollTo("task-checklist-row-\(rows[index - 1].identity)", anchor: .top)
+        }
+    }
+
+    private func moveChecklistItem(from: Int, to: Int, dragged: Bool = false) {
+        guard !frozen, from != to, to >= 0, to < model.taskChecklistField.objects("items").count else { return }
+        endEditingBeforeAction(); focusedChecklistIndex = nil; checklistActionRow = nil
+        checklistRowSession.expectMove(from: from, to: to)
+        Task {
+            if dragged { NSLog("Checklist handle drag submitted releaseCheck=v1.3.8/checklist-handle-drag") }
+            await model.editTaskChecklist(["kind": "move", "from": from, "to": to])
+            checklistRowSession.settle(model.taskChecklistField.objects("items"), succeeded: model.taskError == nil)
+        }
     }
 
     private func checklistEditRow(_ item: CoreObject, placeholder: String, bullets: Bool) -> some View {
@@ -804,7 +1150,11 @@ struct TaskViewSheet: View {
                 .disabled(frozen)
             Button {
                 endEditingBeforeAction()
-                Task { await model.editTaskChecklist(["kind": "remove", "index": index]) }
+                checklistRowSession.expectRemove(index)
+                Task {
+                    await model.editTaskChecklist(["kind": "remove", "index": index])
+                    checklistRowSession.settle(model.taskChecklistField.objects("items"), succeeded: model.taskError == nil)
+                }
             } label: {
                 AppIcon(name: "x", size: 16).frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -812,7 +1162,7 @@ struct TaskViewSheet: View {
             .accessibilityLabel(strings.text("common.remove"))
             .accessibilityIdentifier("task-checklist-remove-\(index)")
         }
-        .id("task-checklist-row-\(index)")
+
     }
 
     private func checklistOrderRow(_ item: CoreObject) -> some View {
@@ -821,7 +1171,7 @@ struct TaskViewSheet: View {
             Text(item.text("orderTitle")).rnFont(14)
                 .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             Button {
-                Task { await model.editTaskChecklist(["kind": "move", "from": index, "to": index - 1]) }
+                moveChecklistItem(from: index, to: index - 1)
             } label: {
                 Image(systemName: "arrow.up").frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -829,7 +1179,7 @@ struct TaskViewSheet: View {
             .accessibilityLabel(item.text("moveUpLabel"))
             .accessibilityIdentifier("task-checklist-up-\(index)")
             Button {
-                Task { await model.editTaskChecklist(["kind": "move", "from": index, "to": index + 1]) }
+                moveChecklistItem(from: index, to: index + 1)
             } label: {
                 Image(systemName: "arrow.down").frame(width: 44, height: 44).contentShape(Rectangle())
             }
@@ -842,32 +1192,21 @@ struct TaskViewSheet: View {
 
     private var destinationControl: some View {
         let destination = model.taskDestination.object("destination")
-        return Button {
-            endEditingBeforeAction()
-            Task { await model.openTaskDestination("destination") }
-        } label: {
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) {
-                        destinationLabel(destination.text("label"))
-                        Text(destination.text("value")).rnFont(14, .bold).foregroundStyle(palette.tint)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                } else {
-                    HStack(spacing: 12) {
-                        destinationLabel(destination.text("label"))
-                        Text(destination.text("value")).rnFont(14, .bold).foregroundStyle(palette.tint)
-                            .multilineTextAlignment(.trailing).frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                }
+        return VStack(alignment: .leading, spacing: 8) {
+            destinationLabel(destination.text("label")).accessibilityAddTraits(.isHeader)
+            Button {
+                endEditingBeforeAction()
+                Task { await model.openTaskDestination("destination") }
+            } label: {
+                Text(destination.text("value")).rnFont(14).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12).frame(minHeight: 44)
+                    .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
             }
-            .padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 44)
-            .background(palette.filter, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
+            .buttonStyle(.plain).foregroundStyle(palette.text).disabled(frozen || model.taskDestination.flag("readOnly"))
+            .accessibilityLabel(destination.text("label")).accessibilityValue(destination.text("value"))
+            .accessibilityIdentifier("task-editor-destination")
         }
-        .buttonStyle(.plain).disabled(frozen || model.taskDestination.flag("readOnly"))
-        .accessibilityLabel(destination.text("label")).accessibilityValue(destination.text("value"))
-        .accessibilityIdentifier("task-editor-destination")
     }
 
     private func destinationLabel(_ text: String) -> some View {
@@ -1047,11 +1386,8 @@ struct TaskViewSheet: View {
     }
 
     private func endEditingBeforeAction() {
-        // Resign synchronously in the input action, before SwiftUI removes or
-        // disables a focused UITextView. Letting `.disabled(frozen)` resign it
-        // during layout can re-enter UIKit keyboard updates on iOS 27.
-        // The checklist binding receives its final synchronous editing callback
-        // here, before the action's Task sets busy and freezes checklist input.
+
+
         _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         model.commitTaskRelativeInput()
         model.commitTaskRecurrenceInputs()
@@ -1072,11 +1408,25 @@ struct TaskViewSheet: View {
                     Text(item.text("value")).rnFont(14, .semibold)
                         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
                 }
+                if item.text("type") == "status", !item.text("completeLabel").isEmpty {
+                    Button {
+                        endEditingBeforeAction()
+                        Task { await model.completeTaskFromPreview() }
+                    } label: {
+                        Text(item.text("completeLabel")).rnFont(14, .semibold)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(minHeight: 44).padding(.horizontal, 14)
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.tint, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain).foregroundStyle(palette.tint)
+                    .disabled(frozen || modalPresented || discardConfirm || !model.taskPreviewCompletionEnabled)
+                    .accessibilityIdentifier("task-preview-mark-done")
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(12)
             .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: item.text("type") == "status" ? .contain : .combine)
             if item.text("field") == "project" && !item.object("project").text("id").isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     if model.taskReferenceSection == "project" { referenceError }
@@ -1172,6 +1522,30 @@ struct TaskViewSheet: View {
         }
     }
 
+    private var focusStarButton: some View {
+        let star = model.taskEditor.object("focusStar")
+        let focused = star.flag("isFocused")
+        let enabled = star.flag("canToggle")
+        let action = strings.text(star.text("labelKey"))
+        let queuedHint = strings.text("agenda.focusWhenAvailable")
+        let available = star.flag("queued") ? (focused ? action + ". " + queuedHint : queuedHint) : action
+        let blocked = star["blockedText"] as? String ?? ""
+        return Button {
+            endEditingBeforeAction()
+            Task { _ = await model.editTaskFocusStar() }
+        } label: {
+            AppFocusStar(focused: focused, disabled: !enabled, palette: palette, size: 18)
+                .frame(width: 28, height: 28)
+                .background(palette.filter, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(palette.border, lineWidth: 1))
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(frozen || !enabled)
+        .accessibilityLabel(blocked.isEmpty ? available : blocked)
+        .accessibilityAddTraits(focused ? .isSelected : [])
+        .accessibilityIdentifier("task-editor-focus-star")
+    }
+
     private func label(_ text: String) -> some View {
         Text(text).rnFont(12, .semibold).foregroundStyle(palette.secondary)
             .accessibilityAddTraits(.isHeader)
@@ -1198,8 +1572,9 @@ struct TaskViewSheet: View {
     private var attachmentEditor: some View {
         VStack(alignment: .leading, spacing: 10) {
             label(strings.text("attachments.title"))
-            ForEach(model.taskAttachmentRows.indices, id: \.self) { index in
-                let entry = model.taskAttachmentRows[index]
+            let attachmentRows = model.taskAttachmentRows
+            ForEach(attachmentRows.indices, id: \.self) { index in
+                let entry = attachmentRows[index]
                 HStack(spacing: 8) {
                     Image(systemName: entry.text("kind") == "link" ? "link" : "paperclip")
                         .foregroundStyle(palette.secondary).accessibilityHidden(true)
@@ -1510,8 +1885,8 @@ private struct NativePhotoPicker: UIViewControllerRepresentable {
                 completion(.failure(CocoaError(.userCancelled)), pickerID)
                 return
             }
-            // Retain the selected provider; its temporary representation is
-            // acquired and captured only by the typed native facade.
+
+
             completion(.success(results.map(\.itemProvider)), pickerID)
         }
     }
@@ -1556,6 +1931,46 @@ struct NativeDocumentPicker: UIViewControllerRepresentable {
             completion(.success(urls), pickerID)
         }
 
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            completion(.failure(CocoaError(.userCancelled)), pickerID)
+        }
+    }
+}
+
+struct NativeSyncDirectoryPicker: UIViewControllerRepresentable {
+    let pickerID: UUID
+    let admission: (UUID) -> Bool
+    let completion: (Result<Data, Error>, UUID) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(pickerID: pickerID, admission: admission, completion: completion) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ picker: UIDocumentPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let pickerID: UUID
+        let admission: (UUID) -> Bool
+        let captureBookmark: (URL) throws -> Data
+        let completion: (Result<Data, Error>, UUID) -> Void
+        init(pickerID: UUID, admission: @escaping (UUID) -> Bool,
+             captureBookmark: @escaping (URL) throws -> Data = CoreHost.captureSyncDirectoryBookmark,
+             completion: @escaping (Result<Data, Error>, UUID) -> Void) {
+            self.pickerID = pickerID; self.admission = admission
+            self.captureBookmark = captureBookmark; self.completion = completion
+        }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard admission(pickerID) else {
+                completion(.failure(CocoaError(.userCancelled)), pickerID)
+                return
+            }
+            let result = Result<Data, Error> {
+                guard urls.count == 1, let url = urls.first else { throw CocoaError(.fileReadInvalidFileName) }
+                return try captureBookmark(url)
+            }
+            completion(result, pickerID)
+        }
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             completion(.failure(CocoaError(.userCancelled)), pickerID)
         }
@@ -1648,7 +2063,7 @@ struct NativeMarkdownContent: View {
                                              onReference: referenceHandler(blockIndex, itemIndex: index))
                             .accessibilityValue(block.text("type") == "taskList" ? strings.text(item.flag("checked") ? "common.done" : "status.active") : "")
                     }
-                    // ponytail: indent caps at eight levels; use horizontal scrolling if deeper nesting must stay distinct.
+
                     .padding(.leading, CGFloat(min(max(0, item.number("depth")), 8)) * 14)
                 }
             }
@@ -1659,13 +2074,13 @@ struct NativeMarkdownContent: View {
     }
 }
 
-// Validation does not normalize or decode the original external link.
+
 enum NativeMarkdownLinkURL {
     static func externalURL(_ href: String) -> URL? {
         guard let url = URL(string: href),
-              ["http", "https", "mailto", "tel", "upnote"].contains(url.scheme?.lowercased() ?? "") else { return nil }
-        if url.scheme?.lowercased() == "upnote" {
-            guard href.lowercased().hasPrefix("upnote://"), url.absoluteString == href else { return nil }
+              ["http", "https", "mailto", "tel", "upnote", "obsidian"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        if let scheme = url.scheme?.lowercased(), ["upnote", "obsidian"].contains(scheme) {
+            guard href.lowercased().hasPrefix("\(scheme)://"), url.absoluteString == href else { return nil }
         }
         return url
     }
@@ -1675,10 +2090,15 @@ enum NativeMarkdownLinkURL {
     }
 }
 
-private struct NativeExternalLinkDiagnostic: EnvironmentKey { static let defaultValue: ((String, String) -> Void)? = nil }
+private struct NativeExternalLinkDiagnostic: EnvironmentKey { static let defaultValue: ((String, String, String) async -> Void)? = nil }
 private struct NativeExternalLinkLabels: EnvironmentKey { static let defaultValue: CoreObject = [:] }
+private struct NativeExternalLinkAdmission: EnvironmentKey { static let defaultValue: () -> Bool = { true } }
 extension EnvironmentValues {
-    var nativeExternalLinkDiagnostic: ((String, String) -> Void)? {
+    var nativeExternalLinkAdmission: () -> Bool {
+        get { self[NativeExternalLinkAdmission.self] }
+        set { self[NativeExternalLinkAdmission.self] = newValue }
+    }
+    var nativeExternalLinkDiagnostic: ((String, String, String) async -> Void)? {
         get { self[NativeExternalLinkDiagnostic.self] }
         set { self[NativeExternalLinkDiagnostic.self] = newValue }
     }
@@ -1689,16 +2109,24 @@ extension EnvironmentValues {
 }
 
 @MainActor
-enum NativeUpNoteLink {
-    static func open(_ original: String, surface: String) async -> Bool {
-        guard let url = NativeMarkdownLinkURL.externalURL(original), url.scheme?.lowercased() == "upnote" else { return false }
+enum NativeNoteAppLink {
+    private(set) static var inFlight = 0
+    static func open(_ original: String, surface: String, admission: () -> Bool, completion: (Bool) async -> Void) async {
+        guard admission() else { return }
+        inFlight += 1
+        defer { inFlight -= 1 }
+        guard let url = NativeMarkdownLinkURL.externalURL(original),
+              let scheme = url.scheme?.lowercased(), ["upnote", "obsidian"].contains(scheme) else {
+            await completion(false); return
+        }
         let opened = await withCheckedContinuation { continuation in
             UIApplication.shared.open(url, options: [:]) { continuation.resume(returning: $0) }
         }
-        NSLog("Native iOS UpNote handoff scope=links outcome=%@ surface=%@ scheme=upnote", opened ? "opened" : "failed", surface)
-        return opened
+        NSLog("Native iOS note app handoff scope=links outcome=%@ surface=%@ scheme=%@", opened ? "opened" : "failed", surface, scheme)
+        await completion(opened)
     }
-    static func showFailure(_ original: String, labels: CoreObject) {
+    static func showFailure(_ original: String, labels: CoreObject, admission: () -> Bool) {
+        guard admission() else { return }
         let alert = UIAlertController(title: labels.text("common.error"), message: labels.text("markdown.openLinkFailed"), preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: labels.text("markdown.copyLink"), style: .default) { _ in
             UIPasteboard.general.string = original
@@ -1721,12 +2149,14 @@ struct NativeMarkdownInline: View {
     var onReference: ((Int) -> Void)? = nil
     @Environment(\.nativeExternalLinkLabels) private var linkLabels
     @Environment(\.nativeExternalLinkDiagnostic) private var linkDiagnostic
+    @Environment(\.nativeExternalLinkAdmission) private var linkAdmission
 
     var body: some View {
         Text(Self.attributedText(runs, labels: labels, palette: palette, referenceLinks: onReference != nil)).rnFont(size, weight).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.openURL, OpenURLAction { url in
+                guard linkAdmission() else { return .discarded }
                 if let onReference, url.scheme == "mindwtr-native-row", url.host == "reference",
                    let index = Int(url.lastPathComponent),
                    url.absoluteString == "mindwtr-native-row://reference/\(index)",
@@ -1735,12 +2165,13 @@ struct NativeMarkdownInline: View {
                     onReference(index)
                     return .handled
                 }
-                if url.scheme?.lowercased() == "upnote",
+                if let scheme = url.scheme?.lowercased(), ["upnote", "obsidian"].contains(scheme),
                    let original = NativeMarkdownLinkURL.originalHref(url, runs: runs) {
                     Task {
-                        let opened = await NativeUpNoteLink.open(original, surface: "markdown")
-                        linkDiagnostic?(opened ? "opened" : "failed", "markdown")
-                        if !opened { NativeUpNoteLink.showFailure(original, labels: linkLabels) }
+                        await NativeNoteAppLink.open(original, surface: "markdown", admission: linkAdmission) { opened in
+                            await linkDiagnostic?(opened ? "opened" : "failed", "markdown", scheme)
+                            if !opened { NativeNoteAppLink.showFailure(original, labels: linkLabels, admission: linkAdmission) }
+                        }
                     }
                     return .handled
                 }
@@ -1791,16 +2222,18 @@ struct NativeMarkdownInline: View {
 }
 
 private struct TaskScheduleField: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let field: String
     @Binding var pickerID: String
     @Binding var pickerValue: Date
     let beforeAction: () -> Void
     @FocusState private var amountFocused: Bool
+    @State private var advanceExpanded = false
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private var part: CoreObject { model.taskEditor.object("fields").object(field) }
     private var relative: CoreObject { model.taskEditor.object("fields").object("relativeStart") }
+    private var reminders: CoreObject { model.taskEditor.object("fields").object("reminders") }
     private var prefix: String { "task-date-" + field }
     private var label: String {
         model.label(field == "startTime" ? "taskEdit.startDateLabel" : field == "dueDate" ? "taskEdit.dueDateLabel" : "taskEdit.reviewDateLabel")
@@ -1827,13 +2260,16 @@ private struct TaskScheduleField: View {
                 }
             }
             AppChipFlow {
-                ForEach(part.objects("quickDates").indices, id: \.self) { index in
-                    let choice = part.objects("quickDates")[index]
+                ForEach(Array(part.objects("quickDates").enumerated()), id: \.offset) { _, choice in
                     chip(choice.text("label"), selected: choice.flag("selected"), id: prefix + "-quick-" + choice.text("preset")) {
                         pickerID = ""
                         model.editTaskDate(field, action: "quick", preset: choice.text("preset"))
                     }
                 }
+            }
+            if field == "startTime", let start = reminders["startAdvance"] as? CoreObject {
+                advanceReminder(enabled: start.flag("enabled"), label: start.text("label"), value: start.text("valueLabel"),
+                    hint: start.text("hint"), options: start.objects("options"), id: "task-start-advance") { model.setTaskStartAdvanceReminder($0) }
             }
             let issue = model.taskEditor.object("fields").text("dateIssue")
             if field != "reviewAt" && !issue.isEmpty {
@@ -1842,7 +2278,68 @@ private struct TaskScheduleField: View {
             }
             if field == "startTime" && !relative.isEmpty { relativeControls }
             if !pickerMode.isEmpty { inlinePicker }
+            if field == "dueDate" && reminders.flag("showSkip") { reminderPolicy }
+            if field == "dueDate" && reminders.flag("showDueAdvance") && (!part.text("value").isEmpty || reminders.flag("showSkip")
+                || model.taskEditor.object("draft").number("dueReminderLeadMinutes") > 0) {
+                advanceReminder(enabled: reminders.flag("showAdvance"), label: reminders.text("advanceLabel"),
+                    value: reminders.text("advanceValueLabel"), hint: reminders.text("advanceHint"),
+                    options: reminders.objects("advanceOptions"), id: "task-due-advance") { model.setTaskAdvanceReminder($0) }
+            }
         }
+    }
+
+    private var reminderPolicy: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(reminders.text("policyLabel")).rnFont(14).foregroundStyle(palette.text).accessibilityAddTraits(.isHeader)
+            AppChipFlow {
+                ForEach(Array(reminders.objects("policyOptions").enumerated()), id: \.offset) { _, option in
+                    chip(option.text("label"), selected: option.flag("selected"), id: "task-reminder-policy-" + option.text("value")) {
+                        model.setTaskReminderPolicy(option.text("value"))
+                    }
+                }
+            }
+            Text(reminders.text("hint")).rnFont(12).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+            if !reminders.text("disabledHint").isEmpty {
+                Text(reminders.text("disabledHint")).rnFont(12).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("task-reminder-policy-disabled-hint")
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    private func advanceReminder(enabled: Bool, label: String, value: String, hint: String, options: [CoreObject],
+                                 id: String, choose: @escaping (Int) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                beforeAction()
+                advanceExpanded.toggle()
+            } label: {
+                Text(label + ": " + value).rnFont(14).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12).frame(minHeight: 44)
+                    .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(palette.text).opacity(enabled ? 1 : 0.5).disabled(!enabled)
+            .accessibilityLabel(label).accessibilityValue(value)
+            .accessibilityAddTraits(advanceExpanded && enabled ? .isSelected : [])
+            .accessibilityIdentifier(id)
+            if !hint.isEmpty {
+                Text(hint).rnFont(12).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier(id + "-hint")
+            }
+            if enabled && advanceExpanded {
+                AppChipFlow {
+                    ForEach(options.indices, id: \.self) { index in
+                        let option = options[index]
+                        chip(option.text("label"), selected: option.flag("selected"), id: id + "-" + String(option.number("value"))) {
+                            advanceExpanded = false
+                            choose(option.number("value"))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
     }
 
     private var heading: some View {
@@ -1866,44 +2363,24 @@ private struct TaskScheduleField: View {
     }
 
     private var compactDue: some View {
-        Button { openPicker("date") } label: {
-            Group {
-                if dynamicTypeSize.isAccessibilitySize {
-                    VStack(alignment: .leading, spacing: 8) {
-                        heading
-                        Text(part.text("label")).rnFont(14, .bold).foregroundStyle(palette.tint)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    HStack(spacing: 12) {
-                        heading
-                        Text(part.text("label")).rnFont(14, .bold).foregroundStyle(palette.tint)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                }
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10).frame(minHeight: 44)
-            .background(palette.filter, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
+        VStack(alignment: .leading, spacing: 8) {
+            heading
+            dateButton
         }
-        .buttonStyle(.plain).accessibilityLabel(label).accessibilityValue(part.text("label"))
-        .accessibilityIdentifier("task-editor-" + field)
     }
 
     @ViewBuilder private var dateActions: some View {
         if !part.text("value").isEmpty {
-            if field != "reviewAt" {
-                Button { openPicker("time") } label: {
-                    Image(systemName: "clock").font(.system(size: 14)).frame(width: 44, height: 44)
-                        .background(palette.filter, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(palette.secondary)
-                .accessibilityLabel(part.flag("hasTime") && !part.text("time").isEmpty
-                    ? model.label(field == "startTime" ? "task.aria.startTime" : "task.aria.dueTime") + ": " + part.text("time")
-                    : model.label("calendar.changeTime"))
-                .accessibilityIdentifier(prefix + "-time")
+            Button { openPicker("time") } label: {
+                Image(systemName: "clock").font(.system(size: 14)).frame(width: 44, height: 44)
+                    .background(palette.filter, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
             }
+            .buttonStyle(.plain).foregroundStyle(palette.secondary)
+            .accessibilityLabel(part.flag("hasTime") && !part.text("time").isEmpty
+                ? model.label(field == "startTime" ? "task.aria.startTime" : field == "dueDate" ? "task.aria.dueTime" : "task.aria.reviewTime") + ": " + part.text("time")
+                : model.label("calendar.changeTime"))
+            .accessibilityIdentifier(prefix + "-time")
             if part.flag("hasTime") {
                 chip(model.label("taskEdit.dateOnly"), selected: false, id: prefix + "-date-only", compact: true) {
                     pickerID = ""
@@ -1920,7 +2397,7 @@ private struct TaskScheduleField: View {
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
             }
             .buttonStyle(.plain).foregroundStyle(palette.secondary)
-            .accessibilityLabel(model.label("common.clear")).accessibilityIdentifier(prefix + "-clear")
+            .accessibilityLabel(model.label("common.clear") + " " + label).accessibilityIdentifier(prefix + "-clear")
         }
     }
 
@@ -1941,8 +2418,7 @@ private struct TaskScheduleField: View {
                     HStack(spacing: 8) { amountInput.frame(width: 74); beforeDue }
                 }
                 AppChipFlow {
-                    ForEach(relative.objects("units").indices, id: \.self) { index in
-                        let unit = relative.objects("units")[index]
+                    ForEach(Array(relative.objects("units").enumerated()), id: \.offset) { _, unit in
                         chip(unit.text("label"), selected: model.taskRelativeUnitInput == unit.text("unit"), id: "task-start-relative-unit-" + unit.text("unit")) {
                             model.setTaskRelativeUnit(unit.text("unit"))
                         }
@@ -2010,24 +2486,166 @@ private struct TaskScheduleField: View {
                 }
                 .buttonStyle(.plain).accessibilityIdentifier(prefix + "-done")
             }
-            DatePicker(label, selection: Binding(get: { pickerValue }, set: { date in
-                let mode = pickerMode
-                let value = TaskDatePickerComponents.string(date, time: mode == "time")
-                let previous = TaskDatePickerComponents.string(pickerValue, time: mode == "time")
-                pickerValue = date
-                guard value != previous else { return }
-                model.setTaskPickedDate(field, mode: mode, value: value)
-            }), displayedComponents: pickerMode == "time" ? .hourAndMinute : .date)
-                .datePickerStyle(.wheel).labelsHidden().tint(palette.tint)
-                .accessibilityLabel(label).accessibilityIdentifier(prefix + "-picker")
+            Group {
+                if pickerMode == "time" { inlineDatePicker.datePickerStyle(.wheel) }
+                else { inlineDatePicker.datePickerStyle(.graphical) }
+            }
+            .labelsHidden().tint(palette.tint)
+            .accessibilityLabel(label).accessibilityIdentifier(prefix + "-picker")
         }
         .padding(.top, 8)
     }
+
+    private var inlineDatePicker: some View {
+        DatePicker(label, selection: Binding(get: { pickerValue }, set: { date in
+            let mode = pickerMode
+            let value = TaskDatePickerComponents.string(date, time: mode == "time")
+            let previous = TaskDatePickerComponents.string(pickerValue, time: mode == "time")
+            pickerValue = date
+            guard value != previous else { return }
+            model.setTaskPickedDate(field, mode: mode, value: value)
+        }), displayedComponents: pickerMode == "time" ? .hourAndMinute : .date)
+    }
 }
 
-/// Converts only core's machine picker components. Stored date strings and
-/// displayed labels never pass through Foundation formatting here. The wheel
-/// itself keeps the platform locale/calendar, as RN's native spinner does.
+struct TaskRowDatesDialog: View {
+    let model: CoreModel
+    let palette: AppPalette
+    @State private var pickerField = ""
+    @State private var pickerValue = Date.distantPast
+    private var locked: Bool {
+        model.busy || model.retryNeeded || model.rowTaskDatesPending || model.rowTaskDatesSaveWaiting
+            || model.rowTaskDatesReading || model.rowTaskDatesError != nil
+    }
+    private var canCancel: Bool {
+        !model.busy && !model.retryNeeded && !model.rowTaskDatesPending && !model.rowTaskDatesSaveWaiting
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Button { model.cancelRowTaskDates() } label: { Color.black.opacity(0.35).contentShape(Rectangle()) }
+                    .buttonStyle(.plain).ignoresSafeArea().disabled(!canCancel)
+                    .accessibilityLabel(model.label("common.cancel")).accessibilityIdentifier("row-dates-dismiss")
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(model.label("filters.taskDates")).rnFont(20, .semibold)
+                        .accessibilityAddTraits(.isHeader).accessibilityIdentifier("row-dates-title")
+                    if model.rowTaskDatesReading { ProgressView().frame(maxWidth: .infinity).accessibilityIdentifier("row-dates-loading") }
+                    if !model.rowTaskDatesModel.isEmpty {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 16) {
+                                field("startTime")
+                                field("dueDate")
+                                let issue = model.rowTaskDatesModel.object("fields").text("dateIssue")
+                                if !issue.isEmpty {
+                                    Text(issue).rnFont(13).foregroundStyle(palette.warning).fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("row-dates-issue")
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                        .frame(maxHeight: geometry.size.height * 0.6).accessibilityIdentifier("row-dates-scroll")
+                    }
+                    if let message = model.rowTaskDatesError {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(message).rnFont(13).foregroundStyle(palette.danger).textSelection(.enabled)
+                                .accessibilityIdentifier("row-dates-error")
+                            Button(model.label("common.retry")) {
+                                if model.rowTaskDatesPending { Task { await model.retry() } }
+                                else { model.readRowTaskDates() }
+                            }
+                            .frame(minWidth: 44, minHeight: 44)
+                            .disabled(model.busy || model.rowTaskDatesReading || model.rowTaskDatesEditing
+                                      || model.rowTaskDatesSaveWaiting || (model.retryNeeded && !model.rowTaskDatesPending))
+                            .accessibilityIdentifier("row-dates-read-retry")
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        Button(model.label("common.cancel")) { model.cancelRowTaskDates() }
+                            .frame(maxWidth: .infinity, minHeight: 44).disabled(!canCancel)
+                            .accessibilityIdentifier("row-dates-cancel")
+                        Button {
+                            pickerField = ""
+                            Task { _ = await model.saveRowTaskDates() }
+                        } label: {
+                            HStack {
+                                if model.rowTaskDatesPending || model.rowTaskDatesSaveWaiting { ProgressView() }
+                                Text(model.label("common.save")).rnFont(14, .semibold)
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .foregroundStyle(palette.onTint).background(palette.tint, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain).disabled(!model.rowTaskDatesCanSave).accessibilityIdentifier("row-dates-save")
+                    }
+                }
+                .padding(20).frame(maxWidth: 540)
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 16)).padding(16)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { model.cancelRowTaskDates() }
+    }
+
+    private func field(_ field: String) -> some View {
+        let part = model.rowTaskDatesModel.object("fields").object(field)
+        let label = model.label(field == "startTime" ? "taskEdit.startDateLabel" : "taskEdit.dueDateLabel")
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(label).rnFont(14).foregroundStyle(palette.secondary).accessibilityAddTraits(.isHeader)
+            Button {
+                let presentation = model.rowTaskDatesPresentationID
+                Task {
+                    guard await model.prepareRowTaskDatesPicker(), model.rowTaskDatesPresentationID == presentation,
+                          let date = TaskDatePickerComponents.date(model.rowTaskDatesModel.object("fields").object(field).object("picker")) else { return }
+                    pickerValue = date; pickerField = field
+                }
+            } label: {
+                Text(part.text("label")).rnFont(14).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(12).frame(minHeight: 44)
+                    .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
+            }
+            .buttonStyle(.plain).disabled(locked).accessibilityLabel(label).accessibilityValue(part.text("label"))
+            .accessibilityIdentifier("row-dates-" + field)
+            AppChipFlow {
+                ForEach(part.objects("quickDates").indices, id: \.self) { index in
+                    let choice = part.objects("quickDates")[index]
+                    Button {
+                        pickerField = ""; model.editRowTaskDates(field, preset: choice.text("preset"))
+                    } label: {
+                        Text(choice.text("label")).rnFont(14).fixedSize(horizontal: false, vertical: true)
+                            .foregroundStyle(choice.flag("selected") ? palette.onTint : palette.secondary)
+                            .padding(.horizontal, 12).padding(.vertical, 10).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
+                            .background(choice.flag("selected") ? palette.tint : palette.filter, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(choice.flag("selected") ? palette.tint : palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain).disabled(locked)
+                    .accessibilityLabel(label + ": " + choice.text("label"))
+                    .accessibilityAddTraits(choice.flag("selected") ? .isSelected : [])
+                    .accessibilityIdentifier("row-dates-" + field + "-quick-" + choice.text("preset"))
+                }
+            }
+            if pickerField == field {
+                HStack {
+                    Spacer()
+                    Button(model.label("common.done")) { pickerField = "" }
+                        .frame(minWidth: 44, minHeight: 44).disabled(locked)
+                        .accessibilityLabel(label + ": " + model.label("common.done"))
+                        .accessibilityIdentifier("row-dates-" + field + "-done")
+                }
+                DatePicker(label, selection: Binding(get: { pickerValue }, set: { date in
+                    let day = TaskDatePickerComponents.string(date, time: false)
+                    let previous = TaskDatePickerComponents.string(pickerValue, time: false)
+                    pickerValue = date
+                    if day != previous { model.pickRowTaskDate(field, date: day) }
+                }), displayedComponents: .date)
+                .datePickerStyle(.graphical).disabled(locked).labelsHidden()
+                .accessibilityLabel(label).accessibilityIdentifier("row-dates-" + field + "-picker")
+            }
+        }
+    }
+}
+
 enum TaskDatePickerComponents {
     private static func formatter(_ format: String, timeZone: TimeZone = .current) -> DateFormatter {
         let formatter = DateFormatter()
@@ -2065,8 +2683,8 @@ enum TaskDatePickerComponents {
     }
 
     private static func instantFormatter() -> DateFormatter {
-        // JS ISO instants use a proleptic Gregorian calendar and astronomical
-        // years. Local date/time wheel components keep their existing calendar.
+
+
         let codec = formatter("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'", timeZone: TimeZone(secondsFromGMT: 0)!)
         codec.gregorianStartDate = Date(timeIntervalSince1970: -8_640_000_000_000)
         return codec
@@ -2074,7 +2692,7 @@ enum TaskDatePickerComponents {
 }
 
 private struct TaskRecurrenceField: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @Binding var pickerID: String
     @Binding var pickerValue: Date
@@ -2270,7 +2888,7 @@ private struct TaskRecurrenceField: View {
                 guard value != previous else { return }
                 model.setTaskRecurrenceUntil(value)
             }), displayedComponents: .date)
-                .datePickerStyle(.wheel).labelsHidden().tint(palette.tint)
+                .datePickerStyle(.graphical).labelsHidden().tint(palette.tint)
                 .accessibilityLabel(model.label("recurrence.endsOnDate")).accessibilityIdentifier("task-recurrence-until-picker")
         }
     }
@@ -2285,9 +2903,97 @@ private struct TaskBackdatedCompletionDraft {
     let showMinutes: Bool
 }
 
+private struct TaskPromotionDialog: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let model: CoreModel
+    let palette: AppPalette
+    @FocusState private var titleFocused: Bool
+    private var frozen: Bool { model.busy || model.retryNeeded }
+    private var expandDisabled: Bool { frozen || (!model.taskPromotionExpand && !model.taskPromotionCanExpand) }
+
+    var body: some View {
+        GeometryReader { geometry in
+            ZStack {
+                Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { cancel() }.accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(model.label("task.createProjectFromTask")).rnFont(18, .bold)
+                        .accessibilityAddTraits(.isHeader).accessibilityIdentifier("task-promote-title")
+                    ScrollView { form }
+                    .scrollDismissesKeyboard(.interactively)
+                    .frame(maxHeight: max(120, min(dynamicTypeSize.isAccessibilitySize ? .infinity : 360, geometry.size.height - 160)))
+                    .accessibilityElement(children: .contain)
+                    HStack {
+                        Spacer()
+                        Button(action: cancel) {
+                            Text(model.label("common.cancel")).frame(minWidth: 48, minHeight: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(palette.secondary)
+                        .disabled(frozen).accessibilityIdentifier("task-promote-cancel")
+                        Button(action: confirm) {
+                            Text(model.label("task.createProjectFromTask")).multilineTextAlignment(.trailing)
+                                .frame(minWidth: 48, minHeight: 48).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).foregroundStyle(palette.tint)
+                        .disabled(!model.taskPromotionCanConfirm).accessibilityIdentifier("task-promote-confirm")
+                    }
+                }
+                .padding(16).frame(maxWidth: 420)
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1)).padding(16)
+            }
+            .foregroundStyle(palette.text).frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+            .accessibilityAction(.escape) { cancel() }
+        }
+    }
+
+    private var form: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(model.label("projects.projectName")).rnFont(14).foregroundStyle(palette.secondary)
+            TextField(model.label("projects.projectName"), text: Binding(
+                get: { model.taskPromotionTitle }, set: { model.setTaskPromotionTitle($0) }))
+                .focused($titleFocused).submitLabel(.done).rnFont(16)
+                .padding(12).frame(minHeight: 44)
+                .background(palette.input, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
+                .accessibilityLabel(model.label("projects.projectName"))
+                .accessibilityIdentifier("task-promote-name").disabled(frozen)
+            Toggle(isOn: Binding(get: { model.taskPromotionExpand }, set: { model.setTaskPromotionExpand($0) })) {
+                Text(model.label("task.expandChecklist")).rnFont(16)
+            }
+            .tint(palette.tint).frame(minHeight: 48).disabled(expandDisabled)
+            .accessibilityIdentifier("task-promote-expand")
+            Text(model.label(model.taskPromotionExpand ? "task.expandChecklistDescription" : "task.keepChecklistDescription"))
+                .rnFont(14).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("task-promote-description")
+            if model.taskPromotionOptionsPending {
+                ProgressView().accessibilityLabel(model.label("common.loading"))
+            } else if let blocked = model.taskPromotionBlockedMessage {
+                Text(blocked).rnFont(14).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("task-promote-blocked")
+            } else if model.taskChecklistDirty {
+                Text(model.label("taskEdit.unsavedChanges")).rnFont(14).foregroundStyle(palette.secondary)
+                    .accessibilityIdentifier("task-promote-unsaved-checklist")
+            }
+        }
+    }
+
+    private func cancel() {
+        guard !frozen else { return }
+        titleFocused = false
+        model.cancelTaskPromotion()
+    }
+
+    private func confirm() {
+        guard model.taskPromotionCanConfirm else { return }
+        titleFocused = false
+        Task { await model.confirmTaskPromotion() }
+    }
+}
+
 private struct TaskBackdatedCompletionDialog: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let initial: TaskBackdatedCompletionDraft
     let close: () -> Void
@@ -2315,8 +3021,8 @@ private struct TaskBackdatedCompletionDialog: View {
                 VStack(alignment: .leading, spacing: 12) {
                     ScrollView { form }
                     .scrollDismissesKeyboard(.interactively)
-                    // Keep this one form mounted as the keyboard changes the
-                    // available height; replacing it loses the focused input.
+
+
                     .frame(maxHeight: max(120, min(dynamicTypeSize.isAccessibilitySize ? .infinity : 360, geometry.size.height - 132)))
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("task-backdate-scroll")
@@ -2400,7 +3106,7 @@ private struct TaskBackdatedCompletionDialog: View {
 }
 
 private struct TaskWaitingAssignmentDialog: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let taskID: String
     let session: Int
@@ -2445,6 +3151,7 @@ private struct TaskWaitingAssignmentDialog: View {
                                 .accessibilityHint(model.label("process.waitingForDesc"))
                                 .accessibilityIdentifier("task-waiting-assignment-input").disabled(frozen)
                             if !suggestions.isEmpty {
+                                let suggestions = self.suggestions
                                 ForEach(suggestions.indices, id: \.self) { index in
                                     Button {
                                         input = suggestions[index].text("text")
@@ -2537,7 +3244,7 @@ private struct TaskWaitingAssignmentDialog: View {
 }
 
 private struct TaskMonthlyCustomDialog: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let beforeAction: () -> Void
     let close: () -> Void
@@ -2633,8 +3340,7 @@ private struct TaskMonthlyCustomDialog: View {
                 }
             }
             AppChipFlow {
-                ForEach(weekdays.indices, id: \.self) { index in
-                    let day = weekdays[index]
+                ForEach(Array(weekdays.enumerated()), id: \.offset) { _, day in
                     choice(day.text("label"), selected: custom.text("weekday") == day.text("day"), id: "weekday-" + day.text("day")) {
                         custom["weekday"] = day.text("day")
                     }
@@ -2687,7 +3393,7 @@ private struct TaskMonthlyCustomDialog: View {
 }
 
 private struct TaskTokenField: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let field: String
     let beforeAction: () -> Void
@@ -2804,7 +3510,7 @@ private struct TaskTokenField: View {
 }
 
 private struct TaskDestinationPicker: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let beforeAction: () -> Void
     @FocusState private var queryFocused: Bool
@@ -2849,8 +3555,7 @@ private struct TaskDestinationPicker: View {
                                         choice(entry.value, kind: entry.kind, groupLabel: "")
                                     }
                                 } else {
-                                    ForEach(field.objects("groups").indices, id: \.self) { index in
-                                        let group = field.objects("groups")[index]
+                                    ForEach(Array(field.objects("groups").enumerated()), id: \.offset) { _, group in
                                         if !group.text("label").isEmpty {
                                             Text(group.text("label")).rnFont(16, .bold).foregroundStyle(palette.secondary)
                                                 .padding(.horizontal, 14).padding(.vertical, 10).accessibilityAddTraits(.isHeader)
@@ -2930,7 +3635,7 @@ private struct TaskDestinationPicker: View {
 private struct TaskDestinationChoice: Identifiable {
     let value: CoreObject
     let kind: String
-    // Lazy stacks flatten nested ForEach children; group-local indices collide.
+
     var id: String { kind + "-" + value.text("id") }
 }
 
@@ -2966,7 +3671,7 @@ struct AttachmentFileActivitySheet: UIViewControllerRepresentable {
 }
 
 private struct TaskAttachmentAudioSheet: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let presentationID: UUID
 
@@ -3031,6 +3736,487 @@ struct AttachmentFileQuickLookSheet: UIViewControllerRepresentable {
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
             url as NSURL
+        }
+    }
+}
+
+private struct ChecklistSessionRow {
+    let identity: String
+    let item: CoreObject
+}
+
+private final class ChecklistRowSession {
+    private let sessionId = UUID().uuidString
+    private var serial = 0
+    private var rows: [ChecklistSessionRow] = []
+    private var expected: [ChecklistSessionRow]?
+
+    private func same(_ a: CoreObject, _ b: CoreObject) -> Bool {
+        a.text("id") == b.text("id") && a.text("title") == b.text("title") && a.flag("completed") == b.flag("completed")
+    }
+
+    func sync(_ items: [CoreObject]) -> [ChecklistSessionRow] {
+        if let expected, expected.count == items.count,
+           items.indices.allSatisfy({ same(expected[$0].item, items[$0]) }) {
+            rows = items.indices.map { ChecklistSessionRow(identity: expected[$0].identity, item: items[$0]) }
+            self.expected = nil
+            return rows
+        }
+        if rows.count == items.count, rows.indices.allSatisfy({ rows[$0].item.text("id") == items[$0].text("id") }) {
+            rows = rows.indices.map { ChecklistSessionRow(identity: rows[$0].identity, item: items[$0]) }
+            return rows
+        }
+        var remaining = rows
+        rows = items.map { item in
+            let index = remaining.firstIndex { same($0.item, item) }
+                ?? remaining.firstIndex { $0.item.text("id") == item.text("id") }
+            let identity: String
+            if let index { identity = remaining.remove(at: index).identity }
+            else { serial += 1; identity = "\(sessionId)-row-\(serial)" }
+            return ChecklistSessionRow(identity: identity, item: item)
+        }
+        return rows
+    }
+
+    func settle(_ items: [CoreObject], succeeded: Bool) {
+        guard let expected else { return }
+        if succeeded, expected.count == items.count {
+            rows = items.indices.map { ChecklistSessionRow(identity: expected[$0].identity, item: items[$0]) }
+        }
+        self.expected = nil
+    }
+
+    func expectRemove(_ index: Int) {
+        if rows.indices.contains(index) { expected = rows.enumerated().filter { $0.offset != index }.map { $0.element } }
+    }
+
+    func expectMove(from: Int, to: Int) {
+        guard rows.indices.contains(from), rows.indices.contains(to), from != to else { return }
+        var moved = rows
+        moved.insert(moved.remove(at: from), at: to)
+        expected = moved
+    }
+}
+
+private struct ChecklistRowFramesPreference: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, next in next })
+    }
+}
+
+private struct ChecklistViewportPreference: PreferenceKey {
+    static var defaultValue = CGRect.zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+struct NativeMarkdownTextEditor: UIViewRepresentable {
+    @Binding var text: String
+    let enabled: Bool
+    let pairs: Bool
+    let fontSize: CGFloat
+    let minHeight: CGFloat
+    let rightToLeft: Bool
+    let palette: AppPalette
+    let label: String
+    let identifier: String
+    var focused: Binding<Bool>?
+    let read: @MainActor (String, CoreObject) async -> CoreObject?
+
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.backgroundColor = .clear
+        view.isScrollEnabled = false
+        view.adjustsFontForContentSizeCategory = true
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.text = text
+        view.delegate = context.coordinator
+        context.coordinator.view = view
+        return view
+    }
+
+    func updateUIView(_ view: UITextView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.parent = self
+        if !(view.text ?? "").utf16.elementsEqual(text.utf16) {
+            let selection = view.selectedRange, length = (text as NSString).length
+            view.text = text
+            coordinator.history.externalChange()
+            let start = min(selection.location, length)
+            view.selectedRange = NSRange(location: start, length: min(selection.length, length - start))
+        }
+        if view.isEditable != enabled {
+            view.isEditable = enabled
+            view.isUserInteractionEnabled = enabled
+            view.accessibilityTraits = enabled ? view.accessibilityTraits.subtracting(.notEnabled) : view.accessibilityTraits.union(.notEnabled)
+        }
+        let font = UIFontMetrics(forTextStyle: .body).scaledFont(for: .systemFont(ofSize: fontSize))
+        if view.font != font { view.font = font }
+        view.textColor = UIColor(palette.text)
+        view.tintColor = UIColor(palette.tint)
+        view.semanticContentAttribute = rightToLeft ? .forceRightToLeft : .forceLeftToRight
+        view.textAlignment = rightToLeft ? .right : .left
+        view.accessibilityLabel = label
+        view.accessibilityIdentifier = identifier
+        coordinator.toolbar?.apply(palette)
+        if let focused, !focused.wrappedValue, coordinator.reportedFocus, view.isFirstResponder {
+            DispatchQueue.main.async { [weak view] in _ = view?.resignFirstResponder() }
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: max(minHeight, measured.height))
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: NativeMarkdownTextEditor
+        weak var view: UITextView?
+        var history = NativeMarkdownHistory()
+        var toolbar: NativeMarkdownToolbar?
+        var reportedFocus = false
+        private var before: NativeMarkdownEdit?
+        private var actionsRequested = false
+
+        init(_ parent: NativeMarkdownTextEditor) { self.parent = parent }
+
+        func textViewDidBeginEditing(_ view: UITextView) {
+            reportedFocus = true
+            if let focused = parent.focused, !focused.wrappedValue { focused.wrappedValue = true }
+            requestActions()
+        }
+
+        func textViewDidEndEditing(_ view: UITextView) {
+            reportedFocus = false
+            if let focused = parent.focused, focused.wrappedValue { focused.wrappedValue = false }
+        }
+
+        func textView(_ view: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
+            guard parent.enabled else { return false }
+            let selected = view.selectedRange
+            let current = NativeMarkdownEdit(text: view.text ?? "", start: selected.location, end: NSMaxRange(selected))
+            if view.markedTextRange == nil, let edit = history.backspaceInJustInsertedPair(current, deleting: range, replacement: text) {
+                before = nil
+                show(edit, in: view)
+                return false
+            }
+            before = current
+            return true
+        }
+
+        func textViewDidChange(_ view: UITextView) {
+            let next = view.text ?? ""
+            let base = before
+            before = nil
+            if let base, !base.text.utf16.elementsEqual(next.utf16) { history.record(base) } else { history.externalChange() }
+            parent.text = next
+            toolbar?.setUndoEnabled(history.canUndo)
+            view.invalidateIntrinsicContentSize()
+            guard let base, view.markedTextRange == nil else { return }
+            let ticket = history.ticket(expecting: next)
+            let input: CoreObject = ["previous": base.text, "next": next, "start": base.start, "end": base.end, "pairs": parent.pairs]
+            Task { [weak self] in
+                guard let self, let reply = await self.parent.read("markdownTextChange", input), let view = self.view,
+                      view.markedTextRange == nil,
+                      let edit = self.history.applyAssist(ticket, current: view.text ?? "", reply: reply) else { return }
+                self.show(edit, in: view)
+            }
+        }
+
+        private func requestActions() {
+            guard !actionsRequested else { return }
+            actionsRequested = true
+            Task { [weak self] in
+                guard let self else { return }
+                let reply = await self.parent.read("markdownToolbarActions", [:])
+                let actions = (reply ?? [:]).objects("actions").compactMap(NativeMarkdownToolbar.Action.init)
+                guard !actions.isEmpty else { self.actionsRequested = false; return }
+                let toolbar = NativeMarkdownToolbar(actions: actions, undoLabel: reply?.text("undoLabel") ?? "",
+                    palette: self.parent.palette, apply: { [weak self] in self?.apply($0) }, undo: { [weak self] in self?.undo() })
+                toolbar.setUndoEnabled(self.history.canUndo)
+                self.toolbar = toolbar
+                guard let view = self.view else { return }
+                view.inputAccessoryView = toolbar
+                if view.isFirstResponder { view.reloadInputViews() }
+            }
+        }
+
+        private func apply(_ action: String) {
+            guard parent.enabled, let view, view.markedTextRange == nil else { return }
+            let selected = view.selectedRange
+            let base = NativeMarkdownEdit(text: view.text ?? "", start: selected.location, end: NSMaxRange(selected))
+            let ticket = history.ticket(expecting: base.text)
+            let input: CoreObject = ["value": base.text, "start": base.start, "end": base.end, "action": action]
+            Task { [weak self] in
+                guard let self, let reply = await self.parent.read("markdownToolbarApply", input), let view = self.view,
+                      view.markedTextRange == nil,
+                      let edit = self.history.applyToolbar(ticket, current: view.text ?? "", before: base, reply: reply) else { return }
+                self.show(edit, in: view)
+            }
+        }
+
+        private func undo() {
+            guard parent.enabled, let view, view.markedTextRange == nil, let edit = history.undo() else { return }
+            show(edit, in: view)
+        }
+
+        private func show(_ edit: NativeMarkdownEdit, in view: UITextView) {
+            view.text = edit.text
+            view.selectedRange = NSRange(location: edit.start, length: edit.end - edit.start)
+            parent.text = edit.text
+            toolbar?.setUndoEnabled(history.canUndo)
+            view.invalidateIntrinsicContentSize()
+        }
+    }
+}
+
+final class NativeMarkdownToolbar: UIView {
+    struct Action {
+        let id: String
+        let label: String
+        let shortLabel: String
+
+        init?(_ object: CoreObject) {
+            guard !object.text("id").isEmpty else { return nil }
+            id = object.text("id"); label = object.text("label"); shortLabel = object.text("shortLabel")
+        }
+    }
+
+    private final class Button: UIButton {
+        var pressedColor: UIColor = .clear
+        override var isHighlighted: Bool { didSet { backgroundColor = isHighlighted ? pressedColor : .clear } }
+        override var isEnabled: Bool { didSet { alpha = isEnabled ? 1 : 0.35 } }
+    }
+
+    private let actions: [Action]
+    private let scroll = UIScrollView()
+    private let hairline = UIView()
+    private let divider = UIView()
+    private let undoButton = Button(type: .custom)
+    private var buttons: [Button] = []
+    private var paletteValues: [String] = []
+    private var styledSize: CGFloat = 0
+    private var textColor: UIColor = .label
+
+    init(actions: [Action], undoLabel: String, palette: AppPalette, apply: @escaping (String) -> Void, undo: @escaping () -> Void) {
+        self.actions = actions
+        let width = UIScreen.main.bounds.width
+        super.init(frame: CGRect(x: 0, y: 0, width: width, height: NativeMarkdownToolbar.buttonSize(width: width, count: actions.count) + 8))
+        autoresizingMask = [.flexibleWidth]
+        accessibilityIdentifier = "markdown-toolbar"
+        scroll.showsHorizontalScrollIndicator = false
+        scroll.delaysContentTouches = true
+        addSubview(scroll); addSubview(hairline); addSubview(divider); addSubview(undoButton)
+        for action in actions {
+            let button = Button(type: .custom)
+            button.accessibilityLabel = action.label
+            button.accessibilityIdentifier = "markdown-toolbar-" + action.id
+            button.addAction(UIAction { _ in apply(action.id) }, for: .touchUpInside)
+            buttons.append(button)
+            scroll.addSubview(button)
+        }
+        undoButton.accessibilityLabel = undoLabel
+        undoButton.accessibilityIdentifier = "markdown-toolbar-undo"
+        undoButton.addAction(UIAction { _ in undo() }, for: .touchUpInside)
+        self.apply(palette)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    static func buttonSize(width: CGFloat, count: Int) -> CGFloat {
+        let available = max(0, width - 16 - 18 - 2 * CGFloat(max(0, count - 1)))
+        return max(32, min(40, (available / CGFloat(count + 1)).rounded(.down)))
+    }
+
+    func setUndoEnabled(_ enabled: Bool) { if undoButton.isEnabled != enabled { undoButton.isEnabled = enabled } }
+
+    func apply(_ palette: AppPalette) {
+        guard palette.values != paletteValues else { return }
+        paletteValues = palette.values
+        backgroundColor = UIColor(palette.bg)
+        hairline.backgroundColor = UIColor(palette.border)
+        divider.backgroundColor = UIColor(palette.border)
+        divider.alpha = 0.8
+        textColor = UIColor(palette.text)
+        for button in buttons + [undoButton] { button.pressedColor = UIColor(palette.filter) }
+        styledSize = 0
+        setNeedsLayout()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let size = Self.buttonSize(width: bounds.width, count: actions.count)
+        if size != styledSize { style(size) }
+        let line = 1 / max(1, window?.screen.scale ?? UIScreen.main.scale)
+        let y = ((bounds.height - size) / 2).rounded()
+        hairline.frame = CGRect(x: 0, y: 0, width: bounds.width, height: line)
+        undoButton.frame = CGRect(x: bounds.width - 8 - size, y: y, width: size, height: size)
+        divider.frame = CGRect(x: undoButton.frame.minX - 3 - line, y: ((bounds.height - 20) / 2).rounded(), width: line, height: 20)
+        scroll.frame = CGRect(x: 8, y: 0, width: max(0, divider.frame.minX - 3 - 2 - 8), height: bounds.height)
+        var x: CGFloat = 0
+        for button in buttons {
+            button.frame = CGRect(x: x, y: y, width: size, height: size)
+            x += size + 2
+        }
+        scroll.contentSize = CGSize(width: max(0, x - 2) + 4, height: bounds.height)
+    }
+
+    private func style(_ size: CGFloat) {
+        styledSize = size
+        let icon = max(18, min(22, (size * 0.58).rounded()))
+        let font = max(12, min(14, (size * 0.36).rounded()))
+        for (button, action) in zip(buttons, actions) {
+            button.layer.cornerRadius = 7
+            button.clipsToBounds = true
+            if let symbol = Self.symbol(action.id) {
+                let point = ["italic", "strikethrough"].contains(action.id) ? max(12, (icon * 0.64).rounded()) : icon
+                button.setImage(UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: point)), for: .normal)
+                button.tintColor = textColor
+            } else {
+                button.setTitle(action.shortLabel, for: .normal)
+                button.titleLabel?.font = .systemFont(ofSize: font, weight: .bold)
+                button.setTitleColor(textColor, for: .normal)
+            }
+        }
+        undoButton.layer.cornerRadius = 7
+        undoButton.clipsToBounds = true
+        undoButton.setImage(UIImage(systemName: "arrow.uturn.backward", withConfiguration: UIImage.SymbolConfiguration(pointSize: icon)), for: .normal)
+        undoButton.tintColor = textColor
+    }
+
+    static func symbol(_ id: String) -> String? {
+        switch id {
+        case "bulletList": return "list.bullet"
+        case "orderedList": return "list.bullet.circle"
+        case "taskList": return "checkmark.square"
+        case "horizontalRule": return "minus"
+        case "quote": return "ellipsis.bubble"
+        case "link": return "link"
+        case "code": return "chevron.left.forwardslash.chevron.right"
+        case "codeBlock": return "ellipsis.curlybraces"
+        case "italic": return "italic"
+        case "strikethrough": return "strikethrough"
+        default: return nil
+        }
+    }
+}
+
+private struct TaskSheetDismissAttempt: UIViewControllerRepresentable {
+    let onAttempt: () -> Void
+
+    func makeUIViewController(context: Context) -> Controller { Controller(onAttempt: onAttempt) }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.onAttempt = onAttempt
+        controller.install()
+    }
+
+    @MainActor
+    final class Controller: UIViewController {
+        var onAttempt: () -> Void
+        private var proxy: TaskSheetDismissAttemptProxy?
+
+        init(onAttempt: @escaping () -> Void) {
+            self.onAttempt = onAttempt
+            super.init(nibName: nil, bundle: nil)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            install()
+        }
+
+        func install() {
+            var root: UIViewController = self
+            while let parent = root.parent { root = parent }
+            guard let presentation = root.presentationController else { return }
+            if let proxy, presentation.delegate === proxy { return }
+            let next = TaskSheetDismissAttemptProxy(original: presentation.delegate) { [weak self] in self?.onAttempt() }
+            proxy = next
+            presentation.delegate = next
+        }
+    }
+}
+
+@MainActor
+private final class TaskSheetDismissAttemptProxy: NSObject, UIAdaptivePresentationControllerDelegate {
+    nonisolated(unsafe) weak var original: UIAdaptivePresentationControllerDelegate?
+    private let onAttempt: () -> Void
+
+    init(original: UIAdaptivePresentationControllerDelegate?, onAttempt: @escaping () -> Void) {
+        self.original = original
+        self.onAttempt = onAttempt
+        super.init()
+    }
+
+    nonisolated override func responds(to selector: Selector!) -> Bool {
+        super.responds(to: selector) || original?.responds(to: selector) == true
+    }
+
+    nonisolated override func forwardingTarget(for selector: Selector!) -> Any? {
+        original?.responds(to: selector) == true ? original : super.forwardingTarget(for: selector)
+    }
+
+    func presentationControllerDidAttemptToDismiss(_ presentationController: UIPresentationController) {
+        original?.presentationControllerDidAttemptToDismiss?(presentationController)
+        onAttempt()
+    }
+}
+
+private struct ChecklistHandleDrag: UIViewRepresentable {
+    let enabled: Bool
+    let tap: () -> Void
+    let moved: (_ start: CGFloat, _ pointer: CGFloat) -> Void
+    let ended: (_ finished: Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .clear
+        view.isAccessibilityElement = false
+        view.accessibilityElementsHidden = true
+        let pan = UIPanGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.pan(_:)))
+        pan.delegate = context.coordinator
+        view.addGestureRecognizer(pan)
+        view.addGestureRecognizer(UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tap)))
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        context.coordinator.parent = self
+        view.isUserInteractionEnabled = enabled
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var parent: ChecklistHandleDrag
+        private var start: CGFloat = 0
+
+        init(_ parent: ChecklistHandleDrag) { self.parent = parent }
+
+        @objc func tap() { parent.tap() }
+
+        @objc func pan(_ pan: UIPanGestureRecognizer) {
+            let pointer = pan.location(in: nil).y
+            switch pan.state {
+            case .began:
+                start = pointer - pan.translation(in: nil).y
+                parent.moved(start, pointer)
+            case .changed: parent.moved(start, pointer)
+            case .ended: parent.ended(true)
+            case .cancelled, .failed: parent.ended(false)
+            default: break
+            }
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
+            gestureRecognizer is UIPanGestureRecognizer && other === (other.view as? UIScrollView)?.panGestureRecognizer
         }
     }
 }

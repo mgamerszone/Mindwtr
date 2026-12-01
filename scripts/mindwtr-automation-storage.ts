@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileS
 import { dirname } from 'path';
 
 import {
-    SqliteAdapter,
     mergeAppData,
     normalizeAppData,
     type AppData,
@@ -14,6 +13,7 @@ import {
 
 import { withMcpWriteLock } from '../apps/mcp-server/src/db-write-lock';
 import { resolveMindwtrStoragePaths } from './mindwtr-paths';
+import { HelperReceiptSqliteAdapter, type HelperCreateReceipt } from './mindwtr-helper-reliability';
 
 type AutomationStorageOptions = {
     dataPath?: string;
@@ -21,6 +21,9 @@ type AutomationStorageOptions = {
 };
 
 type AutomationStorage = StorageAdapter & {
+    lookupCreateReceipt: (receipt: HelperCreateReceipt) => Promise<Task | null>;
+    armCreateReceipt: (receipt: HelperCreateReceipt, beforeTaskIds: Set<string>) => void;
+    clearCreateReceipt: () => void;
     paths: {
         dataPath: string;
         dbPath: string;
@@ -156,14 +159,13 @@ export function createMindwtrAutomationStorage(options: AutomationStorageOptions
     const paths = resolveMindwtrStoragePaths(options);
     mkdirSync(dirname(paths.dbPath), { recursive: true });
     const { client } = createSqliteClient(paths.dbPath);
-    const sqlite = new SqliteAdapter(client, { rejectConcurrentWrites: true });
+    const sqlite = new HelperReceiptSqliteAdapter(client);
     let initPromise: Promise<void> | null = null;
 
     const saveNormalizedData = async (data: AppData) => {
         const normalized = normalizeAppData(data);
-        // Core owns the SQLite write: it carries every column of the schema and the
-        // `rev <= excluded.rev` guard, so a snapshot loaded a moment ago can never
-        // overwrite a row the desktop app advanced in the meantime.
+
+
         await sqlite.saveData(normalized);
         const committed = normalizeAppData(await sqlite.getData());
         writeJsonData(paths.dataPath, committed);
@@ -172,6 +174,7 @@ export function createMindwtrAutomationStorage(options: AutomationStorageOptions
 
     const ensureReady = async () => {
         initPromise ??= (async () => {
+            await sqlite.initializeReceipts();
             const sqliteData = normalizeAppData(await sqlite.getData());
             const jsonData = loadJsonData(paths.dataPath);
             const merged = jsonData ? normalizeAppData(mergeAppData(sqliteData, jsonData)) : sqliteData;
@@ -205,6 +208,12 @@ export function createMindwtrAutomationStorage(options: AutomationStorageOptions
 
     return {
         paths,
+        lookupCreateReceipt: (receipt) => withStorageLock(async () => {
+            await ensureReady();
+            return sqlite.lookupReceipt(receipt);
+        }),
+        armCreateReceipt: (receipt, beforeTaskIds) => sqlite.armReceipt(receipt, beforeTaskIds),
+        clearCreateReceipt: () => sqlite.clearReceipt(),
         getData: () => withStorageLock(async () => {
             await ensureReady();
             return normalizeAppData(await sqlite.getData());

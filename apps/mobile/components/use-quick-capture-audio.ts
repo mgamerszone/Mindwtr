@@ -9,16 +9,21 @@ import {
 } from 'expo-audio';
 import { Directory, File, Paths } from 'expo-file-system';
 import {
-  DEFAULT_PROJECT_COLOR,
-  buildTaskUpdatesFromSpeechResult,
+  applySpeechResult as applySpeechResultInStore,
+  buildAudioNoteTitle,
+  buildQuickCaptureAudioAttachment,
+  discardEmptySpeechTask as discardEmptySpeechTaskInStore,
   generateUUID,
+  isQuickCaptureSpeechReady,
   isSandboxMode,
-  findSelectableProjectByTitleAndArea,
+  resolveQuickCaptureAudioFormat,
   safeFormatDate,
+  shouldSaveQuickCaptureAudio,
   type AppSettings,
   type Attachment,
   type CaptureSessionCoordinator,
   type CaptureSessionId,
+  type SpeechApplyResult,
   type SpeechToTextSettings,
   type Task,
   useTaskStore,
@@ -46,7 +51,6 @@ import {
   buildCaptureFileUri,
   getCaptureFileExtension,
   getCaptureMimeType,
-  isQuickCaptureSpeechReady,
   selectExistingCaptureFile,
   selectQuickCaptureSettings,
 } from './quick-capture-sheet.utils';
@@ -57,7 +61,6 @@ type BuildTaskPropsResult = {
   props: Partial<Task>;
   invalidDateCommands?: string[];
 };
-type SpeechApplyResult = 'applied' | 'empty' | 'skipped';
 
 export type RecordingState =
   | { kind: 'expo'; recorder: ExpoAudioRecorder }
@@ -119,8 +122,8 @@ const createExpoAudioRecorder = (): ExpoAudioRecorder => {
     : Platform.OS === 'android'
       ? preset.android
       : preset.web;
-  // Expo exports the native constructor through AudioModule at runtime, while
-  // eslint-plugin-import cannot follow the generated native-module shape.
+
+
   // eslint-disable-next-line import/namespace
   return new AudioModule.AudioRecorder({
     extension: preset.extension,
@@ -152,7 +155,7 @@ const releaseRecordingOnTeardown = async (recording: RecordingState) => {
   try {
     await recording.stop();
   } catch {
-    // Teardown is best-effort; the session is already invalid and cannot own UI errors.
+
   }
   void recording.result.catch(() => undefined);
   return recording.file;
@@ -351,50 +354,14 @@ export function useQuickCaptureAudio({
     };
   }, [isSpeechSettingsLeaseCurrent, onWarn, resolveWhisperModelAsync, settings.ai?.speechToText, visible]);
 
-  const applySpeechResult = useCallback(async (taskId: string, result: SpeechToTextResult): Promise<SpeechApplyResult> => {
-    const { tasks: currentTasks, projects: currentProjects, addProject: addProjectNow, updateTask: updateTaskNow, settings: currentSettings } = useTaskStore.getState();
-    const existing = currentTasks.find((task) => task.id === taskId);
-    if (!existing) return 'skipped';
 
-    const { updates, suggestedProjectTitle } = buildTaskUpdatesFromSpeechResult(existing, result, currentSettings);
-    if (suggestedProjectTitle && !existing.projectId) {
-      const targetAreaId = updates.areaId ?? existing.areaId;
-      const match = findSelectableProjectByTitleAndArea(currentProjects, suggestedProjectTitle, targetAreaId);
-      if (match) {
-        updates.projectId = match.id;
-      } else {
-        const created = await addProjectNow(
-          suggestedProjectTitle,
-          DEFAULT_PROJECT_COLOR,
-          targetAreaId ? { areaId: targetAreaId } : undefined
-        );
-        if (!created) return 'skipped';
-        updates.projectId = created.id;
-      }
-    }
+  const applySpeechResult = useCallback((taskId: string, result: SpeechToTextResult, titleAtSave?: string): Promise<SpeechApplyResult> => (
+    applySpeechResultInStore(taskId, result, useTaskStore, { titleAtSave, preserveDestination: true })
+  ), []);
 
-    if (Object.keys(updates).length) {
-      await updateTaskNow(taskId, updates);
-      return 'applied';
-    }
-
-    return 'empty';
-  }, []);
-
-  const discardEmptySpeechTask = useCallback(async (taskId: string, files: (File | null | undefined)[], reason = 'empty_transcript') => {
-    try {
-      await useTaskStore.getState().deleteTask(taskId);
-    } catch (error) {
-      onWarn('Failed to discard empty speech task', error);
-    }
-    const seen = new Set<string>();
-    for (const file of files) {
-      const uri = file?.uri ?? '';
-      if (!file || !uri || seen.has(uri)) continue;
-      seen.add(uri);
-      safeDeleteFile(file, reason);
-    }
-  }, [onWarn, safeDeleteFile]);
+  const discardEmptySpeechTask = useCallback((taskId: string, files: (File | null | undefined)[], reason = 'empty_transcript') => (
+    discardEmptySpeechTaskInStore(taskId, files, reason, { store: useTaskStore, deleteFile: safeDeleteFile, onWarn })
+  ), [onWarn, safeDeleteFile]);
 
   const startRecording = useCallback((): Promise<void> => {
     if (isSandboxMode()) {
@@ -421,9 +388,8 @@ export function useQuickCaptureAudio({
     );
     const runStart = async () => {
       try {
-        // Voice capture is speech-to-text: if no model/key is configured, transcription can
-        // never run. Resolve it under the current capture-session lease so a dismissed start
-        // cannot toast, record, or clear state belonging to the next sheet.
+
+
         const guardSettings = selectQuickCaptureSettings(settings, useTaskStore.getState().settings);
         const guardRuntime = resolveSpeechToTextRuntimeSettings(guardSettings.ai?.speechToText);
         const guardApiKey = guardRuntime.provider === 'whisper'
@@ -443,9 +409,16 @@ export function useQuickCaptureAudio({
           apiKey: guardApiKey,
           baseUrl: guardRuntime.baseUrl,
           whisperModelReady: guardRuntime.provider === 'whisper' ? Boolean(guardWhisper?.exists) : false,
-          whisperModelPath: guardRuntime.modelPath,
         });
         if (!speechConfigured) {
+
+          if (guardRuntime.provider === 'whisper' && guardRuntime.enabled && guardRuntime.modelPath && !guardWhisper?.exists) {
+            void logInfo('Quick capture Whisper model file missing', {
+              scope: 'capture',
+              force: true,
+              extra: { releaseCheck: 'v1.3.8/whisper-model-missing', outcome: 'not-configured' },
+            });
+          }
           showToast({
             title: t('common.notice'),
             message: t('quickAdd.speechNotConfigured'),
@@ -474,9 +447,11 @@ export function useQuickCaptureAudio({
         const resolvedModelPath = provider === 'whisper'
           ? (whisperResolved?.exists ? whisperResolved.path : modelPath)
           : undefined;
-        const useWhisperRealtime = speechRuntime.enabled
-          && provider === 'whisper'
-          && whisperModelReady;
+        const useWhisperRealtime = resolveQuickCaptureAudioFormat({
+          speechEnabled: speechRuntime.enabled,
+          provider,
+          whisperModelReady,
+        }) === 'wav';
         if (useWhisperRealtime) {
           try {
             const now = new Date();
@@ -684,19 +659,15 @@ export function useQuickCaptureAudio({
           onWarn('Audio info lookup failed', error);
         }
         const now = new Date();
-        const nowIso = now.toISOString();
-        const displayTitle = `${t('quickAdd.audioNoteTitle')} ${safeFormatDate(now, 'Pp')}`;
-        const recoveryAudioAttachment: Attachment = {
-          id: generateUUID(),
-          kind: 'file',
+        const displayTitle = buildAudioNoteTitle(t('quickAdd.audioNoteTitle'), now, safeFormatDate);
+        const recoveryAudioAttachment: Attachment = buildQuickCaptureAudioAttachment({
           title: displayTitle,
           uri: finalFile.uri,
           mimeType: getCaptureMimeType('.wav'),
           size: fileInfo?.exists && fileInfo.size ? fileInfo.size : undefined,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-          localStatus: 'available',
-        };
+          now,
+          newId: generateUUID,
+        });
         recoveryAttachments = [...(initialAttachments ?? []), recoveryAudioAttachment];
         activitySubmissionId = beginActivitySubmission(
           recoveryAttachments,
@@ -727,7 +698,6 @@ export function useQuickCaptureAudio({
           apiKey,
           baseUrl: speechRuntime.baseUrl,
           whisperModelReady,
-          whisperModelPath: modelPath,
         });
         let realtimeResult: SpeechToTextResult | null = null;
         let realtimeTranscriptReady = false;
@@ -754,7 +724,7 @@ export function useQuickCaptureAudio({
         const canTranscribeSpeech = provider === 'whisper'
           ? realtimeTranscriptReady || Boolean(localWhisperInput)
           : speechReady;
-        const saveAudioAttachments = currentSettings.gtd?.saveAudioAttachments !== false || !canTranscribeSpeech;
+        const saveAudioAttachments = shouldSaveQuickCaptureAudio(currentSettings, canTranscribeSpeech);
 
         let attachment: Attachment | null = saveAudioAttachments ? recoveryAudioAttachment : null;
         if (attachment) {
@@ -794,6 +764,7 @@ export function useQuickCaptureAudio({
         if (!addTaskResult.success || !addTaskResult.id) return;
         if (isSubmissionCurrent()) handleClose();
         const taskId = addTaskResult.id;
+        const titleAtSave = useTaskStore.getState().tasks.find((task) => task.id === taskId)?.title;
         const shouldCleanupSource = !attachment || attachment.uri !== finalFile.uri;
 
         if (canTranscribeSpeech) {
@@ -818,7 +789,7 @@ export function useQuickCaptureAudio({
           if (provider === 'whisper' && realtimeResult) {
             void Promise.resolve(realtimeResult)
               .then(async (result) => {
-                const applyResult = await applySpeechResult(taskId, result);
+                const applyResult = await applySpeechResult(taskId, result, titleAtSave);
                 if (applyResult === 'empty') {
                   await discardEmptySpeechTask(taskId, [
                     finalFile,
@@ -839,7 +810,7 @@ export function useQuickCaptureAudio({
             : processAudioCapture(transcriptionUri, speechConfig);
           void speechPromise
             .then(async (result) => {
-              const applyResult = await applySpeechResult(taskId, result);
+              const applyResult = await applySpeechResult(taskId, result, titleAtSave);
               if (applyResult === 'empty') {
                 await discardEmptySpeechTask(taskId, [
                   finalFile,
@@ -855,7 +826,7 @@ export function useQuickCaptureAudio({
               onWarn('Whisper offline transcription failed, using realtime result', error);
               return currentRecording.result
                 .then(async (result) => {
-                  const applyResult = await applySpeechResult(taskId, result);
+                  const applyResult = await applySpeechResult(taskId, result, titleAtSave);
                   if (applyResult === 'empty') {
                     await discardEmptySpeechTask(taskId, [
                       finalFile,
@@ -902,18 +873,14 @@ export function useQuickCaptureAudio({
       const timestamp = safeFormatDate(now, 'yyyyMMdd-HHmmss');
       const extension = getCaptureFileExtension(uri);
       const fileName = `mindwtr-audio-${timestamp}-${generateUUID()}${extension}`;
-      const nowIso = now.toISOString();
-      const displayTitle = `${t('quickAdd.audioNoteTitle')} ${safeFormatDate(now, 'Pp')}`;
-      let recoveryAudioAttachment: Attachment = {
-        id: generateUUID(),
-        kind: 'file',
+      const displayTitle = buildAudioNoteTitle(t('quickAdd.audioNoteTitle'), now, safeFormatDate);
+      let recoveryAudioAttachment: Attachment = buildQuickCaptureAudioAttachment({
         title: displayTitle,
         uri: sourceFile.uri,
         mimeType: getCaptureMimeType(extension),
-        createdAt: nowIso,
-        updatedAt: nowIso,
-        localStatus: 'available',
-      };
+        now,
+        newId: generateUUID,
+      });
       recoveryAttachments = [...(initialAttachments ?? []), recoveryAudioAttachment];
       activitySubmissionId = beginActivitySubmission(
         recoveryAttachments,
@@ -992,7 +959,6 @@ export function useQuickCaptureAudio({
         apiKey,
         baseUrl: speechRuntime.baseUrl,
         whisperModelReady,
-        whisperModelPath: modelPath,
       });
       const audioUri = finalFile.uri;
       const localWhisperInput = speechReady && provider === 'whisper'
@@ -1005,7 +971,7 @@ export function useQuickCaptureAudio({
         : null;
       if (!isSubmissionCurrent()) return;
       const canTranscribeSpeech = provider === 'whisper' ? Boolean(localWhisperInput) : speechReady;
-      const saveAudioAttachments = currentSettings.gtd?.saveAudioAttachments !== false || !canTranscribeSpeech;
+      const saveAudioAttachments = shouldSaveQuickCaptureAudio(currentSettings, canTranscribeSpeech);
 
       let attachment: Attachment | null = saveAudioAttachments ? recoveryAudioAttachment : null;
       if (attachment) {
@@ -1045,6 +1011,7 @@ export function useQuickCaptureAudio({
       if (!addTaskResult.success || !addTaskResult.id) return;
       if (isSubmissionCurrent()) handleClose();
       const taskId = addTaskResult.id;
+      const titleAtSave = useTaskStore.getState().tasks.find((task) => task.id === taskId)?.title;
       const shouldCleanupSource = !attachment || attachment.uri !== finalFile.uri;
 
       if (canTranscribeSpeech) {
@@ -1070,7 +1037,7 @@ export function useQuickCaptureAudio({
           : processAudioCapture(stripFileScheme(attachment?.uri ?? audioUri), speechConfig);
         void speechPromise
           .then(async (result) => {
-            const applyResult = await applySpeechResult(taskId, result);
+            const applyResult = await applySpeechResult(taskId, result, titleAtSave);
             if (applyResult === 'empty') {
               await discardEmptySpeechTask(taskId, [
                 finalFile,

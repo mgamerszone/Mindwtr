@@ -1,4 +1,3 @@
-//! MCP argument adaptation only; all data operations execute in local_api.
 use crate::local_api::{self, LocalOperation};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -29,7 +28,10 @@ const TASK_FIELDS: &[&str] = &[
     "isFocusedToday",
     "timeSpentMinutes",
     "suppressMindwtrReminders",
+    "reminderPolicy",
     "repeatReminderMinutes",
+    "dueReminderLeadMinutes",
+    "startReminderLeadMinutes",
     "reviewAt",
     "cancelledAt",
     "order",
@@ -37,20 +39,32 @@ const TASK_FIELDS: &[&str] = &[
     "focusOrder",
     "attachments",
 ];
-const PROJECT_FIELDS: &[&str] = &["title", "color", "status", "areaId", "isSequential"];
+const PROJECT_FIELDS: &[&str] = &[
+    "title",
+    "color",
+    "colorOverride",
+    "status",
+    "areaId",
+    "isSequential",
+];
 const TOOL_NAMES: &[(&str, &str)] = &[
     ("mindwtr_list_tasks", "List tasks with rich search, status, project, dates, focus, sorting and pagination. Availability views are unavailable."),
     ("mindwtr_list_projects", "List live projects."),
     ("mindwtr_get_project", "Get a project by ID."),
     ("mindwtr_list_areas", "List live areas."),
+    ("mindwtr_add_area", "Find, restore or create an area by name. A live same-name area is returned unchanged."),
+    ("mindwtr_reopen_task", "Reopen an ordinary done or archived task. Recurring history requires the app."),
+    ("mindwtr_list_sections", "List project sections, optionally including deleted sections or filtering by project ID."),
+    ("mindwtr_list_people", "List managed people, optionally including deleted people."),
     ("mindwtr_add_task", "Add a task with an explicit title. Quick-add is unavailable."),
     ("mindwtr_update_task", "Update a task. Attachment replacement and done/archived transitions are unavailable; use complete_task for completion."),
     ("mindwtr_complete_task", "Mark a task done."),
+    ("mindwtr_archive_task", "Archive a task without generating a recurring follow-up; preserve existing completion history."),
     ("mindwtr_delete_task", "Soft-delete a task."),
     ("mindwtr_get_task", "Get a task by ID."),
     ("mindwtr_restore_task", "Restore a soft-deleted task."),
     ("mindwtr_add_project", "Add a project with title, color, status, areaId and isSequential."),
-    ("mindwtr_update_project", "Update a project with title, color, status, areaId and isSequential."),
+    ("mindwtr_update_project", "Update a project with title, color, status, areaId and isSequential. Setting isSequential true makes a Per section project Sequential; perSectionFlow and section flow choices are managed by the apps and are read-only here."),
     ("mindwtr_delete_project", "Soft-delete a project."),
 ];
 
@@ -58,26 +72,31 @@ pub(crate) fn tools() -> Vec<Value> {
     TOOL_NAMES.iter().map(|(name, description)| {
         let fields: Vec<&str> = match *name {
             "mindwtr_list_tasks" => crate::local_query::TASK_QUERY_FIELDS.to_vec(),
-            "mindwtr_add_task" => TASK_FIELDS.to_vec(),
-            "mindwtr_update_task" => std::iter::once("id").chain(TASK_FIELDS.iter().copied().filter(|field| *field != "attachments")).collect(),
+            "mindwtr_add_task" => TASK_FIELDS.iter().copied().chain(["idempotencyKey"]).collect(),
+            "mindwtr_update_task" => ["id", "expectedVersion"].into_iter().chain(TASK_FIELDS.iter().copied().filter(|field| *field != "attachments")).collect(),
+            "mindwtr_complete_task" | "mindwtr_archive_task" => vec!["id", "expectedVersion"],
+            "mindwtr_reopen_task" => vec!["id", "status", "expectedVersion"],
+            "mindwtr_add_area" => vec!["name", "color", "icon"],
             "mindwtr_add_project" => PROJECT_FIELDS.to_vec(),
             "mindwtr_update_project" => std::iter::once("id").chain(PROJECT_FIELDS.iter().copied()).collect(),
             "mindwtr_get_task" | "mindwtr_get_project" => vec!["id", "includeDeleted"],
             "mindwtr_list_projects" | "mindwtr_list_areas" => vec![],
+            "mindwtr_list_sections" => vec!["projectId", "includeDeleted"],
+            "mindwtr_list_people" => vec!["includeDeleted"],
             _ => vec!["id"],
         };
         let mut properties = Map::new();
         for field in fields {
             let mut schema = field_schema(field, name.contains("project"));
             if field == "status" && *name != "mindwtr_list_tasks" && !name.contains("project") {
-                schema["enum"].as_array_mut().unwrap().retain(|status| status != "all" && (*name != "mindwtr_update_task" || (status != "done" && status != "archived")));
+                schema["enum"].as_array_mut().unwrap().retain(|status| status != "all" && (*name != "mindwtr_update_task" || (status != "done" && status != "archived")) && (*name != "mindwtr_reopen_task" || matches!(status.as_str(), Some("inbox" | "next" | "waiting" | "someday"))));
             }
-            if (name.contains("project") && field == "areaId") || (name.starts_with("mindwtr_update_") && !matches!(field, "id" | "title" | "status" | "color" | "isSequential" | "showFutureRecurrence" | "isFocusedToday" | "suppressMindwtrReminders")) {
+            if (name.contains("project") && matches!(field, "areaId" | "colorOverride")) || (name.starts_with("mindwtr_update_") && !matches!(field, "id" | "expectedVersion" | "title" | "status" | "color" | "colorOverride" | "isSequential" | "showFutureRecurrence" | "isFocusedToday" | "suppressMindwtrReminders")) {
                 schema = json!({"anyOf":[schema, {"type":"null"}]});
             }
             properties.insert(field.to_string(), schema);
         }
-        let required = if name.starts_with("mindwtr_add_") { vec!["title"] }
+        let required = if *name == "mindwtr_add_area" { vec!["name"] } else if name.starts_with("mindwtr_add_") { vec!["title"] }
             else if name.starts_with("mindwtr_list_") { vec![] } else { vec!["id"] };
         json!({"name": name, "description": description,
             "inputSchema": {"type":"object", "properties":properties, "required":required, "additionalProperties":false}})
@@ -86,8 +105,13 @@ pub(crate) fn tools() -> Vec<Value> {
 
 fn field_schema(field: &str, project: bool) -> Value {
     match field {
+        "expectedVersion" => json!({"type":"string", "pattern":"^sha256-[0-9a-f]{64}$"}),
+        "idempotencyKey" => {
+            json!({"type":"string", "minLength":1, "maxLength":128, "pattern":"^[!-~]+$"})
+        }
         "id" => json!({"type":"string", "minLength":1}),
         "title" => json!({"type":"string", "minLength":1, "maxLength":500}),
+        "name" => json!({"type":"string", "minLength":1, "maxLength":200}),
         "status" if project => json!({"enum":["active","someday","waiting","archived"]}),
         "status" => {
             json!({"enum":["all","inbox","next","waiting","someday","reference","done","archived"]})
@@ -95,6 +119,7 @@ fn field_schema(field: &str, project: bool) -> Value {
         "priority" => json!({"enum":["low","medium","high","urgent"]}),
         "energyLevel" => json!({"enum":["low","medium","high"]}),
         "taskMode" => json!({"enum":["task","list"]}),
+        "reminderPolicy" => json!({"enum":["inherit","send","skip","start","due"]}),
         "textDirection" => json!({"enum":["auto","ltr","rtl"]}),
         "sortBy" => json!({"enum":["updatedAt","createdAt","dueDate","title","priority"]}),
         "sortOrder" => json!({"enum":["asc","desc"]}),
@@ -110,6 +135,8 @@ fn field_schema(field: &str, project: bool) -> Value {
         "offset" => json!({"type":"integer", "minimum":0, "maximum":100000}),
         "order" | "boardOrder" | "focusOrder" => json!({"type":"integer"}),
         "pushCount" | "timeSpentMinutes" => json!({"type":"integer", "minimum":0}),
+        "dueReminderLeadMinutes" => json!({"type":"integer","minimum":0,"maximum":10080}),
+        "startReminderLeadMinutes" => json!({"type":"integer","enum":[0,5,15,30,60]}),
         "repeatReminderMinutes" => json!({"enum":[0,5,10,15,30,60]}),
         "relativeStartOffset" => {
             json!({"type":"object", "properties":{"amount":{"type":"number"}, "unit":{"enum":["minute","hour","day","week"]}}, "required":["amount","unit"], "additionalProperties":false})
@@ -174,6 +201,13 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
         }
         id()
     };
+    let include_deleted = || {
+        input
+            .get("includeDeleted")
+            .map(|value| value.as_bool().ok_or_else(invalid))
+            .transpose()
+            .map(|value| value.unwrap_or(false))
+    };
     Ok(match name {
         "mindwtr_list_tasks" => {
             crate::local_query::validate_query(input)?;
@@ -187,6 +221,61 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
             only(&[])?;
             LocalOperation::ListAreas
         }
+        "mindwtr_add_area" => {
+            only(&["name", "color", "icon"])?;
+            let mut props = input.clone();
+            let name = props.remove("name").ok_or_else(invalid)?;
+            local_api::area_create_operation(
+                json!({"name":name,"props":props})
+                    .as_object()
+                    .ok_or_else(invalid)?,
+            )?
+        }
+        "mindwtr_reopen_task" => {
+            only(&["id", "status", "expectedVersion"])?;
+            let status = match input.get("status") {
+                None => "next",
+                Some(Value::String(status)) => status.as_str(),
+                _ => return Err(invalid()),
+            };
+            if !matches!(status, "inbox" | "next" | "waiting" | "someday") {
+                return Err(invalid());
+            }
+            let condition = input
+                .get("expectedVersion")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|version| local_api::valid_task_version(version))
+                        .map(|version| {
+                            local_api::TaskMatchCondition::Versions(vec![version.into()])
+                        })
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
+            LocalOperation::ReopenTask {
+                id: id()?,
+                status: status.into(),
+                condition,
+            }
+        }
+        "mindwtr_list_sections" => {
+            only(&["projectId", "includeDeleted"])?;
+            LocalOperation::ListSections {
+                project_id: input
+                    .get("projectId")
+                    .map(|value| value.as_str().map(str::to_string).ok_or_else(invalid))
+                    .transpose()?
+                    .filter(|id| !id.is_empty()),
+                include_deleted: include_deleted()?,
+            }
+        }
+        "mindwtr_list_people" => {
+            only(&["includeDeleted"])?;
+            LocalOperation::ListPeople {
+                include_deleted: include_deleted()?,
+            }
+        }
         "mindwtr_get_task" => LocalOperation::GetTask(get()?),
         "mindwtr_get_project" => LocalOperation::GetProject(get()?),
         "mindwtr_add_task" | "mindwtr_update_task" => {
@@ -195,7 +284,10 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
                 return Err(invalid());
             }
             if input.keys().any(|field| {
-                !TASK_FIELDS.contains(&field.as_str()) && !(field == "id" && !creating)
+                !TASK_FIELDS.contains(&field.as_str())
+                    && !(field == "id" && !creating)
+                    && !(field == "idempotencyKey" && creating)
+                    && !(field == "expectedVersion" && !creating)
             }) || (!creating && input.contains_key("attachments"))
             {
                 return Err(invalid());
@@ -203,6 +295,24 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
             let mut props = input.clone();
             let entity_id = if creating { None } else { Some(id()?) };
             props.remove("id");
+            let receipt = props
+                .remove("idempotencyKey")
+                .map(|value| {
+                    value.as_str().ok_or_else(invalid).and_then(|token| {
+                        local_api::create_receipt(token, &Value::Object(input.clone()))
+                    })
+                })
+                .transpose()?;
+            let expected = props
+                .remove("expectedVersion")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|version| local_api::valid_task_version(version))
+                        .map(str::to_string)
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
             if let Some(recurrence) = props.get_mut("recurrence") {
                 *recurrence = local_api::normalize_mcp_recurrence(recurrence)?;
             }
@@ -261,16 +371,23 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
             local_api::sanitize_task_patch_map(&mut props)?;
             if creating {
                 let title = props.remove("title").ok_or_else(invalid)?;
-                LocalOperation::CreateTask(
-                    json!({"title":title,"props":props})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
-                )
+                let body = json!({"title":title,"props":props})
+                    .as_object()
+                    .unwrap()
+                    .clone();
+                match receipt {
+                    Some(receipt) => LocalOperation::CreateTaskWithReceipt { body, receipt },
+                    None => LocalOperation::CreateTask(body),
+                }
             } else {
-                LocalOperation::PatchTask {
-                    id: entity_id.unwrap(),
-                    body: props,
+                let id = entity_id.unwrap();
+                match expected {
+                    Some(version) => LocalOperation::ConditionalPatchTask {
+                        id,
+                        body: props,
+                        condition: local_api::TaskMatchCondition::Versions(vec![version]),
+                    },
+                    None => LocalOperation::PatchTask { id, body: props },
                 }
             }
         }
@@ -300,12 +417,31 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
                 }
             }
         }
-        "mindwtr_complete_task" | "mindwtr_restore_task" => {
-            only(&["id"])?;
+        "mindwtr_complete_task" | "mindwtr_archive_task" | "mindwtr_restore_task" => {
+            only(if name == "mindwtr_restore_task" {
+                &["id"]
+            } else {
+                &["id", "expectedVersion"]
+            })?;
+            let condition = input
+                .get("expectedVersion")
+                .map(|value| {
+                    value
+                        .as_str()
+                        .filter(|version| local_api::valid_task_version(version))
+                        .map(|version| {
+                            local_api::TaskMatchCondition::Versions(vec![version.to_string()])
+                        })
+                        .ok_or_else(invalid)
+                })
+                .transpose()?;
             LocalOperation::TaskAction {
                 id: id()?,
+                condition,
                 action: if name == "mindwtr_complete_task" {
                     "complete"
+                } else if name == "mindwtr_archive_task" {
+                    "archive"
                 } else {
                     "restore"
                 }
@@ -327,7 +463,7 @@ pub(crate) fn operation(name: &str, input: &Map<String, Value>) -> Result<LocalO
     })
 }
 
-fn normalize_links(input: &Value) -> Result<Value, String> {
+pub(crate) fn normalize_links(input: &Value) -> Result<Value, String> {
     let invalid = || "Invalid task link attachments".to_string();
     let items = input
         .as_array()
@@ -562,6 +698,46 @@ mod tests {
         ] {
             let input = json!({"title":"Task","recurrence":invalid});
             assert!(operation("mindwtr_add_task", input.as_object().unwrap()).is_err());
+        }
+    }
+
+    #[test]
+    fn mcp_task_reminder_policies_accept_selected_dates_and_reject_unknown_values() {
+        assert_eq!(
+            field_schema("reminderPolicy", false)["enum"],
+            json!(["inherit", "send", "skip", "start", "due"])
+        );
+        for policy in ["inherit", "send", "skip", "start", "due"] {
+            assert!(operation(
+                "mindwtr_add_task",
+                json!({"title":"Policy","reminderPolicy":policy})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok());
+            assert!(operation(
+                "mindwtr_update_task",
+                json!({"id":"task","reminderPolicy":policy})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_ok());
+        }
+        for policy in [json!("sometimes"), json!(true), json!(1)] {
+            assert!(operation(
+                "mindwtr_add_task",
+                json!({"title":"Policy","reminderPolicy":policy})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err());
+            assert!(operation(
+                "mindwtr_update_task",
+                json!({"id":"task","reminderPolicy":policy})
+                    .as_object()
+                    .unwrap()
+            )
+            .is_err());
         }
     }
 

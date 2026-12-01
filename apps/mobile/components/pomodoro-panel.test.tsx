@@ -3,11 +3,13 @@ import { FlatList, Pressable, Text } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import type { Task } from '@mindwtr/core';
 
 import { PomodoroPanel } from './pomodoro-panel';
 import { mobilePomodoroController } from '../lib/pomodoro-controller';
 
-const { storeState } = vi.hoisted(() => ({
+const { storeState, storeListeners } = vi.hoisted(() => ({
+  storeListeners: new Set<() => void>(),
   storeState: {
     tasks: [] as any[],
     updateTask: vi.fn(),
@@ -22,8 +24,10 @@ const { storeState } = vi.hoisted(() => ({
 
 vi.mock('@mindwtr/core', async () => {
   const actual = await vi.importActual<typeof import('@mindwtr/core')>('@mindwtr/core');
-  const useTaskStore = Object.assign((selector?: (state: typeof storeState) => unknown) => (
-    selector ? selector(storeState) : storeState
+  const { useSyncExternalStore } = await vi.importActual<typeof import('react')>('react');
+  const useTaskStore = Object.assign((selector?: (state: typeof storeState) => unknown) => useSyncExternalStore(
+    (listener) => { storeListeners.add(listener); return () => { storeListeners.delete(listener); }; },
+    () => selector ? selector(storeState) : storeState,
   ), {
     getState: () => storeState,
   });
@@ -77,6 +81,7 @@ vi.mock('../lib/notification-service', () => ({
 
 vi.mock('../lib/app-log', () => ({
   logWarn: vi.fn(async () => undefined),
+  logInfo: vi.fn(async () => undefined),
 }));
 
 const flattenText = (value: unknown): string => {
@@ -185,12 +190,112 @@ describe('PomodoroPanel', () => {
     expect(tree.root.findAllByType(Text).some((node) => flattenText(node.props.children) === 'Break')).toBe(true);
   });
 
-  // The shared getItem mock is key-blind, and the panel now reads two keys.
-  // Keying the implementation keeps the collapse read from consuming a value
-  // queued for the session read (or vice versa).
+
   const mockStorage = (values: Record<string, string | null>) => {
     vi.mocked(AsyncStorage.getItem).mockImplementation(async (key: string) => values[key] ?? null);
   };
+
+  const linkedTask: Task = {
+    id: 'task-1', title: 'Current task', status: 'next', tags: [], contexts: [],
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
+  };
+
+  const renderLinkedPanel = async (onMarkDone = vi.fn()) => {
+    storeState.settings = { notificationsEnabled: false, gtd: { pomodoro: { linkTask: true } } };
+    storeState.tasks = [linkedTask];
+    mockStorage({ '@mindwtr_pomodoro_state': JSON.stringify({
+      durations: { focusMinutes: 25, breakMinutes: 5 },
+      timerState: { phase: 'focus', remainingSeconds: 1500, isRunning: false, completedFocusSessions: 4 },
+      selectedTaskId: linkedTask.id,
+      sessionHistory: { totalCompletedFocusSessions: 4, completedFocusSessionsByTaskId: { [linkedTask.id]: 2 } },
+    }) });
+    let tree!: renderer.ReactTestRenderer;
+    await act(async () => {
+      tree = renderer.create(<PomodoroPanel tasks={[linkedTask]} onMarkDone={onMarkDone} />);
+    });
+    return tree;
+  };
+
+  const updateLiveTasks = (tasks: Task[]) => {
+    storeState.tasks = tasks;
+    storeListeners.forEach((listener) => listener());
+  };
+
+  it.each(['done', 'archived', 'cancelled', 'reference', 'deleted'] as const)(
+    'unlinks a task becoming %s while the picker is open', async (transition) => {
+      const tree = await renderLinkedPanel();
+      act(() => { mobilePomodoroController.toggle({}); });
+      const picker = tree.root.findAllByType(Pressable)
+        .find((node) => node.props.accessibilityLabel === 'Timer task');
+      act(() => picker?.props.onPress());
+      expect(tree.root.findByType(FlatList).props.data).toEqual([linkedTask]);
+      const before = mobilePomodoroController.getSnapshot();
+
+      act(() => updateLiveTasks(transition === 'deleted' ? [] : [{
+        ...linkedTask,
+        status: transition === 'cancelled' ? 'archived' : transition,
+        ...(transition === 'cancelled' ? { cancelledAt: linkedTask.updatedAt } : {}),
+      }]));
+
+      expect(tree.root.findByType(FlatList).props.data).toEqual([]);
+      expect(tree.root.findAllByType(Text).some((node) => flattenText(node.props.children) === linkedTask.title)).toBe(false);
+      expect(tree.root.findAllByType(Pressable).some((node) => node.props.accessibilityLabel === 'Mark task done')).toBe(false);
+      const after = mobilePomodoroController.getSnapshot();
+      expect(after.selectedTaskId).toBeUndefined();
+      const pauses = ['done', 'archived', 'cancelled'].includes(transition);
+      expect(after.timerState).toEqual({ ...before.timerState, isRunning: !pauses });
+      expect(after.phaseEndsAt).toBe(pauses ? undefined : before.phaseEndsAt);
+      expect(after.sessionHistory).toEqual(before.sessionHistory);
+      act(() => tree.unmount());
+    }
+  );
+
+  it('resolves open picker titles from the live store', async () => {
+    const tree = await renderLinkedPanel();
+    const picker = tree.root.findAllByType(Pressable)
+      .find((node) => node.props.accessibilityLabel === 'Timer task');
+    act(() => picker?.props.onPress());
+    const renamed = { ...linkedTask, title: 'Renamed live task' };
+
+    act(() => updateLiveTasks([renamed]));
+
+    expect(tree.root.findByType(FlatList).props.data).toEqual([renamed]);
+    expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBe(linkedTask.id);
+    act(() => tree.unmount());
+  });
+
+  it('pauses and detaches before Mark done changes live state and forwards auto-start options', async () => {
+    const onMarkDone = vi.fn(() => {
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBeUndefined();
+      expect(mobilePomodoroController.getSnapshot().timerState.isRunning).toBe(false);
+      updateLiveTasks([{ ...linkedTask, status: 'done' }, { ...linkedTask, id: 'recurring-next' }]);
+    });
+    const tree = await renderLinkedPanel(onMarkDone);
+    act(() => { mobilePomodoroController.toggle(); });
+    const complete = vi.spyOn(mobilePomodoroController, 'completeSelectedTask');
+    const selectTask = vi.spyOn(mobilePomodoroController, 'setSelectedTaskId');
+    try {
+      act(() => {
+        storeState.settings.gtd.pomodoro = { linkTask: true, autoStartBreaks: true, autoStartFocus: true };
+        storeListeners.forEach((listener) => listener());
+      });
+      const markDone = tree.root.findAllByType(Pressable)
+        .find((node) => node.props.accessibilityLabel === 'Mark task done');
+      act(() => markDone?.props.onPress());
+      expect(onMarkDone).toHaveBeenCalledWith(linkedTask.id);
+      expect(complete).toHaveBeenCalledWith({ autoStartBreaks: true, autoStartFocus: true });
+
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBeUndefined();
+      expect(mobilePomodoroController.getSnapshot().timerState.isRunning).toBe(false);
+      act(() => updateLiveTasks([{ ...linkedTask, status: 'done' }]));
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBeUndefined();
+      expect(selectTask).not.toHaveBeenCalled();
+    } finally {
+      act(() => tree.unmount());
+      complete.mockRestore();
+      selectTask.mockRestore();
+    }
+  });
 
   it('starts expanded so an update never hides a timer someone was using (#946)', async () => {
     mockStorage({});
@@ -206,7 +311,7 @@ describe('PomodoroPanel', () => {
     const tree = await renderPanel();
     const textValues = tree.root.findAllByType(Text).map((node) => flattenText(node.props.children));
 
-    // The clock and the phase survive the fold; the controls do not.
+
     expect(textValues).toContain('25:00');
     expect(textValues).toContain('Focus · Paused');
     expect(pressableText(tree)).not.toContain('Switch to Break');
@@ -287,12 +392,92 @@ describe('PomodoroPanel', () => {
     });
 
     expect(AsyncStorage.setItem).toHaveBeenCalledWith('@mindwtr_pomodoro_collapsed', 'true');
-    // Collapsing is a presentation choice, not task data: it must never ride
-    // along in the synced session payload.
+
+
     const sessionWrites = vi.mocked(AsyncStorage.setItem).mock.calls
       .filter(([key]) => key === '@mindwtr_pomodoro_state');
     sessionWrites.forEach(([, value]) => {
       expect(String(value)).not.toContain('collapsed');
     });
+  });
+
+  it.each([
+    { autoStartBreaks: false, autoStartFocus: false },
+    { autoStartBreaks: false, autoStartFocus: true },
+    { autoStartBreaks: true, autoStartFocus: false },
+    { autoStartBreaks: true, autoStartFocus: true },
+  ])('forwards breaks=$autoStartBreaks focus=$autoStartFocus when picking or clearing a task', async (autoStartOptions) => {
+    const task = { id: 'task-b', title: 'Read', status: 'next' } as Task;
+    storeState.settings.gtd.pomodoro = { linkTask: true, ...autoStartOptions };
+    storeState.tasks = [task];
+    mockStorage({});
+    const select = vi.spyOn(mobilePomodoroController, 'setSelectedTaskId');
+    let tree!: renderer.ReactTestRenderer;
+    try {
+      await act(async () => {
+        tree = renderer.create(<PomodoroPanel tasks={[task]} onMarkDone={vi.fn()} />);
+      });
+      act(() => tree.root.findAllByType(Pressable)
+        .find((node) => node.props.accessibilityLabel === 'Timer task')?.props.onPress());
+      const option = tree.root.findByType(FlatList).props.renderItem({ item: task });
+      act(() => option.props.onPress());
+      expect(select).toHaveBeenLastCalledWith(task.id, autoStartOptions);
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBe(task.id);
+
+      act(() => tree.root.findAllByType(Pressable)
+        .find((node) => node.props.accessibilityLabel === 'Timer task')?.props.onPress());
+      act(() => tree.root.findAllByType(Pressable)
+        .find((node) => flattenText(node.props.children) === 'Timer only')?.props.onPress());
+      expect(select).toHaveBeenLastCalledWith(undefined, autoStartOptions);
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBeUndefined();
+    } finally {
+      if (tree) await act(async () => tree.unmount());
+      select.mockRestore();
+    }
+  });
+
+  it('forwards auto-start preferences when clearing a selection absent from the full live store', async () => {
+    const autoStartOptions = { autoStartBreaks: true, autoStartFocus: true };
+    storeState.settings.gtd.pomodoro = { linkTask: true, ...autoStartOptions };
+    mockStorage({
+      '@mindwtr_pomodoro_state': JSON.stringify({
+        durations: { focusMinutes: 25, breakMinutes: 5 },
+        timerState: { phase: 'focus', remainingSeconds: 1500, isRunning: false, completedFocusSessions: 0 },
+        selectedTaskId: 'no-longer-live',
+      }),
+    });
+    const select = vi.spyOn(mobilePomodoroController, 'setSelectedTaskId');
+    const tree = await renderPanel();
+    try {
+      expect(select).toHaveBeenCalledExactlyOnceWith(undefined, autoStartOptions);
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBeUndefined();
+    } finally {
+      await act(async () => tree.unmount());
+      select.mockRestore();
+    }
+  });
+
+  it('hides task linking without clearing the retained selection when linking is off', async () => {
+    storeState.settings.gtd.pomodoro = { linkTask: false, autoStartBreaks: true, autoStartFocus: true };
+    mockStorage({
+      '@mindwtr_pomodoro_state': JSON.stringify({
+        durations: { focusMinutes: 25, breakMinutes: 5 },
+        timerState: { phase: 'focus', remainingSeconds: 1500, isRunning: false, completedFocusSessions: 0 },
+        selectedTaskId: 'retained-outside-scope',
+      }),
+    });
+    const select = vi.spyOn(mobilePomodoroController, 'setSelectedTaskId');
+    const tree = await renderPanel();
+    try {
+      expect(select).not.toHaveBeenCalled();
+      expect(mobilePomodoroController.getSnapshot().selectedTaskId).toBe('retained-outside-scope');
+      expect(tree.root.findAllByType(FlatList)).toHaveLength(0);
+      expect(tree.root.findAllByType(Pressable).some((node) => (
+        ['Timer task', 'Mark task done'].includes(node.props.accessibilityLabel)
+      ))).toBe(false);
+    } finally {
+      await act(async () => tree.unmount());
+      select.mockRestore();
+    }
   });
 });

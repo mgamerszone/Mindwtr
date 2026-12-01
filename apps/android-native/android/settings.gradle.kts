@@ -14,5 +14,8 @@ dependencyResolutionManagement {
 }
 rootProject.name = "mindwtr-android-native"
 include(":app")
-// RN's home-screen widget module (apps/mobile/modules/android-widget) as a library: widget/build.gradle.kts.
+
 include(":widget")
+include(":whisper")
+include(":quickjs-wrapper")
+project(":quickjs-wrapper").projectDir = file("third_party/quickjs-wrapper")

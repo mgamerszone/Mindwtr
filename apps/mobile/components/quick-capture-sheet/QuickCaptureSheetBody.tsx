@@ -3,7 +3,9 @@ import type { RefObject } from 'react';
 import { KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, Switch, TextInput, TouchableOpacity, View } from 'react-native';
 import type { StyleProp, ViewStyle } from 'react-native';
 import { AtSign, CalendarDays, ChevronDown, ChevronUp, Clock, FileText, Flag, Folder, Layers, Mic, SlidersHorizontal, Square, X } from 'lucide-react-native';
-import { getQuickCaptureFocusLabel, getQuickCaptureText, tFallback, TASK_PRIORITY_COLORS, type TaskPriority } from '@mindwtr/core';
+import { getQuickCaptureFocusLabel, getQuickCaptureText, tFallback, type TaskPriority, type Project } from '@mindwtr/core';
+import { usePriorityColors } from '@/hooks/use-priority-colors';
+import { useEinkSafeColor } from '@/hooks/use-eink-safe-color';
 import { ToastViewport } from '@/contexts/toast-context';
 import type { ThemeColors } from '@/hooks/use-theme-colors';
 import { CompactText, CompactTextInput } from '@/components/compact-text';
@@ -12,21 +14,14 @@ import { SandboxWorkspaceCue } from '@/components/sandbox-workspace-cue';
 import { AdaptiveModalSurface } from '@/components/adaptive-modal-surface';
 import { QuickDateChips } from '../QuickDateChips';
 import { FocusStarIcon, FOCUS_STAR_COLOR } from '../FocusStarIcon';
+import { QuickCaptureTitleInput } from './QuickCaptureTitleInput';
 import { styles } from './quick-capture-sheet.styles';
 
-// Quick capture favors speed: show only the most-reached date presets inline.
-// Rarer choices (+3 days, next month) and clearing live behind the Custom picker / tapping the active chip.
+
 const QUICK_CAPTURE_DATE_PRESETS = ['today', 'tomorrow', 'next_week'] as const;
 
-// An expanded "More" panel is taller than the space left above the keyboard, so without
-// a scroll container it pushes the title input off the top of the screen with no way back
-// (#887 on iOS, #1120 on Android). Android dismisses the keyboard before expanding, but it
-// comes straight back when the user taps the title to keep typing, and the measured lift
-// then leaves the tall sheet no room. Only the More panel scrolls: the title input must
-// stay OUTSIDE this container, because UIKit auto-scrolls a focused TextInput inside a
-// UIScrollView above the keyboard, which double-counts against KeyboardAvoidingView and
-// flings the title off the top on every refocus (the regression the first #887 fix shipped).
-function SheetScrollArea({ children }: { children: React.ReactNode }) {
+
+function QuickCaptureMetadataScrollArea({ children }: { children: React.ReactNode }) {
   return (
     <ScrollView
       style={styles.scrollArea}
@@ -42,6 +37,13 @@ function SheetScrollArea({ children }: { children: React.ReactNode }) {
 
 interface QuickCaptureSheetBodyProps {
   addAnother: boolean;
+  destinationLabel?: string;
+  destinationAvailable?: boolean;
+  onOpenDestinationPicker?: () => void;
+  autocompleteProjects?: Project[];
+  autocompleteContexts?: readonly string[];
+  autocompleteTags?: readonly string[];
+  onAutocompleteProject?: (id: string) => void;
   areaLabel: string;
   children?: React.ReactNode;
   contextLabel: string;
@@ -85,7 +87,7 @@ interface QuickCaptureSheetBodyProps {
   onToggleRecording: () => void;
   onValueChange: (value: string) => void;
   optionsExpanded: boolean;
-  /** Passive parse read-out; rendered under the title input, above the chips. */
+
   preview?: React.ReactNode;
   prioritiesEnabled: boolean;
   timeEstimatesEnabled: boolean;
@@ -109,6 +111,13 @@ interface QuickCaptureSheetBodyProps {
 
 export function QuickCaptureSheetBody({
   addAnother,
+  destinationLabel,
+  destinationAvailable = true,
+  onOpenDestinationPicker,
+  autocompleteProjects = [],
+  autocompleteContexts = [],
+  autocompleteTags = [],
+  onAutocompleteProject,
   areaLabel,
   children,
   contextLabel,
@@ -172,37 +181,34 @@ export function QuickCaptureSheetBody({
   value,
   visible,
 }: QuickCaptureSheetBodyProps) {
-  // The full token reference is long; fold it so the More panel stays compact
-  // on a keyboard-shrunk sheet (#1120 follow-up). Resets per open on purpose.
+
+
   const [syntaxHelpVisible, setSyntaxHelpVisible] = React.useState(false);
-  // The popup's text is core's (getQuickCaptureText), shared with the native popup.
+  const priorityColors = usePriorityColors();
+  const einkSafe = useEinkSafeColor();
+
   const text = getQuickCaptureText(t, { priorities: prioritiesEnabled, timeEstimates: timeEstimatesEnabled });
   const optionsToggleLabel = optionsExpanded ? text.hideOptions : text.more;
+  const canSave = Boolean(value.trim()) && destinationAvailable && !saving;
   const defaultProjectLabel = tFallback(t, 'taskEdit.projectLabel', 'Project');
   const focusLabel = getQuickCaptureFocusLabel(t, {
     on: focusNewTask,
     canFocus: canFocusNewTask,
     disabledReason: focusNewTaskDisabledReason,
   });
-  // Short visible label for the property chip; reuses the Focus screen title so it
-  // stays translated everywhere without minting a new English-only string.
+
+
   const focusChipLabel = text.focusChip;
-  // The Custom chip drops the shared "Custom…" ellipsis so it fits the preset row.
+
   const customDateLabel = text.customDate;
-  // iOS resizes the modal via padding behavior; Android keeps the keyboard out
-  // of the way with a measured bottom inset (see android-keyboard-frame) because
-  // the transparent Android modal window does not resize for the keyboard. The
-  // lift is gated on keyboardAvoidingEnabled so the tall expanded sheet stays
-  // anchored to the bottom (its header cannot be pushed off the top of screen).
+
+
   const keyboardAvoidingBehavior = Platform.OS === 'ios' ? 'padding' : undefined;
   const androidKeyboardLift = Platform.OS === 'android' && keyboardAvoidingEnabled && androidKeyboardInset > 0
     ? { paddingBottom: androidKeyboardInset }
     : null;
 
-  // "Add to today's focus" is a task property, not a title-entry control, so it lives
-  // with the Contexts/Area/Project chips (here) instead of next to the mic. The mic
-  // stays beside the title because it is an input method. On = filled gold star +
-  // selected chip, matching how focused tasks render in the list.
+
   const renderFocusChip = (chipStyle: StyleProp<ViewStyle>) => (
     <TouchableOpacity
       onPress={onToggleFocusNewTask}
@@ -212,8 +218,8 @@ export function QuickCaptureSheetBody({
       style={[
         chipStyle,
         {
-          backgroundColor: focusNewTask ? `${FOCUS_STAR_COLOR}22` : tc.filterBg,
-          borderColor: focusNewTask ? FOCUS_STAR_COLOR : tc.border,
+          backgroundColor: focusNewTask ? `${einkSafe(FOCUS_STAR_COLOR)}22` : tc.filterBg,
+          borderColor: focusNewTask ? einkSafe(FOCUS_STAR_COLOR) : tc.border,
         },
       ]}
       activeOpacity={0.85}
@@ -224,7 +230,7 @@ export function QuickCaptureSheetBody({
         size={16}
       />
       <CompactText
-        style={[styles.optionText, { color: focusNewTask ? FOCUS_STAR_COLOR : tc.text }]}
+        style={[styles.optionText, { color: focusNewTask ? einkSafe(FOCUS_STAR_COLOR) : tc.text }]}
         numberOfLines={1}
         ellipsizeMode="tail"
       >
@@ -238,7 +244,7 @@ export function QuickCaptureSheetBody({
       visible={visible}
       onShow={onModalShow}
       transparent
-      // Transparent Android modal animations can blend stale frames on some tablet GPUs.
+
       animationType={Platform.OS === 'android' ? 'none' : 'slide'}
       hardwareAccelerated={Platform.OS === 'android'}
       navigationBarTranslucent={Platform.OS === 'android'}
@@ -299,8 +305,13 @@ export function QuickCaptureSheetBody({
             </View>
 
             <View style={styles.inputRow}>
-              <CompactTextInput
-                ref={inputRef}
+              <QuickCaptureTitleInput
+                inputRef={inputRef}
+                projects={autocompleteProjects}
+                contexts={autocompleteContexts}
+                tags={autocompleteTags}
+                onSelectProject={onAutocompleteProject}
+                tc={tc}
                 style={[styles.input, { backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
                 placeholder={t('quickAdd.inputLabel')}
                 placeholderTextColor={tc.secondaryText}
@@ -313,7 +324,7 @@ export function QuickCaptureSheetBody({
                 accessibilityLabel={t('quickAdd.inputLabel')}
                 accessibilityHint={t('quickAdd.inputHint')}
                 onSubmitEditing={() => {
-                  if (saving) return;
+                  if (saving || !destinationAvailable) return;
                   if (!addAnother) {
                     inputRef.current?.blur();
                   }
@@ -321,9 +332,8 @@ export function QuickCaptureSheetBody({
                 }}
                 returnKeyType="done"
                 multiline
-                // Return still submits (and keeps focus in add-another mode)
-                // instead of inserting a newline; pasted multi-line text keeps
-                // its newlines so handleSave's bulk-create path engages.
+
+
                 submitBehavior={addAnother ? 'submit' : 'blurAndSubmit'}
                 textAlignVertical="center"
               />
@@ -348,6 +358,21 @@ export function QuickCaptureSheetBody({
                 )}
               </TouchableOpacity>
             </View>
+
+            <QuickCaptureMetadataScrollArea>
+            <CompactTextInput
+              style={[styles.noteInput, { backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
+              placeholder={t('taskEdit.descriptionPlaceholder')}
+              placeholderTextColor={tc.secondaryText}
+              value={noteValue}
+              onChangeText={onNoteChange}
+              editable={!saving}
+              accessibilityState={{ busy: saving, disabled: saving }}
+              accessibilityLabel={t('taskEdit.descriptionLabel')}
+              multiline
+              submitBehavior="newline"
+              textAlignVertical="top"
+            />
 
             {preview ? <View style={styles.previewRow}>{preview}</View> : null}
 
@@ -374,8 +399,22 @@ export function QuickCaptureSheetBody({
               </View>
             ) : null}
 
+            {destinationLabel !== undefined ? (
+              <TouchableOpacity onPress={onOpenDestinationPicker} disabled={saving}
+                accessibilityRole="button" accessibilityLabel={`${t('task.destination')}: ${destinationLabel}`}
+                style={[styles.optionChip, { backgroundColor: tc.filterBg, borderColor: tc.border, alignSelf: 'flex-start' }]}>
+                <Folder size={16} color={tc.text} />
+                <CompactText style={[styles.optionText, { color: destinationAvailable ? tc.text : tc.danger }]}>
+                  {t('task.destination')}: {destinationLabel}
+                </CompactText>
+              </TouchableOpacity>
+            ) : null}
+            {!destinationAvailable ? <CompactText accessibilityRole="alert" style={{ color: tc.danger }}>
+              {tFallback(t, 'quickAdd.destinationUnavailable', 'Destination unavailable. Choose another destination.')}
+            </CompactText> : null}
+
             <View style={styles.optionsHeaderRow}>
-              {!optionsExpanded && projectSelected ? (
+              {destinationLabel === undefined && !optionsExpanded && projectSelected ? (
                 <TouchableOpacity
                   style={[styles.collapsedProjectChip, { backgroundColor: tc.filterBg, borderColor: tc.border }]}
                   onPress={onOpenProjectPicker}
@@ -393,7 +432,7 @@ export function QuickCaptureSheetBody({
                   </CompactText>
                 </TouchableOpacity>
               ) : null}
-              {!optionsExpanded && !projectSelected ? (
+              {!optionsExpanded && (!projectSelected || destinationLabel !== undefined) ? (
                 <TouchableOpacity
                   style={[styles.collapsedContextChip, { backgroundColor: tc.filterBg, borderColor: tc.border }]}
                   onPress={onOpenContextPicker}
@@ -436,28 +475,8 @@ export function QuickCaptureSheetBody({
               </TouchableOpacity>
             </View>
 
-            <SheetScrollArea>
             {optionsExpanded && (
               <>
-                {/* Longer notes without typing /note: (#1118). First in the panel
-                    because it is the most-reached expanded field; the same
-                    description the task editor and the full capture screen edit. */}
-                <CompactText
-                  style={[styles.noteLabel, { color: tc.secondaryText }]}
-                  numberOfLines={1}
-                >
-                  {t('taskEdit.descriptionLabel')}
-                </CompactText>
-                <CompactTextInput
-                  style={[styles.noteInput, { backgroundColor: tc.inputBg, borderColor: tc.border, color: tc.text }]}
-                  placeholder={t('taskEdit.descriptionPlaceholder')}
-                  placeholderTextColor={tc.secondaryText}
-                  value={noteValue}
-                  onChangeText={onNoteChange}
-                  accessibilityLabel={t('taskEdit.descriptionLabel')}
-                  multiline
-                  textAlignVertical="top"
-                />
                 <View style={styles.optionsRow}>
                   {renderFocusChip(styles.optionChip)}
                   {showDueTime && (
@@ -531,7 +550,7 @@ export function QuickCaptureSheetBody({
                       accessibilityRole="button"
                       accessibilityLabel={`${t('taskEdit.priorityLabel')}: ${priorityLabel}`}
                     >
-                      <Flag size={16} color={selectedPriority ? TASK_PRIORITY_COLORS[selectedPriority] : tc.text} />
+                      <Flag size={16} color={selectedPriority ? priorityColors[selectedPriority] : tc.text} />
                       <CompactText
                         style={[styles.optionText, { color: tc.text }]}
                         numberOfLines={2}
@@ -608,7 +627,7 @@ export function QuickCaptureSheetBody({
                 />
               </>
             )}
-            </SheetScrollArea>
+            </QuickCaptureMetadataScrollArea>
 
             <View style={[styles.footerRow, !optionsExpanded && styles.footerRowCompact]}>
               <View style={styles.toggleRow}>
@@ -634,12 +653,12 @@ export function QuickCaptureSheetBody({
                     style={[
                       styles.saveButton,
                       styles.saveAndEditButton,
-                      { borderColor: tc.border, opacity: value.trim() && !saving ? 1 : 0.5 },
+                      { borderColor: tc.border, opacity: canSave ? 1 : 0.5 },
                     ]}
-                    disabled={saving || !value.trim()}
+                    disabled={!canSave}
                     accessibilityRole="button"
                     accessibilityLabel={t('quickAdd.saveAndEdit')}
-                    accessibilityState={{ busy: saving, disabled: saving || !value.trim() }}
+                    accessibilityState={{ busy: saving, disabled: !canSave }}
                   >
                     <CompactText
                       style={[styles.saveAndEditText, { color: tc.text }]}
@@ -653,11 +672,11 @@ export function QuickCaptureSheetBody({
                 ) : null}
                 <TouchableOpacity
                   onPress={handleSave}
-                  style={[styles.saveButton, { backgroundColor: saveButtonBackgroundColor ?? tc.tint, opacity: value.trim() && !saving ? 1 : 0.5 }]}
-                  disabled={saving || !value.trim()}
+                  style={[styles.saveButton, { backgroundColor: saveButtonBackgroundColor ?? tc.tint, opacity: canSave ? 1 : 0.5 }]}
+                  disabled={!canSave}
                   accessibilityRole="button"
                   accessibilityLabel={t('common.save')}
-                  accessibilityState={{ busy: saving, disabled: saving || !value.trim() }}
+                  accessibilityState={{ busy: saving, disabled: !canSave }}
                 >
                   <CompactText
                     style={[styles.saveText, saveButtonTextColor ? { color: saveButtonTextColor } : null]}
@@ -671,16 +690,15 @@ export function QuickCaptureSheetBody({
               </View>
             </View>
           </AdaptiveModalSurface>
-          {/* Toasts fired from inside the sheet (e.g. the speech-not-configured notice)
-              render behind the native modal window without a viewport here, so the user
-              only saw them after closing the sheet (#886, #834). It sits inside the
-              keyboard-avoiding view on purpose: that container's bottom padding is the
-              keyboard, so the toast lands above it instead of behind it. */}
+          {
+
+
+                                                                            }
           <ToastViewport />
         </KeyboardAvoidingView>
         {children}
-        {/* Audio/permission alerts fire while the sheet is up (#940); last child
-            so the overlay covers the sheet and its own pickers. */}
+        {
+                                                                   }
         <ThemedAlertHost />
       </View>
     </Modal>

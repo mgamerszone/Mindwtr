@@ -1,4 +1,7 @@
 import * as LocalAuthentication from 'expo-local-authentication';
+import { createContext } from 'react';
+
+export const MobileAppLockEnableContext = createContext<() => void>(() => undefined);
 
 export type MobileAppLockAuthFailureReason = 'unavailable' | 'cancelled' | 'failed';
 
@@ -83,6 +86,17 @@ export function shouldAttemptMobileAppLockAuthentication({
     && appState === 'active'
     && promptedNonce !== lockNonce
   );
+}
+
+
+export function isWithinMobileAppLockRelockDelay({
+  delayMinutes,
+  leftUnlockedAt,
+  now,
+}: { delayMinutes: number; leftUnlockedAt: number | null; now: number }): boolean {
+  if (delayMinutes <= 0 || leftUnlockedAt === null) return false;
+  const away = now - leftUnlockedAt;
+  return Number.isFinite(away) && away >= 0 && away < delayMinutes * 60_000;
 }
 
 export function getMobileAppLockErrorKey(reason: MobileAppLockAuthFailureReason): string {

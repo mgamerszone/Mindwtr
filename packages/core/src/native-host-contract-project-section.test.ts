@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createProjectSectionMethods, type NativePreparedProjectSectionCreate,
     type NativeProjectSectionCreateRequest } from './native-host-contract-project-section';
 import { flushPendingSave, resetForTests, setStorageAdapter, useTaskStore } from './store';
@@ -46,6 +46,7 @@ async function open(initial: Partial<AppData> = {}, failing?: () => boolean) {
     return { methods, request, prepare, data: () => data, saves: () => saves };
 }
 
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-01T12:00:00.000Z')); });
 afterEach(async () => { vi.useRealTimers(); await flushPendingSave(); resetForTests(); });
 
 describe('prepared native Project Section creation', () => {
@@ -83,7 +84,7 @@ describe('prepared native Project Section creation', () => {
         const raw = project('target', { status, startDate: null as never, dueDate: null as never,
             supportNotes: null as never });
         const { methods, request, prepare, data } = await open({ projects: [raw] });
-        // fetchData normally hydrates nulls away. Freeze a pre-hydration parent as on native recovery.
+
         useTaskStore.setState({ _allProjects: [raw] });
         const input = request(' New ');
         const planned = prepare(input);

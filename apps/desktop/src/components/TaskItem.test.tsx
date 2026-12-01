@@ -7,6 +7,7 @@ import { TaskItem } from '../components/TaskItem';
 import { Area, Project, Section, Task, configureDateFormatting, safeFormatDate, useTaskStore } from '@mindwtr/core';
 import { LanguageProvider } from '../contexts/language-context';
 import { useUiStore } from '../store/ui-store';
+import { holdSyncSave } from '../test/hold-sync-save';
 
 const mockTask: Task = {
     id: '1',
@@ -28,15 +29,10 @@ const createDeferred = <T,>() => {
     return { promise, resolve };
 };
 
-// The completion dialog now uses the shared date control (#944): a locale-formatted
-// date field plus a separate time input, rather than one datetime-local box. jsdom
-// reports en-US, so the display order is month/day/year.
+
 const setCompletionDateTime = (dialog: HTMLElement, localIso: string) => {
     const [date, time] = localIso.split('T');
-    const [year, month, day] = date.split('-');
-    fireEvent.change(within(dialog).getByLabelText('Date'), {
-        target: { value: `${month}/${day}/${year}` },
-    });
+    fireEvent.change(within(dialog).getByLabelText('Date'), { target: { value: date } });
     fireEvent.change(within(dialog).getByLabelText('Time'), { target: { value: time } });
 };
 
@@ -54,6 +50,39 @@ describe('TaskItem', () => {
         });
     });
 
+    it('releases editor ownership when a saved task leaves the list before its write returns', async () => {
+        const first: Task = { ...mockTask, id: 'deferred-editor', title: 'Defer this task', status: 'next' };
+        const second: Task = { ...mockTask, id: 'other-editor', title: 'Edit another task', status: 'next' };
+        const write = createDeferred<void>();
+        const updateTask = vi.fn(async (id: string, updates: Partial<Task>) => {
+            useTaskStore.setState((state) => ({ _allTasks: state._allTasks.map((task) => task.id === id ? { ...task, ...updates } : task) }));
+            await write.promise;
+            return { success: true };
+        });
+        useTaskStore.setState({ _allTasks: [first, second], updateTask });
+        function VisibleTasks() {
+            const tasks = useTaskStore((state) => state._allTasks);
+            return <>{tasks.filter((task) => !task.startTime).map((task) => <TaskItem key={task.id} task={task} enableDoubleClickEdit />)}</>;
+        }
+        const view = render(<LanguageProvider><VisibleTasks /></LanguageProvider>);
+        fireEvent.doubleClick(view.getByText(first.title));
+        fireEvent.change(view.getByRole('combobox', { name: 'Title' }), { target: { value: `${first.title} /start:tomorrow` } });
+        const titleInput = view.getByRole('combobox', { name: 'Title' }) as HTMLInputElement;
+        titleInput.setSelectionRange(titleInput.value.length, titleInput.value.length);
+        fireEvent.click(titleInput);
+        fireEvent.click(await view.findByRole('option', { name: '/start:tomorrow' }));
+        await waitFor(() => expect(titleInput).toHaveValue(first.title));
+        fireEvent.click(view.getByRole('button', { name: 'Save' }));
+        await waitFor(() => expect(updateTask).toHaveBeenCalledOnce());
+        await waitFor(() => expect(view.queryByRole('combobox', { name: 'Title' })).not.toBeInTheDocument());
+        expect(useUiStore.getState().editingTaskId).toBeNull();
+        fireEvent.doubleClick(view.getByText(second.title));
+        expect(view.getByRole('combobox', { name: 'Title' })).toHaveValue(second.title);
+        await act(async () => { write.resolve(); });
+        expect(useUiStore.getState().editingTaskId).toBe(second.id);
+        expect(view.getByRole('combobox', { name: 'Title' })).toHaveValue(second.title);
+    });
+
     it('renders task title', () => {
         const { getByText } = render(
             <LanguageProvider>
@@ -61,6 +90,81 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
         expect(getByText('Test Task')).toBeInTheDocument();
+    });
+
+    it('shows Focus-relative schedule dates with exact field labels and decorative icons', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(2026, 10, 10, 8));
+        const formatting = core.getDateFormattingConfig();
+        configureDateFormatting({ language: 'en', dateFormat: 'ymd', timeFormat: '24h' });
+        const task: Task = { ...mockTask, status: 'next', startTime: '2026-11-10T09:15', dueDate: '2026-11-12T14:30' };
+        const view = render(<LanguageProvider><TaskItem task={task} relativeScheduleDates /></LanguageProvider>);
+        try {
+            const start = view.getByLabelText(`Start Date: ${safeFormatDate(task.startTime, 'Pp')}`);
+            const due = view.getByLabelText(`Due Date: ${safeFormatDate(task.dueDate, 'Pp')}`);
+            expect(start).toHaveTextContent('Today · 09:15');
+            expect(due).toHaveTextContent('Thursday · 14:30');
+            expect(start).toHaveAttribute('title', start.getAttribute('aria-label'));
+            expect(due).toHaveAttribute('title', due.getAttribute('aria-label'));
+            expect(start.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+            expect(due.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
+            view.rerender(<LanguageProvider><TaskItem task={task} relativeScheduleDates compactMetaEnabled={false} /></LanguageProvider>);
+            expect(view.getByText('Today · 09:15')).toBeInTheDocument();
+            expect(view.getByLabelText(`Start Date: ${safeFormatDate(task.startTime, 'Pp')}`)).toHaveAttribute('title', `Start Date: ${safeFormatDate(task.startTime, 'Pp')}`);
+            view.rerender(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+            expect(view.queryByText('Today · 09:15')).not.toBeInTheDocument();
+            expect(view.getByText(safeFormatDate(task.dueDate, 'Pp'))).toBeInTheDocument();
+        } finally {
+            view.unmount();
+            configureDateFormatting(formatting);
+            vi.useRealTimers();
+        }
+    });
+
+    it('refreshes a Start-only Focus row at midnight and on foreground resume', () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(new Date(2026, 10, 10, 23, 59, 30));
+        const task: Task = { ...mockTask, status: 'next', startTime: '2026-11-11' };
+        const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+        const view = render(<LanguageProvider><TaskItem task={task} relativeScheduleDates /></LanguageProvider>);
+        try {
+            expect(view.getByText('Tomorrow')).toBeInTheDocument();
+            act(() => { vi.advanceTimersByTime(30_001); });
+            expect(view.getByText('Today')).toBeInTheDocument();
+            hidden.mockReturnValue(true);
+            act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+            vi.setSystemTime(new Date(2026, 10, 12));
+            expect(view.getByText('Today')).toBeInTheDocument();
+            hidden.mockReturnValue(false);
+            act(() => { document.dispatchEvent(new Event('visibilitychange')); });
+            expect(view.queryByText('Today')).not.toBeInTheDocument();
+            expect(view.getByText(safeFormatDate(task.startTime, 'P'))).toBeInTheDocument();
+        } finally {
+            view.unmount();
+            hidden.mockRestore();
+            vi.useRealTimers();
+        }
+    });
+
+    it('copies a task link by pointer or keyboard without selecting or opening the row', async () => {
+        const user = userEvent.setup();
+        const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+        const onSelect = vi.fn();
+        const onToggleSelect = vi.fn();
+        const { getByRole } = render(<LanguageProvider>
+            <TaskItem task={mockTask} onSelect={onSelect} onToggleSelect={onToggleSelect} />
+        </LanguageProvider>);
+        const copy = getByRole('button', { name: 'Copy Mindwtr link' });
+        await user.click(copy);
+        copy.focus();
+        await user.keyboard('{Enter}');
+        await user.keyboard(' ');
+        expect(write).toHaveBeenCalledTimes(3);
+        expect(write).toHaveBeenLastCalledWith('mindwtr://open?task=1');
+        expect(onSelect).not.toHaveBeenCalled();
+        expect(onToggleSelect).not.toHaveBeenCalled();
+        expect(useUiStore.getState().editingTaskId).toBeNull();
+        expect(useUiStore.getState().expandedTaskIds[mockTask.id]).not.toBe(true);
     });
 
     it('shows the task section alongside its project metadata', () => {
@@ -279,6 +383,29 @@ describe('TaskItem', () => {
         expect(view.getByDisplayValue('Unsaved promotion title')).toBeInTheDocument();
     });
 
+    it('keeps Reference status bidirectional and allows its first checklist item (#1416)', async () => {
+        const referenceTask: Task = { ...mockTask, id: 'reference-empty-list', status: 'reference' };
+        act(() => useTaskStore.setState({
+            tasks: [referenceTask], _allTasks: [referenceTask],
+            _tasksById: new Map([[referenceTask.id, referenceTask]]),
+        }));
+        const view = render(<LanguageProvider><TaskItem task={referenceTask} /></LanguageProvider>);
+        fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+        expect(view.queryByRole('button', { name: /add to.*focus/i })).toBeNull();
+        fireEvent.click(view.getByRole('button', { name: 'Details' }));
+        fireEvent.click(view.getByRole('button', { name: /add item/i }));
+        fireEvent.change(view.getByPlaceholderText(/item name/i), { target: { value: 'Reusable step' } });
+        fireEvent.click(view.getByRole('button', { name: 'Next' }));
+        expect(view.getByDisplayValue('Reusable step')).toBeInTheDocument();
+        expect(view.getByRole('button', { name: /add to.*focus/i })).toBeInTheDocument();
+        fireEvent.click(view.getByRole('button', { name: 'Reference' }));
+        expect(view.queryByRole('button', { name: /add to.*focus/i })).toBeNull();
+        expect(view.getByDisplayValue('Reusable step')).toBeInTheDocument();
+        fireEvent.click(view.getByRole('button', { name: 'Save' }));
+        await waitFor(() => expect(useTaskStore.getState()._allTasks.find((task) => task.id === referenceTask.id))
+            .toMatchObject({ status: 'reference', checklist: [{ title: 'Reusable step', isCompleted: false }] }));
+    });
+
     it('saves an edited Reference without erasing fields hidden by its editor', async () => {
         const referenceTask: Task = {
             ...mockTask,
@@ -334,7 +461,10 @@ describe('TaskItem', () => {
     });
 
     it('keeps the row visible in a side panel and guards closing a dirty draft', async () => {
-        act(() => useTaskStore.setState({ settings: { gtd: { taskEditor: { presentation: 'side-panel' } } } }));
+        act(() => useTaskStore.setState({
+            _allTasks: [mockTask],
+            settings: { gtd: { taskEditor: { presentation: 'side-panel' } } },
+        }));
         const { getAllByRole, getByRole, getByDisplayValue, queryByRole } = render(
             <LanguageProvider><TaskItem task={mockTask} /></LanguageProvider>);
         await act(async () => fireEvent.click(getAllByRole('button', { name: /edit/i })[0]));
@@ -342,10 +472,18 @@ describe('TaskItem', () => {
         expect(panel).toBeInTheDocument();
         expect(queryByRole('dialog', { name: /edit task/i })).toBeNull();
         expect(getByRole('button', { name: /toggle task details: test task/i })).toBeInTheDocument();
-        fireEvent.change(getByDisplayValue('Test Task'), { target: { value: 'Unsaved panel draft' } });
+        const title = getByDisplayValue('Test Task');
+        fireEvent.change(title, { target: { value: 'Unsaved panel draft' } });
+        fireEvent.keyDown(title, { key: 'Escape', isComposing: true });
+        expect(queryByRole('dialog', { name: /unsaved changes/i })).toBeNull();
+
         fireEvent.click(within(panel).getByRole('button', { name: 'Close' }));
-        expect(getByRole('dialog', { name: /unsaved changes/i })).toBeInTheDocument();
+        const confirm = getByRole('dialog', { name: /unsaved changes/i });
         expect(getByDisplayValue('Unsaved panel draft')).toBeInTheDocument();
+        fireEvent.click(within(confirm).getByRole('button', { name: 'Save' }));
+
+        await waitFor(() => expect(queryByRole('region', { name: /edit task/i })).toBeNull());
+        expect(useTaskStore.getState()._tasksById.get(mockTask.id)?.title).toBe('Unsaved panel draft');
     });
 
     it('returns focus to the task edit control after closing a side panel', async () => {
@@ -441,15 +579,14 @@ describe('TaskItem', () => {
             fireEvent.click(deleteButton);
         });
 
-        // Deleting is immediate (soft delete to Trash with an undo toast);
-        // no confirmation dialog appears.
+
         expect(queryByRole('dialog', { name: /^delete$/i })).not.toBeInTheDocument();
         await waitFor(() => {
             const stored = useTaskStore.getState()._allTasks.find((candidate) => candidate.id === mockTask.id);
             expect(stored?.deletedAt).toBeTruthy();
         });
-        // The edit session must close with the task, or the stale
-        // editingTaskId keeps global keyboard shortcuts suppressed (#870).
+
+
         expect(useUiStore.getState().editingTaskId).toBeNull();
     });
 
@@ -602,7 +739,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        fireEvent.contextMenu(getAllByRole('button', { name: 'Done' })[0]);
+        fireEvent.contextMenu(getAllByRole('button', { name: 'Mark Done' })[0]);
         const dialog = getByRole('dialog', { name: 'Completion time' });
         setCompletionDateTime(dialog, '2026-07-20T09:30');
         fireEvent.change(within(dialog).getByLabelText('Time Spent'), { target: { value: '45' } });
@@ -648,7 +785,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        fireEvent.contextMenu(getAllByRole('button', { name: 'Done' })[0]);
+        fireEvent.contextMenu(getAllByRole('button', { name: 'Mark Done' })[0]);
         const dialog = getByRole('dialog', { name: 'Completion time' });
         expect(within(dialog).queryByLabelText('Time Spent')).toBeNull();
         setCompletionDateTime(dialog, '2026-07-20T09:30');
@@ -697,7 +834,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        fireEvent.contextMenu(getAllByRole('button', { name: 'Done' })[0]);
+        fireEvent.contextMenu(getAllByRole('button', { name: 'Mark Done' })[0]);
         const dialog = getByRole('dialog', { name: 'Completion time' });
         const timeSpentInput = within(dialog).getByLabelText('Time Spent') as HTMLInputElement;
         expect(timeSpentInput.value).toBe('30');
@@ -837,8 +974,7 @@ describe('TaskItem', () => {
             fireEvent.click(getByRole('button', { name: "Add to today's focus" }));
         });
 
-        // The star is a draft field: nothing is committed until Save, so the
-        // row cannot vanish from the list mid-edit.
+
         expect(useTaskStore.getState()._tasksById.get('editor-star-task')?.isFocusedToday).not.toBe(true);
 
         await act(async () => {
@@ -918,8 +1054,7 @@ describe('TaskItem', () => {
         });
     });
 
-    // #1255: %Person was the one title token nothing claimed, so an accepted suggestion was typed
-    // into the title as "%Stefan" and Assigned To stayed empty.
+
     it('applies an accepted %person suggestion to Assigned To without keeping the token in the title', async () => {
         const editableTask: Task = {
             ...mockTask,
@@ -1041,6 +1176,86 @@ describe('TaskItem', () => {
             expect(updatedTask?.title).toBe('Email today');
             expect(updatedTask?.dueDate).toBe('2026-05-01');
         });
+    });
+
+    it.each([
+        { command: 'estimate', value: '45m', enabled: true, expected: 'custom:45' },
+        { command: 'duration', value: '1h30m', enabled: true, expected: 'custom:90' },
+        { command: 'estimate', value: 'invalid', enabled: true, expected: '15min' },
+        { command: 'duration', value: 'invalid', enabled: true, expected: '15min' },
+        { command: 'estimate', value: '45m', enabled: false, expected: '15min' },
+        { command: 'duration', value: '1h30m', enabled: false, expected: '15min' },
+    ])('handles editor /$command:$value with time estimates enabled=$enabled', async ({ command, value, enabled, expected }) => {
+        const editableTask: Task = { ...mockTask, title: 'Email', status: 'next', timeEstimate: '15min' };
+        act(() => {
+            useTaskStore.setState({
+                tasks: [editableTask],
+                _allTasks: [editableTask],
+                _tasksById: new Map([[editableTask.id, editableTask]]),
+                settings: { features: { timeEstimates: enabled } },
+            });
+        });
+        const view = render(<LanguageProvider><TaskItem task={editableTask} /></LanguageProvider>);
+        fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+        const titleInput = view.getByDisplayValue('Email');
+        if (!(titleInput instanceof HTMLInputElement)) throw new Error('Expected title input');
+        const commandText = `/${command}:${value}`;
+        const typedTitle = `Email ${commandText} today`;
+        fireEvent.change(titleInput, { target: { value: typedTitle } });
+        const caret = `Email ${commandText}`.length;
+        titleInput.setSelectionRange(caret, caret);
+        fireEvent.click(titleInput);
+
+        if (enabled) {
+            expect(await view.findByRole('option', { name: commandText })).toBeInTheDocument();
+            await act(async () => {
+                fireEvent.keyDown(titleInput, { key: 'Enter' });
+            });
+        } else {
+            expect(view.queryByRole('option', { name: commandText })).not.toBeInTheDocument();
+        }
+        const expectedTitle = expected === '15min' ? typedTitle : 'Email today';
+        await waitFor(() => expect(titleInput.value).toBe(expectedTitle));
+        expect(useTaskStore.getState()._tasksById.get(editableTask.id)?.timeEstimate).toBe('15min');
+
+        await act(async () => {
+            fireEvent.click(view.getByRole('button', { name: 'Save' }));
+        });
+        await waitFor(() => {
+            expect(useTaskStore.getState()._tasksById.get(editableTask.id)).toMatchObject({
+                title: expectedTitle,
+                timeEstimate: expected,
+            });
+        });
+    });
+
+    it.each([
+        { command: 'remind-due', token: '1d', date: '2030-11-12T17:00', expected: 1440, field: 'dueReminderLeadMinutes' },
+        { command: 'remind-start', token: '30m', date: '2030-11-12T09:00', expected: 30, field: 'startReminderLeadMinutes' },
+        { command: 'remind-due', token: '1d', date: '2030-11-12', expected: 0, field: 'dueReminderLeadMinutes' },
+        { command: 'remind-start', token: '1d', date: '2030-11-12T09:00', expected: 0, field: 'startReminderLeadMinutes' },
+        { command: 'remind-start', token: '0m', date: undefined, expected: 0, field: 'startReminderLeadMinutes' },
+    ] as const)('applies accepted $command:$token only with supported existing dates', async ({ command, token, date, expected, field }) => {
+        const editableTask: Task = { ...mockTask, title: 'Email', status: 'next', dueReminderLeadMinutes: 0, startReminderLeadMinutes: 0,
+            ...(command === 'remind-due' ? { dueDate: date } : { startTime: date }) };
+        act(() => {
+            useTaskStore.setState({ tasks: [editableTask], _allTasks: [editableTask], _tasksById: new Map([[editableTask.id, editableTask]]) });
+        });
+        const view = render(<LanguageProvider><TaskItem task={editableTask} /></LanguageProvider>);
+        fireEvent.click(view.getAllByRole('button', { name: /edit/i })[0]);
+        const titleInput = view.getByDisplayValue('Email');
+        if (!(titleInput instanceof HTMLInputElement)) throw new Error('Expected title input');
+        const commandText = `/${command}:${token}`;
+        const typedTitle = `Email ${commandText}`;
+        fireEvent.change(titleInput, { target: { value: typedTitle } });
+        titleInput.setSelectionRange(typedTitle.length, typedTitle.length);
+        fireEvent.click(titleInput);
+        expect(await view.findByRole('option', { name: commandText })).toBeInTheDocument();
+        await act(async () => { fireEvent.keyDown(titleInput, { key: 'Enter' }); });
+        const accepted = expected > 0 || token === '0m';
+        await waitFor(() => expect(titleInput.value).toBe(accepted ? 'Email' : typedTitle));
+        await act(async () => { fireEvent.click(view.getByRole('button', { name: 'Save' })); });
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get(editableTask.id)?.[field]).toBe(expected));
     });
 
     it('appends accepted slash notes instead of overwriting an existing description', async () => {
@@ -1322,9 +1537,7 @@ describe('TaskItem', () => {
             fireEvent.doubleClick(toggles[0]);
         });
 
-        // Only the double-clicked row may run the editor; a second instance
-        // would treat clicks inside the first editor as outside clicks and
-        // close the whole session.
+
         expect(getAllByDisplayValue('Test Task')).toHaveLength(1);
 
         const titleInput = getAllByDisplayValue('Test Task')[0];
@@ -1400,10 +1613,8 @@ describe('TaskItem', () => {
         expect(getByText('Delete')).toBeInTheDocument();
 
         act(() => {
-            // A real press always ends: the menu now swallows the click that
-            // dismisses it (so the control underneath is not activated), and it
-            // releases that swallower when the gesture completes. A lone
-            // mouseDown is not a gesture a browser can produce.
+
+
             fireEvent.mouseDown(document.body);
             fireEvent.mouseUp(document.body);
         });
@@ -1522,8 +1733,8 @@ describe('TaskItem', () => {
                     _tasksById: new Map([[task.id, task]]),
                 });
             });
-            // Scoped to this render's own container: every render in this test shares
-            // document.body, so a screen-level query would find the previous row.
+
+
             const { container } = render(
                 <LanguageProvider>
                     <TaskItem task={task} />
@@ -1532,8 +1743,7 @@ describe('TaskItem', () => {
             return container.textContent ?? '';
         };
 
-        // Age is expanded-only metadata; the collapsed summary stays limited
-        // to actionable routing and date information.
+
         expect(renderWithStatus('next', 'age-next-task')).not.toContain('5 days old');
         expect(renderWithStatus('done', 'age-done-task')).not.toContain('5 days old');
         expect(renderWithStatus('archived', 'age-archived-task')).not.toContain('5 days old');
@@ -1560,9 +1770,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        // A completed row carries Duplicate, Restore and Delete as buttons, so it drops
-        // the "More options" trigger that would only repeat them; right-click still
-        // reaches the menu (#968).
+
         expect(queryByRole('button', { name: /more options/i })).toBeNull();
         fireEvent.contextMenu(container.querySelector('[data-task-id="done-menu-duplicate-task"]')!);
         const duplicateItem = await findByRole('menuitem', { name: /duplicate/i });
@@ -1599,8 +1807,8 @@ describe('TaskItem', () => {
 
         const row = container.querySelector('[data-task-id="context-menu-ring-task"]');
         expect(row).toBeTruthy();
-        // Token check on purpose: the base class list carries focus-within:ring-*
-        // variants whose substrings would satisfy a plain toContain.
+
+
         const rowClassTokens = () => (row as HTMLElement).className.split(/\s+/);
         expect(rowClassTokens()).not.toContain('ring-primary/40');
 
@@ -2215,7 +2423,7 @@ describe('TaskItem', () => {
                 <TaskItem task={guardedTask} project={activeProject} />
             </LanguageProvider>
         );
-        fireEvent.contextMenu(view.getAllByRole('button', { name: 'Done' })[0]);
+        fireEvent.contextMenu(view.getAllByRole('button', { name: 'Mark Done' })[0]);
         const dialog = view.getByRole('dialog', { name: 'Completion time' });
         setCompletionDateTime(dialog, '2026-08-31T09:30');
         const staleSave = within(dialog).getByRole('button', { name: 'Save' });
@@ -2281,7 +2489,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        fireEvent.click(getByRole('button', { name: 'Done' }));
+        fireEvent.click(getByRole('button', { name: 'Mark Done' }));
 
         await waitFor(() => {
             expect(getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
@@ -2360,7 +2568,7 @@ describe('TaskItem', () => {
                 <TaskItem task={projectTask} project={project} />
             </LanguageProvider>
         );
-        fireEvent.click(view.getByRole('button', { name: 'Done' }));
+        fireEvent.click(view.getByRole('button', { name: 'Mark Done' }));
         await waitFor(() => {
             expect(view.getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
         });
@@ -2435,7 +2643,7 @@ describe('TaskItem', () => {
                 <TaskItem task={projectTask} project={project} />
             </LanguageProvider>
         );
-        fireEvent.click(view.getByRole('button', { name: 'Done' }));
+        fireEvent.click(view.getByRole('button', { name: 'Mark Done' }));
         await waitFor(() => {
             expect(view.getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
         });
@@ -2490,7 +2698,7 @@ describe('TaskItem', () => {
                 <TaskItem task={projectTask} project={project} />
             </LanguageProvider>
         );
-        fireEvent.click(view.getByRole('button', { name: 'Done' }));
+        fireEvent.click(view.getByRole('button', { name: 'Mark Done' }));
         await waitFor(() => {
             expect(view.getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
         });
@@ -2551,7 +2759,7 @@ describe('TaskItem', () => {
                 <TaskItem task={projectTask} project={project} />
             </LanguageProvider>
         );
-        fireEvent.click(view.getByRole('button', { name: 'Done' }));
+        fireEvent.click(view.getByRole('button', { name: 'Mark Done' }));
         await waitFor(() => {
             expect(view.getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
         });
@@ -2621,7 +2829,7 @@ describe('TaskItem', () => {
                 <TaskItem task={projectTask} project={activeProject} />
             </LanguageProvider>
         );
-        fireEvent.click(view.getByRole('button', { name: 'Done' }));
+        fireEvent.click(view.getByRole('button', { name: 'Mark Done' }));
         await waitFor(() => {
             expect(view.getByRole('dialog', { name: /what's the next action/i })).toBeInTheDocument();
         });
@@ -2693,7 +2901,7 @@ describe('TaskItem', () => {
             </LanguageProvider>
         );
 
-        fireEvent.click(getByRole('button', { name: 'Done' }));
+        fireEvent.click(getByRole('button', { name: 'Mark Done' }));
 
         await waitFor(() => {
             expect(getByRole('button', { name: /draft follow-up/i })).toBeInTheDocument();
@@ -2734,7 +2942,7 @@ describe('TaskItem', () => {
         );
 
         const promoteButton = getByRole('button', { name: 'Next' });
-        // #1053: the arrow needs a hover tooltip naming the action.
+
         expect(promoteButton).toHaveAttribute('title', 'Move to Next');
 
         fireEvent.click(promoteButton);
@@ -2851,6 +3059,71 @@ describe('TaskItem', () => {
         );
 
         expect(secondRender.getByText('Checklist item')).toBeInTheDocument();
+    });
+
+    it('ticks a checklist item on the row a sync save published while the tick waited', async () => {
+        const task: Task = {
+            ...mockTask,
+            id: 'checklist-sync-task',
+            rev: 1,
+            checklist: [{ id: 'c1', title: 'One', isCompleted: false }],
+        };
+        act(() => useTaskStore.setState({ _allTasks: [task], tasks: [task] }));
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: /toggle task details/i }));
+
+        const finish = holdSyncSave(() => useTaskStore.setState({ _allTasks: [{
+            ...task,
+            rev: 3,
+            checklist: [{ id: 'c1', title: 'One', isCompleted: false }, { id: 'c2', title: 'Two', isCompleted: false }],
+        }] }));
+        fireEvent.click(view.getByRole('button', { name: 'One' }));
+        await act(finish);
+
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get(task.id)?.checklist?.map((item) => [item.id, item.isCompleted]))
+            .toEqual([['c1', true], ['c2', false]]));
+    });
+
+    it('sets the value the row showed, so a tick another device made while the tap waited is not undone', async () => {
+        const task: Task = {
+            ...mockTask,
+            id: 'checklist-set-task',
+            rev: 1,
+            checklist: [{ id: 'c1', title: 'One', isCompleted: false }],
+        };
+        act(() => useTaskStore.setState({ _allTasks: [task], tasks: [task] }));
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: /toggle task details/i }));
+
+        const finish = holdSyncSave(() => useTaskStore.setState({ _allTasks: [{
+            ...task, rev: 3, checklist: [{ id: 'c1', title: 'One', isCompleted: true }],
+        }] }));
+        fireEvent.click(view.getByRole('button', { name: 'One' }));
+        await act(finish);
+
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get(task.id)?.checklist?.[0]?.isCompleted).toBe(true));
+    });
+
+    it('ticks every entry of a Reference list on the row and the item stays a reference (#1416)', async () => {
+        const task: Task = {
+            ...mockTask,
+            id: 'reference-list-task',
+            status: 'reference',
+            taskMode: 'list',
+            rev: 1,
+            checklist: [{ id: 'c1', title: 'Alien', isCompleted: true }, { id: 'c2', title: 'Brazil', isCompleted: false }],
+        };
+        act(() => useTaskStore.setState({ _allTasks: [task], tasks: [task] }));
+        const view = render(<LanguageProvider><TaskItem task={task} /></LanguageProvider>);
+        fireEvent.click(view.getByRole('button', { name: /toggle task details/i }));
+        fireEvent.click(view.getByRole('button', { name: 'Brazil' }));
+
+        await waitFor(() => expect(useTaskStore.getState()._tasksById.get(task.id)?.checklist?.map((item) => item.isCompleted))
+            .toEqual([true, true]));
+        const stored = useTaskStore.getState()._tasksById.get(task.id)!;
+        expect(stored.status).toBe('reference');
+        expect(stored.completedAt).toBeUndefined();
+        expect(stored.isFocusedToday).toBeFalsy();
     });
 
     it('does not rerender for unrelated project updates while not editing', () => {

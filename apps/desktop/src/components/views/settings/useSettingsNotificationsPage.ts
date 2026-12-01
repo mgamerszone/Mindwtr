@@ -1,22 +1,18 @@
 import { useMemo } from 'react';
-import { resolveDateLocaleTag, useTaskStore, type AppData } from '@mindwtr/core';
+import { NOTIFICATIONS_TIME_PATTERN, resolveDateLocaleTag, useTaskStore, type AppData } from '@mindwtr/core';
 
 import type { Language } from '../../../contexts/language-context';
 import type { SettingsNotificationsPageProps } from './SettingsNotificationsPage';
 
 type UseSettingsNotificationsPageOptions = {
     language: Language;
-    /** From useSettingsMainPage — weekday names follow the display calendar. */
+
     dateFormat: string;
     calendarSystem: string;
     showSaved: () => void;
 };
 
-/**
- * Notification toggles derived from stored settings, plus the localized weekday
- * list for the weekly review picker. Returns members already named as props so
- * SettingsView can spread them.
- */
+
 export function useSettingsNotificationsPage({
     language,
     dateFormat,
@@ -51,8 +47,11 @@ export function useSettingsNotificationsPage({
 
     return {
         notificationsEnabled: settings?.notificationsEnabled !== false,
+        taskReminderDefault: settings?.taskReminderDefault ?? 'send',
         startDateNotificationsEnabled: settings?.startDateNotificationsEnabled !== false,
         dueDateNotificationsEnabled: settings?.dueDateNotificationsEnabled !== false,
+        dateOnlyStartReminderTime: typeof settings.dateOnlyStartReminderTime === 'string' && NOTIFICATIONS_TIME_PATTERN.test(settings.dateOnlyStartReminderTime) ? settings.dateOnlyStartReminderTime : '',
+        dateOnlyDueReminderTime: typeof settings.dateOnlyDueReminderTime === 'string' && NOTIFICATIONS_TIME_PATTERN.test(settings.dateOnlyDueReminderTime) ? settings.dateOnlyDueReminderTime : '',
         reviewAtNotificationsEnabled: settings?.reviewAtNotificationsEnabled !== false,
         weeklyReviewEnabled: settings?.weeklyReviewEnabled === true,
         weeklyReviewDay: Number.isFinite(settings?.weeklyReviewDay)

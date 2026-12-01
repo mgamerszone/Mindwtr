@@ -33,6 +33,7 @@ import {
 import type { AIResponseAction } from '../ai-response-modal';
 import { buildAIConfig, isAIKeyRequired, loadAIKey } from '../../lib/ai-config';
 import { logTaskError, logTaskWarn } from './task-edit-modal.utils';
+import { logInfo } from '../../lib/app-log';
 import { openProjectScreen, openTaskScreen } from '../../lib/task-meta-navigation';
 import { settleStoreAction } from '../store-action-result';
 import { type TaskDraftSetter } from '@mindwtr/core/task-draft';
@@ -166,7 +167,7 @@ export function useTaskEditActions({
     const handleResetChecklist = useCallback(async () => {
         const current = taskEditDraft?.checklist || [];
         if (current.length === 0 || !task) return;
-        // Items added in this editor are not saved yet: only the draft reopens them.
+
         const saved = useTaskStore.getState()._tasksById.get(task.id) ?? task;
         if (saved.checklist?.length) {
             const succeeded = await runStoreAction(
@@ -204,6 +205,10 @@ export function useTaskEditActions({
             return;
         }
 
+        void logInfo('Mobile task editor close decision requested', {
+            scope: 'task-edit',
+            extra: { releaseCheck: 'v1.3.9/mobile-editor-sheet-close', outcome: 'prompt-requested' },
+        });
         Alert.alert(
             t('taskEdit.discardChanges'),
             t('taskEdit.discardChangesDesc'),
@@ -423,9 +428,7 @@ export function useTaskEditActions({
         void draftLifecycle.convertToReference();
     }, [canMutate, draftLifecycle]);
 
-    // The task is soft-deleted by the conversion, so the open draft is committed
-    // first (save closes the editor) and only then does the section get built —
-    // otherwise edits made in this session would be lost with the task (#1106).
+
     const handleConvertToSection = useCallback(async () => {
         if (!task || !convertTaskToSection || !canMutate()) return;
         const saved = await draftLifecycle.save();
@@ -442,7 +445,7 @@ export function useTaskEditActions({
         });
     }, [canMutate, convertTaskToSection, draftLifecycle, runStoreAction, showToast, t, task]);
 
-    // The key comes back too: a failure's text must never show it.
+
     const getAIProvider = useCallback(async () => {
         if (!aiEnabled) {
             Alert.alert(t('ai.disabledTitle'), t('ai.disabledBody'));

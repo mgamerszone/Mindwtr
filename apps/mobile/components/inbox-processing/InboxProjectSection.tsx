@@ -1,4 +1,5 @@
-import React from 'react';
+import { getProjectAccentColor, groupProjectsForPicker, tFallback, useTaskStore, type ProcessInboxProjectBrowseScope, type Project as CoreProject } from '@mindwtr/core';
+import React, { useState } from 'react';
 import { Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { Folder, X } from 'lucide-react-native';
 import { getProcessInboxConversionRows, replaceProcessInboxExtraAction } from '@mindwtr/core';
@@ -6,9 +7,11 @@ import { getProcessInboxConversionRows, replaceProcessInboxExtraAction } from '@
 import { styles } from '../inbox-processing-modal.styles';
 import type { ThemeColors } from '@/hooks/use-theme-colors';
 import { useFilledButtonColors } from '@/hooks/use-filled-button-colors';
+import { useEinkSafeColor } from '@/hooks/use-eink-safe-color';
 
 type Area = { id: string; name: string; color?: string };
-type Project = { id: string; title: string; areaId?: string };
+type Project = { id: string; title: string; status?: CoreProject['status']; areaId?: string; color?: string; colorOverride?: string | null };
+type Section = { id: string; title: string };
 
 type Props = {
   t: (key: string) => string;
@@ -21,6 +24,8 @@ type Props = {
   selectedProjectId?: string | null;
   selectedAreaId?: string | null;
   setSelectedAreaId: (v: string | null) => void;
+  projectBrowseScope?: ProcessInboxProjectBrowseScope;
+  setProjectBrowseScope?: (scope: ProcessInboxProjectBrowseScope) => void;
   projectSearch: string;
   setProjectSearch: (v: string) => void;
   convertToProject: boolean;
@@ -34,6 +39,10 @@ type Props = {
   handleCreateProjectEarly: () => void;
   handleConvertToProject: () => void;
   selectProjectEarly: (id: string | null) => void;
+
+  projectSections?: Section[];
+  selectedSectionId?: string | null;
+  selectSection?: (id: string | null) => void;
 };
 
 export function InboxProjectSection({
@@ -47,6 +56,8 @@ export function InboxProjectSection({
   selectedProjectId,
   selectedAreaId,
   setSelectedAreaId,
+  projectBrowseScope,
+  setProjectBrowseScope,
   projectSearch,
   setProjectSearch,
   convertToProject,
@@ -60,8 +71,14 @@ export function InboxProjectSection({
   handleCreateProjectEarly,
   handleConvertToProject,
   selectProjectEarly,
+  projectSections = [],
+  selectedSectionId = null,
+  selectSection,
 }: Props) {
+  const [showBrowseOptions, setShowBrowseOptions] = useState(false);
   const filledButton = useFilledButtonColors();
+  const einkSafe = useEinkSafeColor();
+  const areas = useTaskStore((state) => state.areas);
   if (!show) return null;
 
   const areaOptions = Array.from(areaById.values());
@@ -70,64 +87,88 @@ export function InboxProjectSection({
   const optionLabel = (field: string, value: string) => `${field}: ${value}`;
 
   const renderAreaPicker = () => {
-    if (!showAreaField || selectedProjectId) return null;
+    if (!showAreaField) return null;
     const noAreaSelected = !selectedAreaId;
 
     return (
       <View style={styles.projectFieldGroup}>
-        <Text style={[styles.projectFieldLabel, { color: tc.secondaryText }]}>
+        <Text accessibilityRole="header" style={[styles.projectFieldLabel, { color: tc.secondaryText }]}>
           {t('taskEdit.areaLabel')}
         </Text>
-        {currentArea && (
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={optionLabel(areaLabel, currentArea.name)}
-            style={[
-              styles.projectChip,
-              { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint },
-            ]}
-            onPress={() => setSelectedAreaId(currentArea.id)}
-            accessibilityState={{ selected: selectedAreaId === currentArea.id }}
-          >
-            <View style={[styles.projectDot, { backgroundColor: currentArea.color || tc.secondaryText }]} />
-            <Text style={[styles.projectChipText, { color: tc.text }]}>✓ {currentArea.name}</Text>
-          </TouchableOpacity>
+        {selectedProjectId ? (
+          <Text style={[styles.projectChipText, { color: tc.text }]}>{currentArea?.name ?? t('projects.noArea')}</Text>
+        ) : (
+          <View style={styles.projectListContainer}>
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={optionLabel(areaLabel, t('projects.noArea'))}
+              style={[
+                styles.projectChip,
+                noAreaSelected
+                  ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
+                  : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
+              ]}
+              onPress={() => setSelectedAreaId(null)}
+              accessibilityState={{ selected: noAreaSelected }}
+            >
+              <Text style={[styles.projectChipText, { color: tc.text }]}>
+                {noAreaSelected ? '✓ ' : ''}{t('projects.noArea')}
+              </Text>
+            </TouchableOpacity>
+            {areaOptions.map((area) => {
+              const isSelected = selectedAreaId === area.id;
+              return (
+                <TouchableOpacity
+                  key={area.id}
+                  accessibilityRole="button"
+                  accessibilityLabel={optionLabel(areaLabel, area.name)}
+                  style={[
+                    styles.projectChip,
+                    isSelected
+                      ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
+                      : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
+                  ]}
+                  onPress={() => setSelectedAreaId(area.id)}
+                  accessibilityState={{ selected: isSelected }}
+                >
+                  <View style={[styles.projectDot, { backgroundColor: einkSafe(area.color || tc.secondaryText) }]} />
+                  <Text style={[styles.projectChipText, { color: tc.text }]}>{area.name}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         )}
+      </View>
+    );
+  };
+
+  const renderSectionPicker = () => {
+    if (!showProjectField || !selectedProjectId || projectSections.length === 0 || !selectSection) return null;
+    const sectionLabel = t('taskEdit.sectionLabel');
+    const options = [{ id: null, title: t('taskEdit.noSectionOption') }, ...projectSections];
+    return (
+      <View style={[styles.projectFieldGroup, { marginLeft: 16 }]}>
+        <Text accessibilityRole="header" style={[styles.projectFieldLabel, { color: tc.secondaryText }]}>{sectionLabel}</Text>
         <View style={styles.projectListContainer}>
-          <TouchableOpacity
-            accessibilityRole="button"
-            accessibilityLabel={optionLabel(areaLabel, t('projects.noArea'))}
-            style={[
-              styles.projectChip,
-              noAreaSelected
-                ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
-                : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
-            ]}
-            onPress={() => setSelectedAreaId(null)}
-            accessibilityState={{ selected: noAreaSelected }}
-          >
-            <Text style={[styles.projectChipText, { color: tc.text }]}>
-              {noAreaSelected ? '✓ ' : ''}{t('projects.noArea')}
-            </Text>
-          </TouchableOpacity>
-          {areaOptions.map((area) => {
-            const isSelected = selectedAreaId === area.id;
+          {options.map((section) => {
+            const isSelected = (selectedSectionId ?? null) === section.id;
             return (
               <TouchableOpacity
-                key={area.id}
+                key={section.id ?? 'none'}
                 accessibilityRole="button"
-                accessibilityLabel={optionLabel(areaLabel, area.name)}
+                accessibilityLabel={optionLabel(sectionLabel, section.title)}
                 style={[
                   styles.projectChip,
                   isSelected
                     ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
                     : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
                 ]}
-                onPress={() => setSelectedAreaId(area.id)}
+                onPress={() => selectSection(section.id)}
                 accessibilityState={{ selected: isSelected }}
               >
-                <View style={[styles.projectDot, { backgroundColor: area.color || tc.secondaryText }]} />
-                <Text style={[styles.projectChipText, { color: tc.text }]}>{area.name}</Text>
+                <Text style={[styles.projectChipText, { color: tc.text }]}>
+                  {isSelected && section.id === null ? '✓ ' : ''}{section.title}
+                </Text>
               </TouchableOpacity>
             );
           })}
@@ -136,27 +177,85 @@ export function InboxProjectSection({
     );
   };
 
+
+  const projectGroups = groupProjectsForPicker(filteredProjects.filter((project) => project.id !== selectedProjectId), areas);
+  const renderProjectChip = (project: Project) => {
+    const projectColor = getProjectAccentColor(project, areaById);
+    const isSelected = selectedProjectId === project.id;
+    return (
+      <TouchableOpacity
+        key={project.id}
+        accessibilityRole="button"
+        accessibilityLabel={optionLabel(projectLabel, project.title)}
+        style={[
+          styles.projectChip,
+          isSelected
+            ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
+            : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
+        ]}
+        onPress={() => selectProjectEarly(project.id)}
+        accessibilityState={{ selected: isSelected }}
+      >
+        <View style={[styles.projectDot, { backgroundColor: einkSafe(projectColor || tc.secondaryText) }]} />
+        <Text style={[styles.projectChipText, { color: tc.text }]}>{project.title}</Text>
+      </TouchableOpacity>
+    );
+  };
+
+  const renderProjectBrowsePicker = () => {
+    if (!setProjectBrowseScope) return null;
+    const scope = projectBrowseScope ?? (selectedAreaId ? { kind: 'area' as const, areaId: selectedAreaId } : { kind: 'all' as const });
+    const browseLabel = tFallback(t, 'inbox.browseProjects', 'Browse projects');
+    const choices: { label: string; value: ProcessInboxProjectBrowseScope; selected: boolean }[] = [
+      { label: t('projects.allAreas'), value: { kind: 'all' }, selected: scope.kind === 'all' },
+      { label: t('projects.noArea'), value: { kind: 'none' }, selected: scope.kind === 'none' },
+      ...areaOptions.map((area) => ({ label: area.name, value: { kind: 'area' as const, areaId: area.id }, selected: scope.kind === 'area' && scope.areaId === area.id })),
+    ];
+    return (
+      <View style={styles.projectFieldGroup}>
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel={`${browseLabel}: ${choices.find((choice) => choice.selected)?.label ?? t('projects.allAreas')}`}
+          accessibilityState={{ expanded: showBrowseOptions }} onPress={() => setShowBrowseOptions((open) => !open)}
+          style={styles.projectChip}>
+          <Text style={[styles.projectChipText, { color: tc.secondaryText }]}>{browseLabel}: {choices.find((choice) => choice.selected)?.label ?? t('projects.allAreas')} ▾</Text>
+        </TouchableOpacity>
+        {showBrowseOptions && <View style={styles.projectListContainer}>
+          {choices.map(({ label, value, selected }) => (
+            <TouchableOpacity key={value.kind === 'area' ? value.areaId : value.kind} accessibilityRole="button"
+              accessibilityLabel={optionLabel(browseLabel, label)} accessibilityState={{ selected }}
+              style={[styles.projectChip, { backgroundColor: selected ? tc.filterBg : tc.cardBg, borderWidth: 1, borderColor: selected ? tc.tint : tc.border }]}
+              onPress={() => { setProjectBrowseScope(value); setShowBrowseOptions(false); }}>
+              <Text style={[styles.projectChipText, { color: tc.text }]}>{label}</Text>
+            </TouchableOpacity>
+          ))}
+        </View>}
+      </View>
+    );
+  };
+
   const renderProjectPicker = () => {
     const noProjectSelected = !selectedProjectId;
     return (
       <>
-      {showProjectField && currentProject && (
-        <TouchableOpacity
-          accessibilityRole="button"
-          accessibilityLabel={optionLabel(projectLabel, currentProject.title)}
-          style={[
-            styles.projectChip,
-            { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint },
-          ]}
-          onPress={() => selectProjectEarly(currentProject.id)}
-          accessibilityState={{ selected: selectedProjectId === currentProject.id }}
-        >
-          <Text style={[styles.projectChipText, { color: tc.text }]}>✓ {currentProject.title}</Text>
-        </TouchableOpacity>
-      )}
-      {renderAreaPicker()}
-      {showProjectField && (
-        <>
+        {renderAreaPicker()}
+        {showProjectField && (
+          <>
+          <Text accessibilityRole="header" style={[styles.projectFieldLabel, { color: tc.secondaryText }]}>{t('projects.title')}</Text>
+          {currentProject && (
+            <TouchableOpacity
+              accessibilityRole="button"
+              accessibilityLabel={optionLabel(projectLabel, currentProject.title)}
+              style={[
+                styles.projectChip,
+                { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint },
+              ]}
+              onPress={() => selectProjectEarly(currentProject.id)}
+              accessibilityState={{ selected: selectedProjectId === currentProject.id }}
+            >
+              <Text style={[styles.projectChipText, { color: tc.text }]}>✓ {currentProject.title}</Text>
+            </TouchableOpacity>
+          )}
+          {renderSectionPicker()}
+          {renderProjectBrowsePicker()}
           <View style={styles.projectSearchRow}>
             <TextInput
               value={projectSearch}
@@ -196,28 +295,16 @@ export function InboxProjectSection({
                 {noProjectSelected ? '✓ ' : ''}{t('inbox.noProject')}
               </Text>
             </TouchableOpacity>
-            {filteredProjects.map((project) => {
-              const projectColor = project.areaId ? areaById.get(project.areaId)?.color : undefined;
-              const isSelected = selectedProjectId === project.id;
-              return (
-                <TouchableOpacity
-                  key={project.id}
-                  accessibilityRole="button"
-                  accessibilityLabel={optionLabel(projectLabel, project.title)}
-                  style={[
-                    styles.projectChip,
-                    isSelected
-                      ? { backgroundColor: tc.filterBg, borderWidth: 1, borderColor: tc.tint }
-                      : { backgroundColor: tc.cardBg, borderWidth: 1, borderColor: tc.border },
-                  ]}
-                  onPress={() => selectProjectEarly(project.id)}
-                  accessibilityState={{ selected: isSelected }}
-                >
-                  <View style={[styles.projectDot, { backgroundColor: projectColor || tc.secondaryText }]} />
-                  <Text style={[styles.projectChipText, { color: tc.text }]}>{project.title}</Text>
-                </TouchableOpacity>
-              );
-            })}
+            {[projectGroups.active, projectGroups.deferred].map((group, groupIndex) => (
+              <React.Fragment key={groupIndex === 0 ? 'active' : 'deferred'}>
+                {groupIndex === 1 && group.length > 0 ? (
+                  <Text style={[styles.projectFieldLabel, { color: tc.secondaryText, marginBottom: 8 }]} accessibilityRole="header">
+                    {tFallback(t, 'projects.deferredSection', 'Someday / Waiting')}
+                  </Text>
+                ) : null}
+                {group.map(renderProjectChip)}
+              </React.Fragment>
+            ))}
           </View>
         </>
       )}
@@ -235,10 +322,10 @@ export function InboxProjectSection({
             <Text style={[styles.projectFieldLabel, { color: tc.secondaryText }]}>
               {t('process.nextAction')}
             </Text>
-            {/* Enter chains into a fresh action row (desktop parity) and keeps
-                the keyboard up — blurring here collapses the Android keyboard
-                inset and makes the sheet visibly jump (#827 rc.3 feedback).
-                The Create project button is the only way to finish the step. */}
+            {
+
+
+                                                                                }
             <TextInput
               value={nextActionDraft}
               onChangeText={setNextActionDraft}
@@ -304,8 +391,8 @@ export function InboxProjectSection({
       <View style={styles.stepQuestionRow}>
         <Folder size={20} color={tc.text} accessible={false} />
         <Text style={[styles.stepQuestion, styles.stepQuestionInline, { color: tc.text }]}>
-          {/* The "more than one step?" question is its own step now; this
-              section is the answer's field, whichever way it went. */}
+          {
+                                                                      }
           {showProjectField && convertToProject ? t('projects.title') : t('inbox.assignProjectQuestion')}
         </Text>
       </View>

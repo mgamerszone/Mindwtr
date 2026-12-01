@@ -19,6 +19,8 @@ beforeAll(async () => {
                 failSave: () => useTaskStore.setState({ persistenceFailure: { message: 'synthetic failure' } }),
                 sandbox: () => initializeSandboxRuntime(true),
                 transition: acquireWorkspaceTransitionLock,
+                enableLogging: () => useTaskStore.setState({ settings: { ...useTaskStore.getState().settings, diagnostics: { loggingEnabled: true } } }),
+                disableLogging: () => useTaskStore.setState({ settings: { ...useTaskStore.getState().settings, diagnostics: { loggingEnabled: false } } }),
             };
         `, resolveDir: import.meta.dir, loader: 'ts' },
         bundle: true, write: false, format: 'iife', target: 'es2022', logLevel: 'silent',
@@ -34,7 +36,7 @@ const deferred = <T,>() => {
     return { promise, resolve };
 };
 
-const fixture = () => {
+const fixture = (platform: 'ios' | 'android' = 'ios') => {
     const database = new Database(':memory:'); databases.push(database);
     const requests: { url: string; init?: RequestInit }[] = [], writes: string[] = [], lines: string[] = [];
     let wire: typeof fetch = async () => result(requests.length === 1 ? '1.0.0' : '2.0.0');
@@ -44,7 +46,7 @@ const fixture = () => {
     }
     const state: Record<string, any> = {
         AbortController: Controller, URL, TextEncoder, TextDecoder, setTimeout, clearTimeout,
-        __mindwtrHostPlatform: 'ios', console: { info() {}, warn() {}, error() {}, log() {} },
+        __mindwtrHostPlatform: platform, console: { info() {}, warn() {}, error() {}, log() {} },
         fetch: (input: RequestInfo | URL, init?: RequestInit) => {
             requests.push({ url: String(input), init }); return wire(input, init);
         },
@@ -93,6 +95,60 @@ const fixture = () => {
         wire: (fetcher: typeof fetch) => { wire = fetcher; },
         cancelNext: () => { cancelNext = true; }, failLog: () => { failLog = true; }, logText: () => logText };
 };
+
+describe('actual exported native diagnostic bridge', () => {
+    it('persists the CloudKit push arrival with logging off, as RN forces its push delivery line', async () => {
+        const f = fixture(); await f.boot(); f.state.fixture.disableLogging();
+        const message = 'Native iOS CloudKit change notification received';
+        const context = { releaseCheck: 'v1.3.9/ios-cloudkit-push', operation: 'push', outcome: 'received' };
+        expect(await f.poll(f.state.MindwtrHost.logLine(message, JSON.stringify(context)))).toEqual({ ok: true, value: {} });
+        expect(await f.poll(f.state.MindwtrHost.logLine('Unrelated diagnostic', '{}'))).toEqual({ ok: true, value: {} });
+        await f.poll(f.state.MindwtrHost.logShare());
+        const entries = f.logText().trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        expect(entries.filter((entry) => entry.message === message).map((entry) => entry.context)).toEqual([context]);
+        expect(entries.some((entry) => entry.message === 'Unrelated diagnostic')).toBe(false);
+    });
+    it.each(['Native Whisper model store initialized', 'Native Whisper model operation failed'])('persists %s with logging disabled', async (message) => {
+        const f = fixture(); await f.boot(); f.state.fixture.disableLogging();
+        const context = { releaseCheck: 'v1.3.9/ios-whisper-model-download', stage: 'writer', outcome: 'failed', reason: 'writerFile', errno: 13 };
+        expect(await f.poll(f.state.MindwtrHost.logLine(message, JSON.stringify(context)))).toEqual({ ok: true, value: {} });
+        expect(await f.poll(f.state.MindwtrHost.logLine('Unrelated diagnostic', '{}'))).toEqual({ ok: true, value: {} });
+        await f.poll(f.state.MindwtrHost.logShare());
+        const entries = f.logText().trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+        expect(entries.filter((entry) => entry.message === message).map((entry) => entry.context)).toEqual([{ ...context, errno: '13' }]);
+        expect(entries.some((entry) => entry.message === 'Unrelated diagnostic')).toBe(false);
+        expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
+    });
+    it('persists ordinary next-action proof with logging off without forcing unrelated lines', async () => {
+        const f = fixture(); await f.boot(); f.state.fixture.disableLogging();
+        const message = 'Native iOS ordinary project next action confirmed';
+        for (const outcome of ['eligible', 'choose', 'add', 'completeProject']) {
+            const context = { releaseCheck: 'v1.3.9/ios-ordinary-project-next-action', completionSource: 'completion', outcome, scope: 'project' };
+            expect(await f.poll(f.state.MindwtrHost.logLine(message, JSON.stringify(context)))).toEqual({ ok: true, value: {} });
+        }
+        expect(await f.poll(f.state.MindwtrHost.logLine('Unrelated diagnostic', '{}'))).toEqual({ ok: true, value: {} });
+        await f.poll(f.state.MindwtrHost.logShare());
+        const entries = f.logText().trim().split('\n').map((line) => JSON.parse(line));
+        expect(entries.filter((entry) => entry.message === message).map((entry) => entry.context)).toEqual(
+            ['eligible', 'choose', 'add', 'completeProject'].map((outcome) => ({
+                releaseCheck: 'v1.3.9/ios-ordinary-project-next-action', completionSource: 'completion', outcome, scope: 'project',
+            })),
+        );
+        expect(entries.some((entry) => entry.message === 'Unrelated diagnostic')).toBe(false);
+        expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
+    });
+    it.each([['ios', 'native-ios'], ['android', 'native-android']] as const)('keeps the %s caller platform in the exported log', async (platform, scope) => {
+        const f = fixture(platform); await f.boot(); f.state.fixture.enableLogging();
+        const message = platform === 'ios' ? 'Native iOS Inbox filters applied' : 'Native Android queue drain';
+        const context = { releaseCheck: 'v1.3.5/ios-inbox-filters', operation: 'edit', count: 3 };
+        expect(await f.poll(f.state.MindwtrHost.logLine(message, JSON.stringify(context)))).toEqual({ ok: true, value: {} });
+        await f.poll(f.state.MindwtrHost.logShare());
+        const entries = f.logText().trim().split('\n').map((line) => JSON.parse(line)).filter((entry) => entry.message === message);
+        expect(entries).toEqual([{ ts: expect.any(String), level: 'info', scope, message,
+            context: { releaseCheck: context.releaseCheck, operation: 'edit', count: '3' } }]);
+        expect(f.requests).toEqual([]); expect(f.writes).toEqual([]);
+    });
+});
 
 describe('actual exported iOS About update-state bridge', () => {
     const names = ['mindwtr-update-available', 'mindwtr-update-last-check', 'mindwtr-update-latest'];

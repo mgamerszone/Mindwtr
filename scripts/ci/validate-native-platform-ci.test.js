@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,19 +18,22 @@ test("native CI generates clean projects and compiles Android and iOS sources", 
   expect(workflow.match(/- "apps\/android-native\/\*\*"/g)).toHaveLength(2);
   expect(workflow.match(/- "packages\/core\/package\.json"/g)).toHaveLength(2);
   expect(workflow).toContain('android_client: ${{ steps.filter.outputs.android_client }}');
-  expect(workflow).toContain('apps/android-native/*|packages/core/src/*|packages/core/package.json|');
+  expect(workflow).toContain('apps/android-native/*|apps/mobile/modules/sync-file-lock/*|apps/mobile/modules/sync-file-transition-cas/*|packages/core/src/*|packages/core/package.json|');
+
+  expect(workflow).toContain('ndk;27.1.12297006 cmake;3.22.1');
+  expect(workflow).toContain('name: Verify the native app\'s File Sync lock JNI');
   const clientJob = parse(workflow).jobs['android-client'];
   expect(clientJob.if).toContain("needs.changes.outputs.android_client == 'true'");
   expect(clientJob.steps.find((step) => step.name === 'Build Android Compose client')).toMatchObject({
     'working-directory': 'apps/android-native/android',
-    run: './gradlew :app:assembleDebug --no-daemon',
+    run: './gradlew :app:assembleDebug :app:checkVariantIdentity --no-daemon',
   });
   expect(workflow).toContain('apps/mobile/modules/**/ios/**');
   expect(
     workflow.match(/- "apps\/mobile\/modules\/\*\*\/expo-module\.config\.json"/g),
   ).toHaveLength(2);
-  // The maintained iOS sources live outside the gitignored generated ios/
-  // project, so the triggers must name them directly or edits skip CI.
+
+
   expect(workflow.match(/- "apps\/mobile\/ios-app-intents\/\*\*"/g)).toHaveLength(2);
   expect(workflow.match(/- "apps\/mobile\/widgets-ios\/\*\*"/g)).toHaveLength(2);
   expect(workflow.match(/- "scripts\/ci\/setup-ruby\.sh"/g)).toHaveLength(2);
@@ -42,8 +45,8 @@ test("native CI generates clean projects and compiles Android and iOS sources", 
   expect(workflow).toMatch(
     /apps\/mobile\/modules\/\*\/ios\/\*\|apps\/mobile\/modules\/\*\/expo-module\.config\.json\|/,
   );
-  // The generated projects are gitignored; filters on them never match a
-  // committed diff and only feign coverage.
+
+
   expect(workflow).not.toContain("apps/mobile/ios/**");
   expect(workflow).not.toContain("apps/mobile/android/**");
 
@@ -79,6 +82,7 @@ test("native CI generates clean projects and compiles Android and iOS sources", 
   expect(androidJob).toContain("name: Run Android native recovery and system bar tests");
   expect(androidJob).toContain(":attachment-file-installer:testDebugUnitTest");
   expect(androidJob).toContain(":sync-file-lock:testDebugUnitTest");
+  expect(androidJob).toContain(":sync-file-transition-cas:testDebugUnitTest");
   expect(androidJob).toContain(":system-bars:testDebugUnitTest");
 
   expect(workflow).toContain("name: iOS Swift compile");
@@ -109,6 +113,8 @@ test("native CI generates clean projects and compiles Android and iOS sources", 
   expect(iosJob).toContain("name: Validate generated Watch Xcode project");
   expect(iosJob).toContain("name: Typecheck Watch receiver against the iOS SDK");
   expect(iosJob).toContain("apps/mobile/modules/watch-connectivity/ios/MindwtrWatchConnectivityReceiver.swift");
+  expect(iosJob).toContain("apps/mobile/modules/watch-connectivity/ios/MindwtrWatchPendingCommand.swift");
+  expect(iosJob).toContain("apps/mobile/modules/watch-connectivity/ios/MindwtrWatchRetainedAudio.swift");
   expect(workflow).toContain("CODE_SIGNING_ALLOWED=NO");
   expect(iosJob).toContain("name: Run attachment installer Swift recovery tests");
   expect(iosJob).toContain(
@@ -137,6 +143,7 @@ test("native CI uses one Xcode 27 lane and retains Apple validation coverage", (
   const workflowText = readFileSync(".github/workflows/native-platform-ci.yml", "utf8");
   const workflow = parse(workflowText);
   const job = workflow.jobs["ios-native"];
+  expect(job.defaults.run.shell).toBe('python3 "${{ github.workspace }}/scripts/ci/apple_ci_storage.py" run {0}');
   const lanes = Object.fromEntries(
     appleRouting(false, false).matrix.include.map((entry) => [entry.lane, entry]),
   );
@@ -215,7 +222,7 @@ test("native CI uses one Xcode 27 lane and retains Apple validation coverage", (
   expect(upload.uses).toBe(
     "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
   );
-  expect(upload.with.path).toBe("${{ runner.temp }}/ios27-artifacts");
+  expect(upload.with.path).toBe("${{ env.MINDWTR_APPLE_TEMP }}/ios27-artifacts");
 
   for (const script of [
     "scripts/ci/collect-ios27-environment.sh",
@@ -292,6 +299,25 @@ test("iOS 27 smoke accepts only openurl status 60 while requiring delivery proof
   expect(smokeScript).toContain("wait_for_marker '[MindwtrScene] stage=coldDelivery deliveryKind=url count='");
   expect(smokeScript).toContain("wait_for_marker '[MindwtrScene] stage=warmDelivery deliveryKind=url count='");
   expect(smokeScript).toContain("wait_for_marker_count '[MindwtrScene] stage=bridgeReady deliveryKind=none count=' 2");
+});
+
+test("simulator screenshots stage internally before publishing artifacts", () => {
+  const script = readFileSync("scripts/ci/smoke-ios27-simulator.sh", "utf8");
+  const helper = script.match(/^capture_screenshot\(\) \{[\s\S]*?^\}/m)?.[0];
+  expect(helper).toBeDefined();
+  const directory = mkdtempSync(join(tmpdir(), "mindwtr-screenshot-"));
+  try {
+    const output = join(directory, "published.png");
+    const result = spawnSync("bash", ["-euc", `${helper}\nxcrun() { case "$6" in "$RUNNER_TEMP"/mindwtr-screen.*) ;; *) return 91;; esac; printf PNG > "$6"; }\nSIMULATOR_UDID=smoke-sim\ncapture_screenshot "$SCREENSHOT_OUTPUT"\nxcrun() { return 42; }\ncapture_screenshot "$SCREENSHOT_OUTPUT"`], {
+      env: { ...process.env, RUNNER_TEMP: directory, SCREENSHOT_OUTPUT: output },
+      encoding: "utf8",
+    });
+    expect(result.status).toBe(42);
+    expect(readFileSync(output, "utf8")).toBe("PNG");
+    expect(readdirSync(directory)).toEqual(["published.png"]);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("native CI typechecks all maintained widgets before the expensive host build", () => {
@@ -467,7 +493,7 @@ test("desktop Rust pull requests check and test the native library on Windows", 
   expect(windowsJob).toContain("needs: changes");
   expect(windowsJob).toContain("runs-on: windows-latest");
   expect(windowsJob).toContain(
-    "uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable",
+    "uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7",
   );
   expect(windowsJob).toContain("RUSTFLAGS: -C target-feature=-crt-static");
   expect(windowsJob).toContain(
@@ -529,13 +555,16 @@ test("SwiftUI client detection is retained while its CI job is paused for migrat
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
   const job = workflow.jobs["ios-client"];
+  expect(job.defaults.run.shell).toBe('python3 "${{ github.workspace }}/scripts/ci/apple_ci_storage.py" run {0}');
   expect(job.if).toStartWith("false && ");
   expect(job.if).toContain("needs.changes.outputs.ios_client == 'true'");
   expect(job.if).toContain("needs.changes.outputs.macmini != 'true'");
   const validation = job.steps.find((step) => step.run?.includes("bash apps/ios-native/scripts/validate.sh"));
   expect(validation).toBeDefined();
   expect(validation.run).toContain("set -o pipefail");
-  expect(validation.run).toContain('bash apps/ios-native/scripts/validate.sh 2>&1 | tee "$RUNNER_TEMP/ios-swiftui-artifacts/validation.log"');
+  expect(validation.run).toContain('bash apps/ios-native/scripts/validate.sh 2>&1 | tee "$MINDWTR_APPLE_TEMP/ios-swiftui-artifacts/validation.log"');
+  expect(job.steps.find((step) => step.name === "Upload SwiftUI validation evidence").with.path)
+    .toBe("${{ env.MINDWTR_APPLE_TEMP }}/ios-swiftui-artifacts");
   expect(readFileSync("apps/ios-native/scripts/validate.sh", "utf8")).toContain("export TZ=America/New_York");
   expect(workflow.jobs["ios-macmini"].if).toBe("needs.changes.outputs.ios == 'true' && needs.changes.outputs.macmini == 'true'");
   expect(workflow.jobs["ios-native"].if).toBe("needs.changes.outputs.ios == 'true' && needs.changes.outputs.macmini != 'true'");

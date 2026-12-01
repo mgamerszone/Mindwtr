@@ -1,3 +1,4 @@
+import { getProjectAccentColor } from '@mindwtr/core';
 import React from 'react';
 import { Modal, ScrollView, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import {
@@ -13,6 +14,7 @@ import {
 } from '@mindwtr/core';
 import { useThemeColors } from '../../hooks/use-theme-colors';
 import { useLanguage } from '../../contexts/language-context';
+import { useThemePreset } from '../../hooks/use-eink-safe-color';
 import { projectsScreenStyles as styles } from './projects-screen.styles';
 
 export function ProjectToSectionModal({ visible, source, projects, onClose, onSuccess }: {
@@ -23,6 +25,7 @@ export function ProjectToSectionModal({ visible, source, projects, onClose, onSu
     onSuccess: (result: { destinationProjectId: string; receipt: ProjectToSectionReceipt }) => void;
 }) {
     const { t } = useLanguage();
+    const themePreset = useThemePreset();
     const tc = useThemeColors();
     const [destinationId, setDestinationId] = React.useState('');
     const [name, setName] = React.useState('');
@@ -42,7 +45,7 @@ export function ProjectToSectionModal({ visible, source, projects, onClose, onSu
         setRetryOnly(false);
         setError(null);
     }, [visible, source?.id, source?.title]);
-    // Typing the section name re-renders; rebuild the destination list only when its inputs change.
+
     const { _allProjects, _allSections, _allTasks } = useTaskStore.getState();
     const sourceId = source?.id;
     const previewDestination = React.useMemo(() => sourceId
@@ -91,6 +94,7 @@ export function ProjectToSectionModal({ visible, source, projects, onClose, onSu
             <View style={[styles.linkModalCard, { backgroundColor: tc.cardBg, borderColor: tc.border, maxHeight: '85%' }]}>
                 <Text accessibilityRole="header" style={[styles.linkModalTitle, { color: tc.text }]}>{tFallback(t, 'projects.convertToSection', 'Convert to section…')}</Text>
                 <ScrollView keyboardShouldPersistTaps="handled">
+                    {sourceForSummary?.isSequential && <Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertBlocked.destination-section-sequence', 'Choose a destination set to Sequential → Within sections. The new section keeps its task sequence; other sections keep progressing independently.')}</Text>}
                     {!prepared ? <>
                         <Text style={{ color: tc.text, marginBottom: 8 }}>{tFallback(t, 'projects.convertDestination', 'Destination project')}</Text>
                         {destinations.map((project) =>
@@ -110,7 +114,7 @@ export function ProjectToSectionModal({ visible, source, projects, onClose, onSu
                         {prepared && <Text style={{ color: tc.text }}>{formatI18nTemplate(tFallback(t, 'projects.convertNamedSection', 'New section: {{name}}'), { name: prepared.section.title })}</Text>}
                         {sourceForSummary?.supportNotes ? <Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertNotes', 'Project notes become section notes.')}</Text> : null}
                         <Text style={{ color: tc.secondaryText }}>{formatI18nTemplate(tFallback(t, 'projects.convertArea', 'Moved tasks use the destination Area: {{area}}.'), { area: destinationArea?.name ?? tFallback(t, 'projects.noArea', 'No Area') })}</Text>
-                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: destinationArea?.color ?? destination?.color, borderColor: tc.border, borderWidth: 1 }} /><Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertDestinationColor', 'Section follows the destination color.')}</Text></View>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}><View style={{ width: 12, height: 12, borderRadius: 6, backgroundColor: destination ? getProjectAccentColor(destination, new Map(destinationArea ? [[destinationArea.id, destinationArea]] : []), themePreset) : undefined, borderColor: tc.border, borderWidth: 1 }} /><Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertDestinationColor', 'Section follows the destination color.')}</Text></View>
                         <Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertColor', 'The source project color is not carried to the section.')}</Text>
                         <Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertSettings', 'The new section uses the destination project’s settings.')}</Text>
                         <Text style={{ color: tc.secondaryText }}>{tFallback(t, 'projects.convertTrash', 'The source project moves to Trash. Already-deleted tasks stay in Trash.')}</Text>

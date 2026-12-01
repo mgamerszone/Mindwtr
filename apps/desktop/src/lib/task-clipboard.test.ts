@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyTaskTitles } from './task-clipboard';
+import { copyTaskDetails, copyTaskReference, copyTaskTitles } from './task-clipboard';
 
 const mocks = vi.hoisted(() => ({
     info: vi.fn(), warn: vi.fn(), toast: vi.fn(), write: vi.fn(),
@@ -22,13 +22,39 @@ describe('task clipboard diagnostics', () => {
         vi.spyOn(document, 'hasFocus').mockReturnValue(true);
     });
 
+    it('copies task details with exact date precision and checklist completion', async () => {
+        await copyTaskDetails({
+            title: 'Renew certificate', description: 'Check expiry first.\nKeep the backup.',
+            startTime: '2026-11-16', dueDate: '2026-11-20T15:30:00+01:00',
+            checklist: [{ id: 'a', title: 'Back up', isCompleted: true }, { id: 'b', title: 'Renew', isCompleted: false }],
+        }, 'Homeserver', t, { isTrusted: true, detail: 1 });
+        expect(mocks.write).toHaveBeenCalledExactlyOnceWith('Renew certificate\n\nProject: Homeserver\nStart Date: 2026-11-16\nDue Date: 2026-11-20T15:30:00+01:00\n\nCheck expiry first.\nKeep the backup.\n\n[x] Back up\n[ ] Renew');
+        expect(JSON.stringify(mocks.info.mock.calls)).not.toContain('Homeserver');
+    });
+
+    it('preserves description whitespace when copying task details', async () => {
+        const description = '  Keep the Markdown spacing.\n\n    code block  \n';
+        await copyTaskDetails({ title: 'Formatted note', description }, undefined, t);
+        expect(mocks.write).toHaveBeenCalledExactlyOnceWith(`Formatted note\n\n${description}`);
+    });
+
+    it('omits empty detail fields and reports clipboard rejection', async () => {
+        await copyTaskDetails({ title: 'Only title', description: '  ', checklist: [] }, undefined, t);
+        expect(mocks.write).toHaveBeenLastCalledWith('Only title');
+        mocks.write.mockRejectedValueOnce(new DOMException('Private content', 'NotAllowedError'));
+        await copyTaskDetails({ title: 'Private content' }, undefined, t);
+        expect(mocks.toast).toHaveBeenLastCalledWith('Could not copy task', 'error');
+        expect(JSON.stringify(mocks.warn.mock.calls)).not.toContain('Private content');
+    });
+
     it('copies titles and reports the menu outcome without task content', async () => {
         await copyTaskTitles(tasks, t, false, 'menu');
         expect(mocks.write).toHaveBeenCalledExactlyOnceWith('Private task');
         expect(mocks.toast).toHaveBeenCalledExactlyOnceWith('Title copied', 'success');
         expect(mocks.info).toHaveBeenCalledExactlyOnceWith('Task clipboard write completed', {
             scope: 'clipboard',
-            extra: { releaseCheck: 'v1.3.5/task-copy-diagnostics', source: 'menu', outcome: 'copied',
+            extra: { releaseCheck: 'v1.3.7/task-copy-input', source: 'menu', outcome: 'copied',
+                inputTrusted: null, inputKind: 'not-provided',
                 documentFocused: true, activationSupported: true, activationActive: true, clipboardAvailable: true },
         });
         expect(JSON.stringify(mocks.info.mock.calls)).not.toContain('Private');
@@ -39,6 +65,28 @@ describe('task clipboard diagnostics', () => {
         expect(mocks.write).toHaveBeenCalledExactlyOnceWith('Private task\n\nPrivate description\nSecond');
         expect(mocks.toast).toHaveBeenCalledExactlyOnceWith('Task copied to clipboard', 'success');
         expect(mocks.info.mock.calls[0][1].extra.source).toBe('shortcut');
+        expect(mocks.info.mock.calls[0][1].extra).toMatchObject({ inputTrusted: null, inputKind: 'not-provided' });
+    });
+
+    it.each([
+        [true, 1, 'pointer'],
+        [false, 2, 'pointer'],
+        [true, 0, 'keyboard-or-assistive'],
+    ])('reports only bounded menu input metadata (trusted=%s, detail=%s)', async (isTrusted, detail, inputKind) => {
+        const input = { isTrusted, detail, privateEventData: 'Private event text' };
+        await copyTaskTitles(tasks, t, false, 'menu', input);
+        expect(mocks.info.mock.calls[0][1].extra).toMatchObject({ inputTrusted: isTrusted, inputKind });
+        expect(JSON.stringify(mocks.info.mock.calls)).not.toMatch(/Private|detail|privateEventData/);
+    });
+
+    it.each(['link', 'id'] as const)('preserves input diagnostics for task %s failures', async (kind) => {
+        mocks.write.mockRejectedValueOnce(new DOMException('Private error', 'NotAllowedError'));
+        await copyTaskReference('Private ID', kind, t, { isTrusted: true, detail: 0 });
+        expect(mocks.warn.mock.calls[0][1].extra).toMatchObject({
+            source: 'menu', inputTrusted: true, inputKind: 'keyboard-or-assistive', errorKind: 'NotAllowedError',
+        });
+        expect(mocks.toast).toHaveBeenCalledExactlyOnceWith('Could not copy task', 'error');
+        expect(JSON.stringify(mocks.warn.mock.calls)).not.toContain('Private');
     });
 
     it('does nothing for empty input', async () => {
@@ -60,7 +108,8 @@ describe('task clipboard diagnostics', () => {
         expect(mocks.info).not.toHaveBeenCalled();
         expect(mocks.warn).toHaveBeenCalledExactlyOnceWith('Task clipboard write failed', {
             scope: 'clipboard',
-            extra: { releaseCheck: 'v1.3.5/task-copy-diagnostics', source: 'menu', outcome: 'failed',
+            extra: { releaseCheck: 'v1.3.7/task-copy-input', source: 'menu', outcome: 'failed',
+                inputTrusted: null, inputKind: 'not-provided',
                 documentFocused: true, activationSupported: true, activationActive: true, clipboardAvailable: true, errorKind },
         });
         expect(mocks.toast).toHaveBeenCalledExactlyOnceWith('Could not copy task', 'error');

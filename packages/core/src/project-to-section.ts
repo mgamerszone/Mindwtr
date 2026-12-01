@@ -1,7 +1,7 @@
 import type { Project, Section, Task } from './types';
 import type { TaskStore } from './store-types';
 import { ensureDeviceId, createProjectOrderReserver, nextRevision } from './store-helpers';
-import { compareTasksByProjectOrder } from './task-utils';
+import { compareTasksByProjectOrder, getProjectFlowMode } from './task-utils';
 import { projectSectionOrderMax, buildNewSection, sameSectionDeleteJson } from './store-projects/section-actions';
 import { generateUUID } from './uuid';
 import { buildTaskMovePatch } from './task-container-rules';
@@ -14,7 +14,7 @@ export type ProjectToSectionBlockReason =
     | 'source-attachments' | 'source-dates' | 'source-tags' | 'source-focus'
     | 'source-sort' | 'source-view-sections' | 'source-lifecycle'
     | 'same-project' | 'missing-destination' | 'destination-inactive'
-    | 'destination-sequential' | 'invalid-title';
+    | 'destination-sequential' | 'destination-section-sequence' | 'invalid-title';
 
 export type ProjectToSectionPreview = {
     ok: true;
@@ -30,7 +30,7 @@ export type ProjectToSectionPreview = {
 type Blocked = { ok: false; reason: ProjectToSectionBlockReason };
 type RowChange<T> = { before: T; after: T };
 
-/** Frozen confirmation authority and exact retry footprint. No synced receipt field. */
+
 export type PreparedProjectToSection = {
     sourceProjectId: string;
     destinationProjectId: string;
@@ -53,7 +53,7 @@ export type ProjectToSectionReceipt = PreparedProjectToSection;
 export type ProjectToSectionPreparation = Blocked | { ok: true;
     preview: ProjectToSectionPreview; command: PreparedProjectToSection };
 
-/** Preserve array order, including checklist order; compare object member order independently. */
+
 export const sameProjectToSectionValue = sameSectionDeleteJson;
 
 const oneProject = (projects: readonly Project[], id: string): Project | undefined => {
@@ -67,12 +67,11 @@ export const getProjectToSectionEligibility = (state: ConversionState, sourcePro
     if (!source) return { ok: false, reason: 'missing-source' };
     if (source.deletedAt || source.purgedAt || source.status !== 'active')
         return { ok: false, reason: 'source-inactive' };
-    if (source.isSequential) return { ok: false, reason: 'source-sequential' };
     if (state._allSections.some((section) => section.projectId === source.id && !section.deletedAt))
         return { ok: false, reason: 'source-sections' };
     if (source.attachments?.some((attachment) => !attachment.deletedAt))
         return { ok: false, reason: 'source-attachments' };
-    if (source.startDate || source.dueDate || source.reviewAt)
+    if (source.startDate || source.dueDate || source.reviewAt || source.calendarReference)
         return { ok: false, reason: 'source-dates' };
     if (source.tagIds?.length) return { ok: false, reason: 'source-tags' };
     if (source.isFocused) return { ok: false, reason: 'source-focus' };
@@ -80,7 +79,7 @@ export const getProjectToSectionEligibility = (state: ConversionState, sourcePro
         return { ok: false, reason: 'source-sort' };
     if (source.viewSectionIds && Object.values(source.viewSectionIds).some(Boolean))
         return { ok: false, reason: 'source-view-sections' };
-    if (source.archivedAt || source.cancelledAt || source.sequentialScope === 'section')
+    if (source.archivedAt || source.cancelledAt)
         return { ok: false, reason: 'source-lifecycle' };
     if (state._allTasks.some((task) => task.projectId === source.id && !task.deletedAt && !task.purgedAt
         && (task.projectArchivedAt || task.statusBeforeProjectArchive !== undefined
@@ -90,12 +89,18 @@ export const getProjectToSectionEligibility = (state: ConversionState, sourcePro
     return { ok: true };
 };
 
-const destinationBlock = (destination: Project | undefined): Blocked | null => {
+const destinationBlock = (source: Project, destination: Project | undefined): Blocked | null => {
     if (!destination) return { ok: false, reason: 'missing-destination' };
     if (destination.deletedAt || destination.purgedAt || destination.status !== 'active'
         || destination.archivedAt || destination.cancelledAt)
         return { ok: false, reason: 'destination-inactive' };
-    if (destination.isSequential) return { ok: false, reason: 'destination-sequential' };
+
+
+    if (source.isSequential) {
+        if (getProjectFlowMode(destination) !== 'perSection'
+            && (!destination.isSequential || destination.sequentialScope !== 'section'))
+            return { ok: false, reason: 'destination-section-sequence' };
+    } else if (destination.isSequential) return { ok: false, reason: 'destination-sequential' };
     return null;
 };
 
@@ -106,7 +111,7 @@ export const previewProjectToSection = (state: ConversionState, sourceProjectId:
     if (sourceProjectId === destinationProjectId) return { ok: false, reason: 'same-project' };
     const source = oneProject(state._allProjects, sourceProjectId)!;
     const destination = oneProject(state._allProjects, destinationProjectId);
-    const blocked = destinationBlock(destination);
+    const blocked = destinationBlock(source, destination);
     if (blocked) return blocked;
     const tasks = state._allTasks.filter((task) => task.projectId === source.id && !task.deletedAt && !task.purgedAt);
     return { ok: true, sourceTitle: source.title, destinationTitle: destination!.title,
@@ -116,16 +121,12 @@ export const previewProjectToSection = (state: ConversionState, sourceProjectId:
         colorWillBeLost: true };
 };
 
-/**
- * Destination-list form of previewProjectToSection: checks the source and counts its tasks once,
- * so each destination costs one lookup instead of a scan of every project, section, and task.
- * Each call returns what previewProjectToSection(state, sourceProjectId, destinationProjectId) returns.
- */
+
 export const createProjectToSectionPreviewer = (state: ConversionState, sourceProjectId: string):
     ((destinationProjectId: string) => ProjectToSectionPreview | Blocked) => {
     const eligible = getProjectToSectionEligibility(state, sourceProjectId);
     if (!eligible.ok) return () => ({ ...eligible });
-    // null marks a duplicated id, which oneProject treats as missing.
+
     const projects = new Map<string, Project | null>();
     for (const project of state._allProjects) projects.set(project.id, projects.has(project.id) ? null : project);
     const source = projects.get(sourceProjectId)!;
@@ -141,14 +142,14 @@ export const createProjectToSectionPreviewer = (state: ConversionState, sourcePr
     return (destinationProjectId) => {
         if (sourceProjectId === destinationProjectId) return { ok: false, reason: 'same-project' };
         const destination = projects.get(destinationProjectId) ?? undefined;
-        const blocked = destinationBlock(destination);
+        const blocked = destinationBlock(source, destination);
         if (blocked) return blocked;
         return { ok: true, sourceTitle: source.title, destinationTitle: destination!.title,
             defaultTitle: source.title, taskCount, completedCount, archivedCount, colorWillBeLost: true };
     };
 };
 
-/** Deterministic planner; generated identity and clock are supplied by prepare. */
+
 export const planProjectToSection = (state: PreparationState, sourceProjectId: string,
     destinationProjectId: string, title: string, sectionId: string, preparedAt: string,
     deviceIdBefore: string | null, deviceIdToInitialize: string | null): ProjectToSectionPreparation => {
@@ -169,7 +170,8 @@ export const planProjectToSection = (state: PreparationState, sourceProjectId: s
         .sort(compareTasksByProjectOrder);
     const reserveOrder = createProjectOrderReserver(state._allTasks);
     const section = buildNewSection({ id: sectionId, projectId: destination.id, title: sectionTitle,
-        initialProps: { description: source.supportNotes },
+        initialProps: { description: source.supportNotes,
+            ...(getProjectFlowMode(destination) === 'perSection' ? { isSequential: source.isSequential === true } : {}) },
         orderMax: projectSectionOrderMax(state._allSections, destination.id), deviceId, now: preparedAt });
     const assignment = buildTaskMovePatch({ kind: 'project', id: destination.id },
         { projectId: destination.id, sectionId: section.id });
@@ -185,7 +187,7 @@ export const planProjectToSection = (state: PreparationState, sourceProjectId: s
         destination, sourceSections, destinationSections, sourceTasks, destinationTasks,
         section, tasks, deviceIdBefore, deviceIdToInitialize, preparedAt,
     };
-    // A prepared dialog can outlive a store update; never retain mutable store row references.
+
     return { ok: true, preview, command: JSON.parse(JSON.stringify(command)) as PreparedProjectToSection };
 };
 

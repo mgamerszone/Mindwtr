@@ -31,27 +31,18 @@ import type { SyncEncryptionState } from './sync-encryption';
 import type { AppSettings, Project, Task } from './types';
 import { generateUUID } from './uuid';
 
-/**
- * The frozen React Native Settings › Sync screen (sync-settings-parity.fixtures.json,
- * captured by apps/mobile/components/settings/sync-settings-screen.parity.test.tsx),
- * replayed through the native host contract. The replay plays the native screen: it
- * keeps the screen's own state (the form drafts, the encryption fields, which cards
- * are open), reads the view, sends each control's command, and lays the view out in
- * the order React Native draws it. The device answers from the scenario's queues
- * exactly as the React Native harness's stubs do.
- */
 
 const device = vi.hoisted(() => ({
     queues: {} as Record<string, unknown[]>,
     held: [] as (() => void)[],
     holdStarted: null as null | (() => void),
     calls: [] as unknown[][],
-    /** What the host's error log received. */
+
     logged: [] as string[],
     encryption: { state: 'off' as string, unavailable: false, pending: false, incomplete: null as string | null, partly: false },
 }));
 
-/** The next answer for `name`, or `fallback` when the scenario queued none. */
+
 const next = (name: string, fallback: unknown) => {
     const queue = device.queues[name];
     return queue && queue.length > 0 ? queue.shift() : fallback;
@@ -62,7 +53,7 @@ const hold = () => new Promise<void>((resolve) => {
     device.holdStarted?.();
 });
 
-/** The React Native harness's `answer`: a string answers itself, `{ error }` rejects, `{ value }` answers, 'hold' waits. */
+
 const answer = async (name: string, fallback: unknown): Promise<any> => {
     const entry = next(name, fallback);
     if (entry === 'hold') {
@@ -128,8 +119,6 @@ const value = <T,>(result: NativeHostResult<T>): T => {
 };
 const normalize = (entry: unknown): unknown => JSON.parse(JSON.stringify(entry, (_key, item) => (item === undefined ? '<undefined>' : item)));
 
-// ---------------------------------------------------------------------------
-// The store: the fixture's data, with settings writes recorded as the harness records them.
 
 const writes: unknown[][] = [];
 let realUpdateSettings: ((...args: unknown[]) => Promise<unknown>) | null = null;
@@ -164,8 +153,6 @@ async function seed(settings: AppSettings, titled: boolean) {
     writes.length = 0;
 }
 
-// ---------------------------------------------------------------------------
-// The device: RN's key-value store and secret store, and the stubs the harness has.
 
 type DeviceState = {
     os: 'android' | 'ios';
@@ -176,7 +163,7 @@ type DeviceState = {
     secrets: Map<string, string>;
     dropboxTokens: Record<string, unknown> | null;
     log: unknown[][];
-    /** Keys whose writes fail, as a full or broken store does. */
+
     failKeys: Set<string>;
 };
 
@@ -205,7 +192,7 @@ function createDevice(input: Device): { state: DeviceState; host: NativeSyncSett
     device.calls.length = 0;
     device.logged.length = 0;
     const calls = device.calls;
-    /** A transition: 'ok' moves the state to `after`, `{ cleanup }` commits it and defers the cleanup. */
+
     const transition = async (name: string, after: string, onProgress?: (progress: { phase: 'attachments' | 'documents'; completed: number; total: number }) => void): Promise<void> => {
         const entry = next(name, 'ok');
         if (entry === 'hold') {
@@ -278,6 +265,10 @@ function createDevice(input: Device): { state: DeviceState; host: NativeSyncSett
             getIncompleteTransition: async () => device.encryption.incomplete as never,
             isBackendPending: async () => device.encryption.pending,
             transitions: {
+                upgrade: async (passphrase, options) => {
+                    calls.push(['upgradeSyncEncryption', passphrase]);
+                    return transition('upgrade', 'enabled', options.onProgress);
+                },
                 enable: async (passphrase, options) => {
                     calls.push(['enableSyncEncryption', passphrase]);
                     return transition('enable', 'enabled', options.onProgress);
@@ -367,7 +358,7 @@ function createDevice(input: Device): { state: DeviceState; host: NativeSyncSett
         },
         listRecoverySnapshots: async () => [],
     };
-    // React Native offers iCloud only on iOS; the host binds CloudKit there.
+
     Object.defineProperty(host, 'cloudKit', {
         enumerable: true,
         get: () => (state.os === 'ios' ? {
@@ -387,8 +378,6 @@ async function openHost(host: NativeSyncSettingsHost, language = 'en'): Promise<
     return contract;
 }
 
-// ---------------------------------------------------------------------------
-// The native screen.
 
 type Control = { label: string; tinted: boolean; disabled: boolean; busy: boolean; press: () => Promise<unknown> | void };
 type Input = { label: string | null; placeholder: string | null; shown: string; secure: boolean; type: (text: string) => Promise<unknown> | void };
@@ -400,7 +389,7 @@ const dots = (text: string) => '•'.repeat(text.length);
 function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof createDevice>) {
     const log = { toasts: [] as unknown[][], device: 0, writes: 0, calls: 0 };
     let view!: NativeSyncSettings;
-    // Screen state.
+
     let open = { preferences: false, history: false, snapshots: false };
     let forms: { kind: string | null; url: string; username: string; password: string | null; token: string | null; insecure: boolean } = {
         kind: null, url: '', username: '', password: null, token: null, insecure: false,
@@ -415,7 +404,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
 
     const draft = () => (forms.kind === 'webdav' ? { url: forms.url } : forms.kind === 'selfhosted' ? { url: forms.url, token: forms.token } : {});
 
-    /** Re-reads the view and applies React Native's effects on the screen state. */
+
     const refresh = () => {
         const before = view;
         view = value(contract.getSyncSettings({ draft: draft() }));
@@ -424,7 +413,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
         if (!panel || (panel.kind !== 'webdav' && panel.kind !== 'selfhosted')) {
             forms = { kind: panel?.kind ?? null, url: '', username: '', password: null, token: null, insecure: false };
         } else if (forms.kind !== panel.kind || !prior || prior.kind !== panel.kind) {
-            // A form mounts with the stored values.
+
             forms = {
                 kind: panel.kind,
                 url: panel.url.value,
@@ -434,7 +423,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
                 insecure: panel.allowInsecureHttp.value,
             };
         } else {
-            // A form takes a stored value again whenever it changes.
+
             if (panel.url.value !== prior.url.value) forms.url = panel.url.value;
             if (panel.allowInsecureHttp.value !== prior.allowInsecureHttp.value) forms.insecure = panel.allowInsecureHttp.value;
             if (panel.kind === 'webdav' && prior.kind === 'webdav') {
@@ -444,7 +433,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
             if (panel.kind === 'selfhosted' && prior.kind === 'selfhosted' && panel.token.mask !== prior.token.mask) forms.token = null;
         }
         view = value(contract.getSyncSettings({ draft: draft() }));
-        // The card's fields read its own passphrases: a closed flow empties them.
+
         const shownFields = new Set((view.encryption?.rows ?? []).flatMap((row) => (row.kind === 'field' ? [row.field] : [])));
         for (const name of Object.keys(fields)) if (!shownFields.has(name as never)) fields[name] = '';
     };
@@ -453,7 +442,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
     const selfHostedFields = () => ({ url: forms.url, token: forms.token, allowInsecureHttp: forms.insecure });
     const formFields = () => (forms.kind === 'webdav' ? { webdav: webdavFields() } : forms.kind === 'selfhosted' ? { selfHosted: selfHostedFields() } : {});
 
-    /** Sends a command; a held device answer leaves it running, as a tap does on React Native. */
+
     const send = async (command: () => Promise<NativeHostResult<any>>) => {
         let holdStarted!: () => void;
         const held = new Promise<void>((resolve) => { holdStarted = resolve; });
@@ -463,7 +452,7 @@ function syncDriver(contract: Host, scenario: Scenario, dev: ReturnType<typeof c
         void running.finally(() => pending.delete(running));
         await Promise.race([running, held]);
         device.holdStarted = null;
-        // Let a held command's reads settle as React Native's renders would.
+
         for (let index = 0; index < 30; index += 1) await Promise.resolve();
     };
 
@@ -744,12 +733,7 @@ describe('native host contract: Settings › Sync', () => {
     );
 });
 
-// ---------------------------------------------------------------------------
-// Replays after a restart. A restart is a new host over the same store and the same
-// device (RN's key-value store and secret store keep what the first run stored),
-// with Settings › Sync opened again; the request replays with its first UUID.
 
-// Shared by the tests below: a screen over a seeded store and a device, and a restart.
 const WEBDAV_STORED = {
     storage: { [SYNC_BACKEND_KEY]: 'webdav', [WEBDAV_URL_KEY]: 'https://dav.example.com/mindwtr', [WEBDAV_USERNAME_KEY]: 'alice' },
     secrets: { [WEBDAV_PASSWORD_KEY]: 'hunter22' },
@@ -999,7 +983,7 @@ describe('native Settings › Sync unlock-only admission', () => {
         expect(rows(contract)).toEqual(before.map((row) => row.kind === 'action' && row.action.type === 'submit' ? { ...row, enabled: false } : row));
         expect(since(dev, at)).toEqual({ device: [], writes: [], calls: [] });
         expect(device.calls.filter((call) => call[0] === 'provideSyncEncryptionPassphrase')).toEqual([]);
-        // The owned refusal retires the staged text; a retry requires explicit retyping.
+
         value(await act(contract, { type: 'typed', field: 'current', value: 'changed phrase' }, revision));
         value(await act(contract, { type: 'submit', flow: 'unlock' }, revision, generateUUID()));
         expect(device.calls.filter((call) => call[0] === 'provideSyncEncryptionPassphrase')).toEqual([['provideSyncEncryptionPassphrase', 'changed phrase']]);
@@ -1103,7 +1087,7 @@ describe('native Settings › Sync unlock-only admission', () => {
         device.holdStarted = null;
         value(await act(contract, { type: 'typed', field: 'current', value: 'second phrase' }));
         expect(await contract.runSyncEncryptionAction(request)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
-        // Restoring the original field still cannot reuse the UUID with a different revision.
+
         value(await act(contract, { type: 'typed', field: 'current', value: 'first phrase' }));
         expect(await contract.runSyncEncryptionAction({ ...request, revision: 'different-revision' }))
             .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
@@ -1332,12 +1316,34 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
     const type = async (contract: Host, field: string, phrase: string) => value(await act(contract, { type: 'typed', field, value: phrase }));
     const submit = (contract: Host) => rows(contract).find((row) => row.kind === 'action' && row.action.type === 'submit');
 
+    it.each(['enabled', 'remote-encrypted-no-key'] as const)('requires explicit upgrade confirmation and owned revision for %s', async (state) => {
+        const { contract } = await start({ ...selected, encryption: { state } });
+        expect(device.calls.filter((call) => call[0] === 'upgradeSyncEncryption')).toEqual([]);
+        value(await act(contract, { type: 'open', flow: 'upgrade' }));
+        expect(rows(contract)).toContainEqual({ kind: 'text', text: en['settings.syncEncryptionUpgradeWarning'], tone: 'warning' });
+        expect(rows(contract).filter((row) => row.kind === 'field')).toEqual([
+            { kind: 'field', field: 'current', label: en['settings.syncEncryptionCurrentPassphrase'], secure: true, maxLength: 1000, tooLong: en['settings.syncEncryptionPassphraseTooLong'] },
+        ]);
+        expect(submit(contract)).toMatchObject({ enabled: false });
+        await type(contract, 'current', 'synthetic phrase');
+        expect(await act(contract, { type: 'submit', flow: 'upgrade' }))
+            .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        expect(await act(contract, { type: 'submit', flow: 'upgrade' }, 'stale', generateUUID()))
+            .toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
+        expect(device.calls.filter((call) => call[0] === 'upgradeSyncEncryption')).toEqual([]);
+        expect(submit(contract)).toMatchObject({ enabled: false });
+        await type(contract, 'current', 'synthetic phrase');
+        value(await act(contract, { type: 'submit', flow: 'upgrade' }, undefined, generateUUID()));
+        expect(device.calls.filter((call) => call[0] === 'upgradeSyncEncryption')).toEqual([['upgradeSyncEncryption', 'synthetic phrase']]);
+        expect(rows(contract).filter((row) => row.kind === 'field')).toEqual([]);
+    });
+
     it.each([
         { state: 'off', incomplete: null, flows: ['enable'] },
         { state: 'off', incomplete: 'enable', flows: ['enable', 'abandon'] },
         { state: 'off', incomplete: 'disable', flows: ['abandon'] },
         { state: 'off', incomplete: 'change-passphrase', flows: ['abandon'] },
-        { state: 'enabled', incomplete: null, flows: ['change', 'disable'] },
+        { state: 'enabled', incomplete: null, flows: ['change', 'disable', 'upgrade'] },
         { state: 'enabled', incomplete: 'enable', flows: ['abandon'] },
         { state: 'enabled', incomplete: 'disable', flows: ['disable', 'abandon'] },
         { state: 'enabled', incomplete: 'change-passphrase', flows: ['change', 'abandon'] },
@@ -1345,10 +1351,11 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
         { state: 'remote-plaintext', incomplete: 'enable', flows: ['abandon'] },
         { state: 'remote-plaintext', incomplete: 'disable', flows: ['disable', 'abandon'] },
         { state: 'remote-plaintext', incomplete: 'change-passphrase', flows: ['abandon'] },
-        { state: 'remote-encrypted-no-key', incomplete: null, flows: ['unlock'] },
+        { state: 'remote-encrypted-no-key', incomplete: null, flows: ['unlock', 'upgrade'] },
         { state: 'remote-encrypted-no-key', incomplete: 'enable', flows: ['abandon'] },
         { state: 'remote-encrypted-no-key', incomplete: 'disable', flows: ['abandon'] },
         { state: 'remote-encrypted-no-key', incomplete: 'change-passphrase', flows: ['abandon'] },
+        { state: 'enabled', incomplete: 'upgrade', flows: ['upgrade'] },
         { state: 'enabled', incomplete: 'unknown', flows: [] },
     ] as const)('offers matching flows for $state / $incomplete and refuses hidden commands', async ({ state, incomplete, flows }) => {
         const { contract } = await start({ ...selected, encryption: { state, incomplete } });
@@ -1390,7 +1397,7 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
         expect(result.passphrase).toBeNull();
         expect(device.calls.filter((call) => call[0] === 'changeSyncEncryptionPassphrase'))
             .toEqual([['changeSyncEncryptionPassphrase', current, 'private next phrase']]);
-        expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }]);
+        expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }, { type: 'open', flow: 'upgrade' }]);
         expect(JSON.stringify({ view: view(contract), result, stored: storedConfig(dev) })).not.toContain('private next phrase');
     });
 
@@ -1435,7 +1442,7 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
             if (patch.encryption?.unavailable) {
                 device.encryption.unavailable = false;
                 value(await act(contract, { type: 'retry' }));
-                expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }]);
+                expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }, { type: 'open', flow: 'upgrade' }]);
             }
         }
         const staged = await start({ ...selected, storage: { [SYNC_BACKEND_KEY]: 'off' }, encryption: { state: 'enabled' } });
@@ -1455,7 +1462,7 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
         expect(rows(contract)).toContainEqual(expect.objectContaining({ kind: 'text', tone: 'danger', text: en['settings.syncEncryptionErrorMismatch'] }));
         expect(device.calls.filter((call) => call[0] === 'changeSyncEncryptionPassphrase')).toEqual([]);
         expect(submit(contract)).toMatchObject({ enabled: false });
-        // Refilling the other two must leave this retired field missing.
+
         for (const [field, phrase] of Object.entries(phrases)) {
             if (field !== retired) await type(contract, field, phrase);
         }
@@ -1472,7 +1479,7 @@ describe.each(['saved-webdav', 'saved-webdav-or-local'] as const)('native Settin
         value(await act(contract, { type: 'submit', flow: 'change' }, undefined, generateUUID()));
         expect(device.calls.filter((call) => call[0] === 'changeSyncEncryptionPassphrase'))
             .toEqual([['changeSyncEncryptionPassphrase', phrases.current, phrases.next], ['changeSyncEncryptionPassphrase', phrases.current, phrases.next]]);
-        expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }]);
+        expect(actions(contract)).toEqual([{ type: 'open', flow: 'change' }, { type: 'open', flow: 'disable' }, { type: 'open', flow: 'upgrade' }]);
     });
 
     it.each(['change', 'disable'] as const)('refuses a changed actual saved configuration before %s', async (flow) => {
@@ -1656,7 +1663,7 @@ describe('native Settings › Sync selected local-only Enable and Disable', () =
 
     it.each(['', ' ', 'unsupported', 'cloud'])('refuses actual persisted backend %j despite stale local card proof', async (backend) => {
         const { dev, contract } = await start(local);
-        // Capture the new revision by reopening, without changing the test host's stale pending-first-sync report.
+
         dev.state.storage.set(SYNC_BACKEND_KEY, backend);
         value(await contract.openSyncSettings());
         const stored = storedConfig(dev);
@@ -1760,7 +1767,7 @@ describe('native Settings › Sync selected local-only Enable and Disable', () =
         let settled = false;
         const enable = act(contract, { type: 'submit', flow: 'enable' }, revision, generateUUID()).then((result) => { settled = true; return result; });
         try {
-            // An independent configuration read gives the encryption continuation time to reach its pending-write boundary.
+
             await dev.host.storage.multiGet([SYNC_BACKEND_KEY]);
             await dev.host.secrets.get(WEBDAV_PASSWORD_KEY);
             await dev.host.secrets.get(CLOUD_TOKEN_KEY);
@@ -1816,7 +1823,7 @@ describe('native Settings › Sync final selected encryption configuration proof
             let fullReads = 0, once = true;
             dev.host.storage.multiGet = async (keys) => {
                 if (keys.length > 1) fullReads += 1;
-                // The previous guard read just the backend; the corrected guard reads the full configuration here.
+
                 if (once && (keys.length === 1 && keys[0] === SYNC_BACKEND_KEY || keys.length > 1 && fullReads === 2)) {
                     once = false; entered(); await held;
                 }
@@ -2009,7 +2016,7 @@ describe('native Settings › Sync Off durable acknowledgement', () => {
         });
         try {
             await appending;
-            // A full event-loop turn lets an unawaited action incorrectly finish.
+
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(acknowledged).toBe(false);
             expect(getPersistenceStatus()).toMatchObject({ queued: 0, inFlight: false, failed: false });
@@ -2067,7 +2074,7 @@ describe('native Settings › Sync Off durable acknowledgement', () => {
             expect(device.calls.filter((call) => call[0] === 'logInfo')).toEqual([]);
             expect(getPersistenceStatus().queued).toBeGreaterThan(0);
         } finally {
-            // Test teardown only; the fatal action itself never drains or retries.
+
             useTaskStore.setState({ persistenceFailure: null, retryPersistence });
             await flushPendingSave();
         }
@@ -2109,7 +2116,7 @@ describe('native Settings › Sync fatal cleanup boundary', () => {
         expect(value(contract.getSyncSettings()).busy.syncing).toBe(true);
         expect(dev.state.storage.get(SYNC_BACKEND_KEY)).toBe(phase === 'verification' ? undefined : 'webdav');
         expect(dev.state.secrets.get(WEBDAV_PASSWORD_KEY)).toBe(phase === 'verification' ? undefined : 'hunter22');
-        // A fatal action did not produce a completed success receipt for its UUID.
+
         const retry = await (phase === 'sync now' ? contract.syncNow(input) : contract.saveSyncBackend(input)).catch((error: unknown) => error);
         if (phase === 'verification') expect(retry).toBe(fatal);
         else expect(retry).toMatchObject({ ok: false, error: { code: phase === 'first sync' ? 'STALE_REVISION' : 'ACTION_FAILED' } });
@@ -2193,7 +2200,7 @@ describe('native host contract: Settings › Sync commands replayed after a rest
         value(await restarted.syncNow(input));
         expect(storedConfig(dev)).toEqual(stored);
         expect(since(dev, at).writes).toEqual([]);
-        // The folder is proven and unchanged: one normal sync, no activation probe.
+
         expect(since(dev, at).calls.filter((call) => call[0] === 'performMobileSync')).toEqual([
             ['performMobileSync', null, { manual: true, ignorePendingRemoteWriteBackoff: false }],
         ]);
@@ -2295,7 +2302,7 @@ describe('native host contract: Settings › Sync commands replayed after a rest
         const abandon = (await rows()).find((row) => row.kind === 'action' && row.label === t('settings.syncEncryptionAbandon'));
         expect(abandon).toMatchObject({ action: { type: 'open', flow: 'abandon' }, enabled: true });
         expect((await rows()).some((row) => row.kind === 'text' && row.text === t('settings.syncEncryptionErrorTransitionIncomplete'))).toBe(true);
-        // Also in an open flow, right where a retry just failed.
+
         value(await contract.runSyncEncryptionAction({ action: { type: 'open', flow: 'enable' } }));
         expect((await rows()).some((row) => row.kind === 'action' && row.label === t('settings.syncEncryptionAbandon'))).toBe(true);
         value(await contract.runSyncEncryptionAction({ action: { type: 'cancel' } }));
@@ -2471,7 +2478,7 @@ describe('native host contract: Settings › Sync keeps secrets out of its views
         expect(contract.getSyncSettings()).toMatchObject({ ok: false, error: { code: 'ACTION_FAILED' } });
         expect(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'off' })).toMatchObject({ ok: false });
         value(await opening);
-        // No app key: the build offers Dropbox, but choosing it shows no Dropbox panel.
+
         value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'dropbox' }));
         expect(value(contract.getSyncSettings()).panel).toBeNull();
         device.calls.length = 0;
@@ -2481,8 +2488,6 @@ describe('native host contract: Settings › Sync keeps secrets out of its views
     });
 });
 
-// ---------------------------------------------------------------------------
-// Correction pass (review.md findings 1-7).
 
 describe('native host contract: Settings › Sync correction pass', () => {
     const TOKEN = 'abcdefghijklmnopqrstuvwxyz012345';
@@ -2496,7 +2501,7 @@ describe('native host contract: Settings › Sync correction pass', () => {
         expect(storedConfig(dev).storage).toEqual(coerced);
         ({ dev } = await start({ storage: { [SYNC_BACKEND_KEY]: 'cloudkit', [CLOUD_PROVIDER_KEY]: 'cloudkit' } }));
         expect(storedConfig(dev).storage).toEqual(coerced);
-        // The build supports Dropbox; only the host's Dropbox port is missing.
+
         dev = createDevice({ dropboxAppKey: 'app-key', storage: { [SYNC_BACKEND_KEY]: 'cloud', [CLOUD_PROVIDER_KEY]: 'dropbox' } });
         delete (dev.host as { dropbox?: unknown }).dropbox;
         value(await (await openHost(dev.host)).openSyncSettings());
@@ -2599,8 +2604,6 @@ describe('native host contract: Settings › Sync correction pass', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// Correction pass (verification of e43ac25eb, review.md).
 
 describe('native host contract: Settings › Sync verification pass', () => {
     const TOKEN = 'abcdefghijklmnopqrstuvwxyz012345';
@@ -2676,8 +2679,6 @@ describe('native host contract: Settings › Sync verification pass', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// Final pass: the redaction set holds every credential the transport knows.
 
 describe('native host contract: Settings › Sync redaction set', () => {
     it('7: keeps stored and refreshed Dropbox tokens out of a failure toast', async () => {
@@ -2701,9 +2702,6 @@ describe('native host contract: Settings › Sync redaction set', () => {
     });
 });
 
-// ---------------------------------------------------------------------------
-// The native Android pass (S3): the Sync row opens, the screen's commands never reach the
-// journal or durable receipts, and dates follow the device locale as React Native's do.
 
 describe('native host contract: Settings › Sync on the native host (S3)', () => {
     const originalTz = process.env.TZ;
@@ -2766,5 +2764,395 @@ describe('native Settings › Sync recovery snapshot rows (pass D1a)', () => {
         expect(card.rows[2].accessibilityLabel).toBe(t('settings.recoverySnapshotsRestoreNamed').replace('{{snapshotName}}', 'unrecognized.snapshot.json'));
         expect(card.rows[1].accessibilityHint).toBe(t('settings.recoverySnapshotsConfirm').replace('{snapshot}', first));
         expect(card).toMatchObject({ restoreLabel: t('settings.recoverySnapshotsRestore'), loading: t('settings.recoverySnapshotsLoading'), enabled: true });
+    });
+});
+
+describe('native host contract: Settings › Sync activation without some attachment files', () => {
+    const files = [{ id: 'att-1', ownerType: 'task' as const, ownerId: 't1', title: 'scan.pdf', ownerTitle: 'Tax return' }];
+    const prompt = {
+        title: en['settings.syncMissingFilesTitle'],
+        message: en['settings.syncMissingFilesBody'].replace('{files}', '• scan.pdf (Tax return)'),
+        continueLabel: en['settings.syncMissingFilesContinue'],
+        cancelLabel: en['common.cancel'],
+    };
+
+    const refusing = (dev: Awaited<ReturnType<typeof start>>['dev'], again: typeof files = [], probeMs = 0) => {
+        const probes: (readonly string[] | null)[] = [];
+        dev.host.performSync = async (_path, options) => {
+            if (!options?.activationProbe) return { success: true };
+            probes.push(options.acceptMissingAttachmentIds ?? null);
+            if (probeMs) await new Promise((resolve) => setTimeout(resolve, probeMs));
+            const missing = options.acceptMissingAttachmentIds ? again : files;
+            return missing.length
+                ? { success: false, error: 'Candidate attachment proof failed', activationMissingAttachments: missing }
+                : { success: true };
+        };
+        return probes;
+    };
+
+    const answering = <T extends { dev: Awaited<ReturnType<typeof start>>['dev'] }>(started: T): T => {
+        started.dev.host.answersMissingFilesQuestion = true;
+        return started;
+    };
+
+    const asked = async (contract: Awaited<ReturnType<typeof start>>['contract']) => {
+        for (let turn = 0; turn < 200; turn += 1) {
+            const question = value(contract.getSyncSettings()).missingFiles;
+            if (question) return question;
+            await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        throw new Error('The activation never asked');
+    };
+
+    it('asks React Native\'s question while a save waits, and Continue lets the same activation go on with those files', async () => {
+        const { dev, contract } = answering(await start({}));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        const probes = refusing(dev);
+        const saving = contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+        });
+
+        const question = await asked(contract);
+        expect(question).toEqual({ questionId: expect.any(String), ...prompt });
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        value(contract.answerSyncMissingFiles({ questionId: question.questionId, continue: true }));
+        value(await saving);
+
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBe(webdavFields.url);
+        expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+    });
+
+    it('stores nothing on Cancel, and refuses an answer to a question that is not open', async () => {
+        const { dev, contract } = answering(await start({}));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        const probes = refusing(dev);
+        expect(contract.answerSyncMissingFiles({ questionId: 'none', continue: true })).toMatchObject({ ok: false, error: { code: 'ACTION_FAILED' } });
+        const saving = contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+        });
+        const question = await asked(contract);
+
+        value(contract.answerSyncMissingFiles({ questionId: question.questionId, continue: false }));
+        value(await saving);
+
+        expect(probes).toEqual([null]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        expect(contract.answerSyncMissingFiles({ questionId: question.questionId, continue: true })).toMatchObject({ ok: false });
+    });
+
+    it('activates the picked folder on Continue, without asking the picker again', async () => {
+        const uri = 'content://tree/primary%3ASync/document/primary%3ASync%2Fdata.json';
+        const { dev, contract } = answering(await start({ queues: { pick: [{ value: { uri } }] } }));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'file' }));
+        const probes = refusing(dev);
+        const picking = contract.pickSyncFolder({ requestId: generateUUID() });
+
+        value(contract.answerSyncMissingFiles({ questionId: (await asked(contract)).questionId, continue: true }));
+        value(await picking);
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(device.calls.filter((call) => call[0] === 'pickSyncFolder')).toHaveLength(1);
+        expect(dev.state.storage.get(SYNC_BACKEND_KEY)).toBe('file');
+    });
+
+    it('activates the connected Dropbox account on Continue, without signing in again', async () => {
+        const { dev, contract } = answering(await start({ dropboxAppKey: 'app-key' }));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'dropbox' }));
+        const probes = refusing(dev);
+        const connecting = contract.connectDropbox({ requestId: generateUUID() });
+
+        value(contract.answerSyncMissingFiles({ questionId: (await asked(contract)).questionId, continue: true }));
+        value(await connecting);
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(device.calls.filter((call) => call[0] === 'authorizeDropbox')).toHaveLength(1);
+        expect(dev.state.storage.get(SYNC_BACKEND_KEY)).toBe('cloud');
+    });
+
+    it('refuses the location when the accepted activation finds another missing file, and stores nothing', async () => {
+        const { dev, contract } = answering(await start({}));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        const probes = refusing(dev, [{ ...files[0]!, id: 'att-2', title: 'other.pdf' }]);
+        const saving = contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+        });
+
+        value(contract.answerSyncMissingFiles({ questionId: (await asked(contract)).questionId, continue: true }));
+        const result = value(await saving);
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(result.toasts.some((toast) => toast.tone === 'error')).toBe(true);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+    });
+
+    it('answers an open question with Cancel when the screen closes', async () => {
+        const { dev, contract } = answering(await start({}));
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        const probes = refusing(dev);
+        const saving = contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+        });
+        await asked(contract);
+
+        value(contract.closeSyncSettings());
+        await saving;
+
+        expect(probes).toEqual([null]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+    });
+
+    const deferring = async () => {
+        const started = await start({ os: 'ios' });
+        started.dev.host.defersMissingFilesQuestion = true;
+        value(await started.contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        return started;
+    };
+    const saveWebDav = async (contract: Awaited<ReturnType<typeof start>>['contract']) => value(await contract.saveSyncBackend({
+        requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+    }));
+    const continued = () => device.calls.filter((call) => call[0] === 'logInfo'
+        && (call[2] as Record<string, string>).releaseCheck === 'v1.3.9/ios-sync-missing-files-continue').map((call) => call[2]);
+
+    it('returns the save with React Native\'s question open on a deferring host, and Continue activates with exactly those files', async () => {
+        const { dev, contract } = await deferring();
+        const probes = refusing(dev);
+
+        const first = await saveWebDav(contract);
+        const question = value(contract.getSyncSettings()).missingFiles;
+
+        expect(first.toasts).toEqual([]);
+        expect(probes).toEqual([null]);
+        expect(question).toEqual({ questionId: expect.any(String), ...prompt });
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        expect(contract.answerSyncMissingFiles({ questionId: question!.questionId, continue: true })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+
+        value(await contract.continueSyncWithoutFiles({ requestId: generateUUID(), questionId: question!.questionId }));
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBe(webdavFields.url);
+        expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+        expect(continued()).toEqual([{ releaseCheck: 'v1.3.9/ios-sync-missing-files-continue', count: '1', outcome: 'activated' }]);
+    });
+
+    it('warns about an insecure HTTP server once, on the save, and not again on Continue', async () => {
+        const { dev, contract } = await deferring();
+        const probes = refusing(dev);
+        const insecure = (toasts: { title: string }[]) => toasts.filter((toast) => toast.title === en['settings.syncMobile.insecureHttpEnabled']);
+        const first = value(await contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision,
+            webdav: { ...webdavFields, url: 'http://dav.example.com/mindwtr', password: 'pw', allowInsecureHttp: true },
+        }));
+        const question = value(contract.getSyncSettings()).missingFiles!;
+
+        const continued = value(await contract.continueSyncWithoutFiles({ requestId: generateUUID(), questionId: question.questionId }));
+
+        expect(insecure(first.toasts)).toHaveLength(1);
+        expect(insecure(continued.toasts)).toEqual([]);
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBe('http://dav.example.com/mindwtr');
+    });
+
+    it('keeps the old configuration on Cancel, and refuses to continue a question that is not open', async () => {
+        const { dev, contract } = await deferring();
+        const probes = refusing(dev);
+        await saveWebDav(contract);
+        const question = value(contract.getSyncSettings()).missingFiles!;
+
+        value(contract.answerSyncMissingFiles({ questionId: question.questionId, continue: false }));
+
+        expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+        expect(await contract.continueSyncWithoutFiles({ requestId: generateUUID(), questionId: question.questionId }))
+            .toMatchObject({ ok: false, error: { code: 'ACTION_FAILED' } });
+        expect(probes).toEqual([null]);
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        expect(continued()).toEqual([]);
+    });
+
+    it('refuses the accepted list when the location now misses another file, and asks again with the new list', async () => {
+        const { dev, contract } = await deferring();
+        const other = { ...files[0]!, id: 'att-2', title: 'other.pdf' };
+        const probes = refusing(dev, [files[0]!, other]);
+        await saveWebDav(contract);
+        const question = value(contract.getSyncSettings()).missingFiles!;
+
+        value(await contract.continueSyncWithoutFiles({ requestId: generateUUID(), questionId: question.questionId }));
+        const again = value(contract.getSyncSettings()).missingFiles;
+
+        expect(probes).toEqual([null, ['att-1']]);
+        expect(again?.questionId).not.toBe(question.questionId);
+        expect(again?.message).toBe(en['settings.syncMissingFilesBody'].replace('{files}', '• scan.pdf (Tax return)\n• other.pdf (Tax return)'));
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        expect(continued()).toEqual([{ releaseCheck: 'v1.3.9/ios-sync-missing-files-continue', count: '1', outcome: 'asked-again' }]);
+    });
+
+    it('drops an open question when another Sync action starts, so Continue cannot activate a different choice', async () => {
+        const { dev, contract } = await deferring();
+        refusing(dev);
+        await saveWebDav(contract);
+        const question = value(contract.getSyncSettings()).missingFiles!;
+
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'selfhosted' }));
+
+        expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+        expect(await contract.continueSyncWithoutFiles({ requestId: generateUUID(), questionId: question.questionId }))
+            .toMatchObject({ ok: false, error: { code: 'ACTION_FAILED' } });
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+    });
+
+    it('answers at once with React Native\'s error toast on a host that neither waits for nor defers the question', async () => {
+        const { dev, contract } = await start({ os: 'ios' });
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+        const probes = refusing(dev);
+
+        const result = value(await contract.saveSyncBackend({
+            requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+        }));
+
+        expect(probes).toEqual([null]);
+        expect(result.toasts.some((toast) => toast.tone === 'error')).toBe(true);
+        expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+        expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+    });
+
+    it('answers Cancel itself before the host stops waiting on the command, so no dead question is left', async () => {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+        try {
+            const { dev, contract } = answering(await start({}));
+            value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'webdav' }));
+
+            const probes = refusing(dev, [], 10 * 60 * 1000);
+            const saving = contract.saveSyncBackend({
+                requestId: generateUUID(), revision: value(contract.getSyncSettings()).configRevision, webdav: { ...webdavFields, password: 'pw' },
+            });
+            await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+            for (let turn = 0; turn < 200 && !value(contract.getSyncSettings()).missingFiles; turn += 1) await vi.advanceTimersByTimeAsync(0);
+            expect(value(contract.getSyncSettings()).missingFiles).not.toBeNull();
+
+
+            await vi.advanceTimersByTimeAsync(19 * 60 * 1000);
+            value(await saving);
+
+            expect(value(contract.getSyncSettings()).missingFiles).toBeNull();
+            expect(probes).toEqual([null]);
+            expect(dev.state.storage.get(WEBDAV_URL_KEY)).toBeUndefined();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+});
+
+
+describe('selected directory revision admission', () => {
+    it('a cancelled picker writes nothing and its revision is part of the request receipt', async () => {
+        const { dev, contract } = await start({ os: 'ios' });
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'file' }));
+        const revision = value(contract.getSyncSettings()).configRevision;
+        const requestId = generateUUID(), at = mark(dev);
+        value(await contract.pickSyncFolder({ requestId, revision }));
+        expect(since(dev, at)).toEqual({ device: [], writes: [], calls: [['pickSyncFolder']] });
+        expect(await contract.pickSyncFolder({ requestId, revision: revision + '-other' })).toMatchObject({ ok: false });
+        expect(since(dev, at).calls).toEqual([['pickSyncFolder']]);
+    });
+    it('stale File picker and manual sync refuse before picker/service and invalid revisions refuse validation', async () => {
+        const { dev, contract } = await start({ os: 'ios', storage: { [SYNC_BACKEND_KEY]: 'file', [SYNC_PATH_KEY]: 'file:///original/data.json' } });
+        const revision = value(contract.getSyncSettings()).configRevision;
+        dev.state.storage.set(SYNC_PATH_KEY, 'file:///changed/data.json');
+        const at = mark(dev);
+        for (const action of ['pickSyncFolder', 'syncNow'] as const) {
+            expect(await contract[action]({ requestId: generateUUID(), revision })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
+            expect(await contract[action]({ requestId: generateUUID(), revision: '' })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        }
+        expect(since(dev, at)).toEqual({ device: [], writes: [], calls: [] });
+    });
+    it('saved File metadata and Off do not call the picker or sync service', async () => {
+        const { dev, contract } = await start({ os: 'ios', storage: { [SYNC_BACKEND_KEY]: 'file', [SYNC_PATH_KEY]: 'file:///saved/data.json' } });
+        const at = mark(dev);
+        expect(value(contract.getSyncSettings()).panel?.kind).toBe('file');
+        value(await contract.selectSyncBackend({ requestId: generateUUID(), option: 'off' }));
+        expect(dev.state.storage.get(SYNC_BACKEND_KEY)).toBe('off');
+        value(await contract.closeSyncSettings());
+        expect(since(dev, at).calls.filter(([name]) => name === 'pickSyncFolder' || name === 'performMobileSync')).toEqual([]);
+    });
+});
+
+
+describe('private native sync settings retirement observation', () => {
+    const observed = (host: NativeSyncSettingsHost) => {
+        let read = (): { pending: boolean; uncertain: boolean } => { throw new Error('Observer was not registered'); };
+        const methods = createSyncSettingsMethods({
+            readiness: () => ({ ok: true, value: null }), save: async () => ({ ok: true, value: null }),
+            t: () => (key) => en[key as keyof typeof en] ?? key,
+            language: () => 'en', systemLocale: () => 'en-US', dataRevision: () => 'retirement-fixture',
+            requestIdPattern: /^[0-9a-f-]{36}$/,
+            host: () => host, registerRetirementStatus: (status) => { read = status; },
+        });
+        return { methods, read: () => read() };
+    };
+
+    it('observes a healthy original screen without reads, writes, cancellation or a generic command', async () => {
+        const { dev } = await start({ ...WEBDAV_STORED, os: 'ios' });
+        const owner = observed(dev.host);
+        expect(owner.read()).toEqual({ pending: false, uncertain: false });
+        value(await owner.methods.openSyncSettings());
+        const before = mark(dev), configuration = storedConfig(dev);
+        expect(owner.read()).toEqual({ pending: false, uncertain: false });
+        expect(Object.keys(owner.methods)).not.toContain('retirementStatus');
+        expect(since(dev, before)).toEqual({ device: [], writes: [], calls: [] });
+        value(owner.methods.closeSyncSettings());
+        expect(owner.read()).toEqual({ pending: false, uncertain: false });
+        expect(storedConfig(dev)).toEqual(configuration);
+    });
+
+    it('retains the actual opening read after close and releases only after it settles', async () => {
+        const { dev } = await start({ ...WEBDAV_STORED, os: 'ios' });
+        const original = dev.host.secrets.get;
+        let entered!: () => void, release!: () => void;
+        const reached = new Promise<void>((resolve) => { entered = resolve; });
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        let once = true;
+        dev.host.secrets.get = async (name) => { if (once) { once = false; entered(); await held; } return original(name); };
+        const owner = observed(dev.host), opening = owner.methods.openSyncSettings();
+        await reached;
+        try {
+            expect(owner.read().pending).toBe(true);
+            owner.methods.closeSyncSettings();
+            expect(owner.read().pending).toBe(true);
+        } finally { release(); await opening; }
+        expect(owner.read()).toEqual({ pending: false, uncertain: false });
+    });
+
+    it('keeps a failed original revision read uncertain across close and a healthy new screen', async () => {
+        const { dev } = await start({ ...WEBDAV_STORED, os: 'ios' });
+        const original = dev.host.secrets.get;
+        dev.host.secrets.get = async () => { throw new Error('Synthetic unavailable original secret read'); };
+        const owner = observed(dev.host);
+        value(await owner.methods.openSyncSettings());
+        expect(owner.read().uncertain).toBe(true);
+        owner.methods.closeSyncSettings();
+        dev.host.secrets.get = original;
+        value(await owner.methods.openSyncSettings());
+        expect(owner.read().uncertain).toBe(true);
+        owner.methods.closeSyncSettings();
+        expect(owner.read().uncertain).toBe(true);
+    });
+
+    it('keeps an actual closed configuration action pending through its final revision read', async () => {
+        const { dev } = await start({ ...WEBDAV_STORED, os: 'ios' });
+        const owner = observed(dev.host); value(await owner.methods.openSyncSettings());
+        const original = dev.host.secrets.get;
+        let entered!: () => void, release!: () => void;
+        const reached = new Promise<void>((resolve) => { entered = resolve; });
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        let once = true;
+        dev.host.secrets.get = async (name) => { if (once) { once = false; entered(); await held; } return original(name); };
+        const action = owner.methods.selectSyncBackend({ requestId: generateUUID(), option: 'off' });
+        await reached;
+        try {
+            owner.methods.closeSyncSettings();
+            expect(owner.read().pending).toBe(true);
+        } finally { release(); await action; }
+        expect(owner.read().pending).toBe(false);
     });
 });

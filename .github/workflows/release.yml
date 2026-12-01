@@ -102,8 +102,8 @@ env:
   REQUIRE_STABLE_RELEASE_TAG: "1"
 
 jobs:
-  # Stable releases validate the immutable tag, every committed version manifest,
-  # and the CloudKit Production ledger before any platform build can start.
+
+
   validate:
     runs-on: ubuntu-latest
     name: Validate Stable Release
@@ -118,7 +118,7 @@ jobs:
       rollout_percentage: ${{ steps.rollout.outputs.percentage }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
@@ -126,8 +126,8 @@ jobs:
       - name: Validate store rollout policy
         id: rollout
         env:
-          # Tag pushes stage by default. Set the repository variable before an
-          # emergency tag only when immediate distribution is intended.
+
+
           ROLLOUT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.rollout_mode || vars.RELEASE_ROLLOUT_MODE || 'staged' }}
           ROLLOUT_PERCENTAGE: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.rollout_percentage) || '5' }}
         run: |
@@ -162,6 +162,16 @@ jobs:
           TAG="${{ steps.version.outputs.tag }}"
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Expected stable tag like v1.1.5, got: $TAG" >&2
+            exit 1
+          fi
+
+      - name: Refuse a React Native stable release at 1.4.0 or higher
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$(bash scripts/ci/rn-release-allowed.sh "$VERSION")" != true ]; then
+            echo "Stable ${VERSION} would ship the React Native apps, but 1.4.0 and later ship native apps only. Wire the native stable release path before tagging ${VERSION}." >&2
             exit 1
           fi
 
@@ -241,7 +251,7 @@ jobs:
           echo "Verified committed FOSS release version $COMMITTED."
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version-file: ".bun-version"
 
@@ -262,13 +272,7 @@ jobs:
           fi
           echo "Verified $TAG points at $HEAD_SHA."
 
-  # Google Play refuses a staged production publication, and Microsoft refuses a
-  # new submission, while the previous rollout is still open. Both refusals used
-  # to arrive after an hour of builds, so read that state first. Read-only.
-  # Only a run that reaches a store is checked: a recovery dispatch that rebuilds
-  # package channels must not be refused by its own tag's open rollout. The Play
-  # publish is gated by run_android (android-foss never reaches Play) and the
-  # Microsoft submission by run_windows and run_msstore.
+
   rollout-preflight:
     needs: validate
     if: ${{ always() && needs.validate.result == 'success' && needs.validate.outputs.rollout_mode == 'staged' && github.repository == 'dongdongbh/Mindwtr' && (github.event_name != 'workflow_dispatch' || inputs.run_android || (inputs.run_windows && inputs.run_msstore)) }}
@@ -282,18 +286,18 @@ jobs:
       contents: read
     steps:
       - name: Checkout code
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: 22
 
       - name: Authenticate Google Play API
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_android }}
         id: play_auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           credentials_json: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
           token_format: access_token
@@ -373,7 +377,7 @@ jobs:
     uses: ./.github/workflows/release-windows.yml
     permissions:
       contents: read
-      # SignPath signing reads the unsigned-binaries artifact (#965).
+
       actions: read
     with:
       tag: ${{ needs.validate.outputs.tag }}
@@ -400,14 +404,14 @@ jobs:
       remote_max_version_code: ${{ steps.version_code.outputs.remote_max_code }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
       - name: Authenticate Google Play API
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_android }}
         id: play_auth
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
         with:
           credentials_json: ${{ secrets.ANDROID_SERVICE_ACCOUNT_JSON }}
           token_format: access_token
@@ -416,55 +420,24 @@ jobs:
       - name: Resolve Android versionCode
         id: version_code
         env:
-          ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
+          GOOGLE_PLAY_ACCESS_TOKEN: ${{ steps.play_auth.outputs.access_token }}
           USE_PLAY_TRACKS: ${{ github.event_name != 'workflow_dispatch' || inputs.run_android }}
+          ANDROID_CLIENT: rn
+          ALLOW_UNTRACKED_VERSION_CODE: "0"
         run: |
           set -euo pipefail
-          PACKAGE="tech.dongdongbh.mindwtr"
-          LOCAL_CODE=$(jq -r '.expo.android.versionCode' apps/mobile/app.json)
-          if [ -z "$LOCAL_CODE" ] || [ "$LOCAL_CODE" = "null" ]; then
-            echo "Missing expo.android.versionCode in apps/mobile/app.json" >&2
-            exit 1
-          fi
-          MAX_CODE=0
           if [ "$USE_PLAY_TRACKS" = "true" ]; then
-            if [ -z "${ACCESS_TOKEN:-}" ]; then
+            if [ -z "${GOOGLE_PLAY_ACCESS_TOKEN:-}" ]; then
               echo "Missing Google Play access token for Android versionCode preflight" >&2
               exit 1
             fi
-            EDIT_ID=$(curl -sS -X POST \
-              -H "Authorization: Bearer $ACCESS_TOKEN" \
-              -H "Content-Type: application/json" \
-              "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$PACKAGE/edits" \
-              -d '{}' | jq -r '.id')
-            if [ -z "$EDIT_ID" ] || [ "$EDIT_ID" = "null" ]; then
-              echo "Failed to create Google Play edit" >&2
-              exit 1
-            fi
-            TRACKS_FILE=$(mktemp)
-            TRACKS_CODE=$(curl -sS -o "$TRACKS_FILE" -w "%{http_code}" \
-              -H "Authorization: Bearer $ACCESS_TOKEN" \
-              "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$PACKAGE/edits/$EDIT_ID/tracks")
-            TRACKS_JSON=$(cat "$TRACKS_FILE")
-            if [ "$TRACKS_CODE" != "200" ]; then
-              echo "Failed to fetch Google Play tracks (HTTP $TRACKS_CODE): $TRACKS_JSON" >&2
-              exit 1
-            fi
-            if echo "$TRACKS_JSON" | jq -e '.error' >/dev/null; then
-              echo "Failed to fetch Google Play tracks: $TRACKS_JSON" >&2
-              exit 1
-            fi
-            MAX_CODE=$(echo "$TRACKS_JSON" | jq -r '[(.tracks // [])[]? | (.releases // [])[]? | (.versionCodes // [])[]? | tonumber] | max // 0')
-            if [ -z "$MAX_CODE" ] || [ "$MAX_CODE" = "null" ]; then
-              MAX_CODE=0
-            fi
-            curl -sS -X DELETE \
-              -H "Authorization: Bearer $ACCESS_TOKEN" \
-              "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/$PACKAGE/edits/$EDIT_ID" >/dev/null
+            PLAY_RELEASES_FILE="$(mktemp)"
+            python3 scripts/ci/google-play-edit.py max-version-code \
+              --package tech.dongdongbh.mindwtr \
+              --result "$PLAY_RELEASES_FILE"
+            export PLAY_RELEASES_FILE
           fi
-          REMOTE_MAX_VERSION_CODE="$MAX_CODE" \
-            ALLOW_UNTRACKED_VERSION_CODE=0 \
-            node scripts/ci/android-version-code-policy.js
+          node scripts/ci/android-version-code-policy.js
 
   android:
     needs: [validate, rollout-preflight, android-version-code]
@@ -475,8 +448,8 @@ jobs:
     uses: ./.github/workflows/release-android.yml
     with:
       tag: ${{ needs.validate.outputs.tag }}
-      # Tagged stable requests expand inside the shared workflow to production,
-      # beta, and internal while retaining one standard AAB and versionCode.
+
+
       play_track: production
       rollout_mode: ${{ needs.validate.outputs.rollout_mode }}
       rollout_percentage: ${{ fromJSON(needs.validate.outputs.rollout_percentage) }}
@@ -524,8 +497,8 @@ jobs:
   release:
     if: ${{ github.event_name != 'workflow_dispatch' || (inputs.run_linux && inputs.run_macos && inputs.run_windows && inputs.run_android && inputs.run_android_foss) }}
     needs: [validate, linux, macos, windows, android, android-foss]
-    # Pinned on purpose: this job builds or packages with tools from the runner image,
-    # and `ubuntu-latest` moves to Ubuntu 26 on 2026-10-19. Bump CI first, then this.
+
+
     runs-on: ubuntu-24.04
     name: Create Release
     timeout-minutes: 60
@@ -535,12 +508,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
       - name: Import Mindwtr release signing key
-        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd # v7.0.0
+        uses: crazy-max/ghaction-import-gpg@2dc316deee8e90f13e1a351ab510b4d5bc0c82cd
         with:
           gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
           passphrase: ${{ secrets.GPG_PASSPHRASE }}
@@ -590,7 +563,7 @@ jobs:
           fi
           echo "Release asset count: ${count}"
 
-          # Ensure all artifacts are non-empty and compute checksums.
+
           while IFS= read -r -d '' file; do
             if [ ! -s "$file" ]; then
               echo "Artifact has zero size: $file" >&2
@@ -669,6 +642,17 @@ jobs:
             fi
           fi
 
+  notify-confirmations:
+    needs: [validate, release]
+    if: ${{ always() && github.repository == 'dongdongbh/Mindwtr' && needs.validate.result == 'success' && needs.release.result == 'success' && !contains(needs.validate.outputs.tag, '-') }}
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/notify-release-confirmations.yml
+    with:
+      release_tag: ${{ needs.validate.outputs.tag }}
+      dry_run: false
+
   update-packages:
     needs: [validate, release]
     runs-on: ubuntu-latest
@@ -679,12 +663,12 @@ jobs:
     if: ${{ always() && needs.validate.result == 'success' && !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && ((startsWith(github.ref, 'refs/tags/') && github.event_name == 'push' && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.run_update_packages && (needs.release.result == 'success' || needs.release.result == 'skipped'))) }}
     steps:
       - name: Checkout release repo
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           path: source
 
       - name: Checkout packages repo
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: dongdongbh/homebrew-mindwtr
           token: ${{ secrets.PACKAGES_REPO_TOKEN }}
@@ -762,7 +746,7 @@ jobs:
 
       - name: Checkout winget-pkgs fork
         if: steps.winget_check.outputs.exists == 'true'
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
           repository: dongdongbh/winget-pkgs
           token: ${{ secrets.PACKAGES_REPO_TOKEN }}
@@ -951,8 +935,7 @@ jobs:
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
-  # Stable releases update both AUR beta identities so current and transitional
-  # users pick stable back up after a test cycle without switching packages.
+
   update-aur-beta-bin:
     needs: [validate, release]
     if: ${{ always() && needs.validate.result == 'success' && !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && ((startsWith(github.ref, 'refs/tags/') && github.event_name == 'push' && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.run_update_aur && (needs.release.result == 'success' || needs.release.result == 'skipped'))) }}
@@ -962,10 +945,7 @@ jobs:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     secrets: inherit
 
-  # Stable releases also land in the beta repos (matching the Flathub beta
-  # branch behavior) so beta-repo users pick stable back up after a test
-  # cycle. Runs after the stable repo publish: both jobs push to gh-pages and
-  # would race otherwise.
+
   update-linux-repos-beta:
     needs: [validate, release, update-linux-repos]
     if: ${{ always() && needs.validate.result == 'success' && needs.update-linux-repos.result == 'success' && !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') }}
@@ -987,7 +967,7 @@ jobs:
     if: ${{ always() && needs.validate.result == 'success' && !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && ((startsWith(github.ref, 'refs/tags/') && github.event_name == 'push' && needs.release.result == 'success' && !contains(github.ref, '-')) || (github.event_name == 'workflow_dispatch' && inputs.run_publish_chocolatey && (needs.release.result == 'success' || needs.release.result == 'skipped'))) && vars.CHOCOLATEY_PUBLISH_ENABLED == 'true' }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
 
       - name: Resolve release tag/version
         id: version
@@ -1103,8 +1083,8 @@ jobs:
 
   update-aur:
     needs: [validate, release]
-    # Pinned on purpose: this job builds or packages with tools from the runner image,
-    # and `ubuntu-latest` moves to Ubuntu 26 on 2026-10-19. Bump CI first, then this.
+
+
     runs-on: ubuntu-24.04
     name: Update AUR (mindwtr-bin)
     timeout-minutes: 30
@@ -1113,7 +1093,7 @@ jobs:
     if: ${{ always() && needs.validate.result == 'success' && !contains(github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name, '-') && ((startsWith(github.ref, 'refs/tags/') && github.event_name == 'push' && needs.release.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.run_update_aur && (needs.release.result == 'success' || needs.release.result == 'skipped'))) }}
     steps:
       - name: Checkout repo
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
 
       - name: Resolve release version
         id: version

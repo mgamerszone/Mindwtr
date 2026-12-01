@@ -2,6 +2,8 @@ import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-li
 import { describe, expect, it, vi } from 'vitest';
 import {
     SyncCryptoAuthError,
+    SyncCryptoUnsupportedError,
+    SyncEncryptionRemoteConflictError,
     SyncEncryptionBackendIncompatibleError,
     SyncEncryptionRemoteVersionUnavailableError,
     SyncEncryptionTerminalError,
@@ -24,6 +26,8 @@ const t = getEnglishSettingsLabels();
 const controller = (overrides: Partial<SyncEncryptionController> = {}): SyncEncryptionController => ({
     state: 'off',
     stateUnavailable: false,
+    incompleteTransitionKind: null,
+    partlyEncrypted: false,
     supported: true,
     pendingFirstSync: false,
     busy: false,
@@ -35,6 +39,7 @@ const controller = (overrides: Partial<SyncEncryptionController> = {}): SyncEncr
     retryState: vi.fn(async () => undefined),
     generatePassphrase: vi.fn(() => 'gerbil unpaved trombone cameo hazily wrongdoer'),
     enable: vi.fn(async () => true),
+    upgrade: vi.fn(async () => true),
     disable: vi.fn(async () => true),
     changePassphrase: vi.fn(async () => true),
     unlock: vi.fn(async () => true),
@@ -42,8 +47,7 @@ const controller = (overrides: Partial<SyncEncryptionController> = {}): SyncEncr
     ...overrides,
 });
 
-// The submit control repeats the button label of the action that opened the form,
-// so the trailing match is always the one inside the form.
+
 const lastButton = (name: string): HTMLElement => {
     const matches = screen.getAllByRole('button', { name });
     return matches[matches.length - 1];
@@ -67,6 +71,27 @@ describe('encryption-capable backends', () => {
 });
 
 describe('SyncEncryptionSection', () => {
+    it.each([
+        ['upgrade', true], ['enable', false], ['disable', false], ['change-passphrase', false],
+    ] as const)('offers upgrade only for a matching interrupted transition: %s', (incompleteTransitionKind, available) => {
+        render(<SyncEncryptionSection t={t} encryption={controller({ state: 'enabled', incompleteTransitionKind })} />);
+        expect(screen.queryByRole('button', { name: t.syncEncryptionUpgrade }) !== null).toBe(available);
+    });
+
+    it.each(['enabled', 'remote-encrypted-no-key'] as const)('confirms upgrade explicitly with compatibility warnings and a passphrase for %s', async (state) => {
+        const encryption = controller({ state });
+        render(<SyncEncryptionSection t={t} encryption={encryption} />);
+        expect(encryption.upgrade).not.toHaveBeenCalled();
+        fireEvent.click(screen.getByRole('button', { name: t.syncEncryptionUpgrade }));
+        expect(screen.getByText(t.syncEncryptionUpgradeWarning)).toBeTruthy();
+        expect(lastButton(t.syncEncryptionUpgrade)).toBeDisabled();
+        type(t.syncEncryptionCurrentPassphrase, 'synthetic phrase');
+        fireEvent.click(lastButton(t.syncEncryptionUpgrade));
+        await waitFor(() => expect(encryption.upgrade).toHaveBeenCalledWith('synthetic phrase'));
+        expect(screen.queryByLabelText(t.syncEncryptionCurrentPassphrase)).toBeNull();
+    });
+
+
     it('renders nothing for a backend that cannot be encrypted', () => {
         const { container } = render(
             <SyncEncryptionSection t={t} encryption={controller({ supported: false, state: null })} />,
@@ -254,7 +279,7 @@ describe('SyncEncryptionSection', () => {
             />,
         );
         expect(screen.getByText(t.syncEncryptionErrorWrongPassphrase)).toBeTruthy();
-        // The field is still there to try again, and nothing suggests broken data.
+
         expect(screen.getByLabelText(t.syncEncryptionPassphrase)).toBeTruthy();
     });
 
@@ -275,7 +300,7 @@ describe('SyncEncryptionSection', () => {
         render(<SyncEncryptionSection t={t} encryption={encryption} />);
 
         expect(screen.getByText(t.syncEncryptionRemotePlaintextDesc)).toBeTruthy();
-        // Rotating a passphrase against a location that no longer holds ciphertext is not a remedy.
+
         expect(screen.queryByRole('button', { name: t.syncEncryptionChange })).toBeNull();
 
         fireEvent.click(screen.getByRole('button', { name: t.syncEncryptionDisable }));
@@ -323,9 +348,52 @@ describe('useSyncEncryptionSettings cleanup outcome', () => {
     });
 });
 
+describe('useSyncEncryptionSettings unfinished change', () => {
+    it.each([
+        [new Error('Remote sync mutation fence validation failed: WebDAV File GET failed (503)'), 'enable', 'transition-incomplete'],
+        [new Error('Remote sync mutation fencing requires a valid provider Date response header'), undefined, 'generic'],
+        [new Error('SYNC_ENCRYPTION_BACKEND_INCOMPATIBLE: no strong ETag'), 'enable', 'backend-incompatible'],
+    ] as const)('names a generic failure that leaves the change unfinished as unfinished (%s)', async (failure, left, expected) => {
+        const status = vi.spyOn(SyncService, 'getSyncEncryptionStatus').mockResolvedValueOnce({ state: 'off' })
+            .mockResolvedValue({ state: 'off', ...(left ? { incompleteTransition: left } : {}) });
+        const enable = vi.spyOn(SyncService, 'enableSyncEncryption').mockRejectedValue(failure);
+        try {
+            const { result } = renderHook(() => useSyncEncryptionSettings('webdav', 'selfhosted', 'webdav', 'selfhosted'));
+            await waitFor(() => expect(result.current.state).toBe('off'));
+            await act(async () => { expect(await result.current.enable('synthetic phrase')).toBe(false); });
+            expect(result.current.error).toBe(expected);
+        } finally {
+            status.mockRestore();
+            enable.mockRestore();
+        }
+    });
+});
+
+describe('upgrade failure classification through the desktop service', () => {
+    it.each([
+        [new SyncCryptoAuthError(), 'wrong-passphrase'],
+        [new SyncEncryptionTerminalError(new SyncCryptoUnsupportedError('corrupt header')), 'generic'],
+        [new SyncEncryptionRemoteConflictError(), 'transition-incomplete'],
+        [new Error('network unavailable'), 'generic'],
+    ] as const)('keeps %s distinct from an incorrect passphrase', async (failure, expected) => {
+        const status = vi.spyOn(SyncService, 'getSyncEncryptionStatus').mockResolvedValue({ state: 'enabled' });
+        const upgrade = vi.spyOn(SyncService, 'upgradeSyncEncryption').mockRejectedValue(failure);
+        try {
+            const { result } = renderHook(() => useSyncEncryptionSettings('webdav', 'selfhosted', 'webdav', 'selfhosted'));
+            await waitFor(() => expect(result.current.state).toBe('enabled'));
+            await act(async () => { expect(await result.current.upgrade('synthetic phrase')).toBe(false); });
+            expect(result.current.error).toBe(expected);
+            expect(upgrade).toHaveBeenCalledWith('synthetic phrase', expect.any(Function));
+        } finally {
+            status.mockRestore();
+            upgrade.mockRestore();
+        }
+    });
+});
+
 describe('classifyFailure', () => {
-    // Only the explicit verify sentinel may blame the passphrase: by the time a
-    // rotation fails, the current passphrase has already been proven (#1056).
+
+
     it('blames the passphrase only on the verify sentinel, not on rotation failures', () => {
         expect(classifyFailure(new Error('SYNC_ENCRYPTION_WRONG_PASSPHRASE'), 'generic')).toBe('wrong-passphrase');
         expect(classifyFailure(new Error('SYNC_ENCRYPTION_BACKEND_REQUIRED'), 'generic')).toBe('backend-required');
@@ -333,7 +401,7 @@ describe('classifyFailure', () => {
             new SyncEncryptionRemoteVersionUnavailableError('data.json has no strong ETag'),
             'generic',
         )).toBe('transition-incomplete');
-        // A server refused before the fence is incompatible, not a change left half done.
+
         expect(classifyFailure(
             new SyncEncryptionBackendIncompatibleError(new SyncEncryptionRemoteVersionUnavailableError('WebDAV data.json')),
             'generic',
@@ -342,7 +410,7 @@ describe('classifyFailure', () => {
             classifyFailure(new SyncEncryptionTerminalError(new SyncCryptoAuthError()), 'generic'),
         ).toBe('generic');
         expect(classifyFailure(new Error('disk full'), 'generic')).toBe('generic');
-        // Disable keeps its terminal mapping: the remedy really is rotation-first.
+
         expect(
             classifyFailure(new SyncEncryptionTerminalError(new SyncCryptoAuthError()), 'rotation-first'),
         ).toBe('rotation-first');
@@ -360,9 +428,7 @@ describe('useSyncEncryptionSettings transport refresh (#1001)', () => {
         );
         await waitFor(() => expect(result.current.state).toBe('off'));
 
-        // The activation probe (run by Sync now / Test connection) discovered an
-        // encrypted location and persisted the no-key state; when the action ends,
-        // the section must flip to the unlock UI without a failed enable first.
+
         rerender({ busy: true });
         rerender({ busy: false });
         await waitFor(() => expect(result.current.state).toBe('remote-encrypted-no-key'));

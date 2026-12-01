@@ -6,16 +6,17 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.DateFormat
+import java.text.ParsePosition
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 
-/**
- * The widget payload the React Native side publishes (widget-service.ts,
- * `AndroidTasksWidgetPayload`), shared by every widget kind. Every string the
- * widgets or the quick-capture dialog show is localized in TypeScript; Kotlin
- * only lays it out. Unknown keys (such as a future `sections` array) are ignored.
- */
+
 data class WidgetPayload(
   val headerTitle: String,
   val dateLabel: String,
@@ -27,6 +28,8 @@ data class WidgetPayload(
   val lists: Map<String, ListPayload>,
   val listTitles: Map<String, String>,
   val savedFilters: List<SavedFilterOption>,
+  val contexts: List<SavedFilterOption> = emptyList(),
+  val tags: List<SavedFilterOption> = emptyList(),
   val emptyMessage: String,
   val focusUri: String,
   val themeMode: String,
@@ -35,7 +38,35 @@ data class WidgetPayload(
   val taskPeek: TaskPeekLabels,
   val chooseListLabel: String = "Change",
   val viewAllLabel: String = "View all {{count}} tasks",
+  val prioritiesEnabled: Boolean = true,
+  val upcomingDays: UpcomingDays? = null,
+  val captureDestinations: CaptureDestinations? = null,
 ) {
+  data class CaptureDestination(val kind: String, val id: String? = null, val sectionId: String? = null) {
+    companion object {
+      fun parse(json: JSONObject?): CaptureDestination? {
+        json ?: return null
+        val kind = json.optString("kind")
+        val fields = json.keys().asSequence().toSet()
+        if (kind == "none" && fields == setOf("kind")) return CaptureDestination(kind)
+        val id = json.opt("id") as? String ?: return null
+        if (id.isBlank() || id != id.trim() || id.length > 500) return null
+        if (kind == "area" && fields == setOf("kind", "id")) return CaptureDestination(kind, id)
+        if (kind != "project" || fields.any { it !in setOf("kind", "id", "sectionId") }) return null
+        val sectionId = if (json.has("sectionId")) json.opt("sectionId") as? String ?: return null else null
+        if (sectionId != null && (sectionId.isBlank() || sectionId != sectionId.trim() || sectionId.length > 500)) return null
+        return CaptureDestination(kind, id, sectionId)
+      }
+    }
+  }
+  data class CaptureArea(val id: String, val name: String)
+  data class CaptureProject(val id: String, val title: String, val areaId: String? = null)
+  data class CaptureSection(val id: String, val title: String, val projectId: String)
+  data class CaptureDestinationLabels(val destination: String, val none: String, val areas: String, val projects: String,
+    val deferred: String, val unavailable: String, val search: String, val needsSelection: String)
+  data class CaptureDestinations(val defaultDestination: CaptureDestination, val areas: List<CaptureArea>,
+    val projects: List<CaptureProject>, val sections: List<CaptureSection>, val labels: CaptureDestinationLabels)
+
   data class DisplaySnapshot(val sourceTaskIds: Set<String>, val payload: WidgetPayload)
 
   data class Item(
@@ -48,20 +79,25 @@ data class WidgetPayload(
     val contextLabel: String?,
     val identityColor: Int?,
     val dueTone: DueTone,
-    // Only the task sheet reads the rest; absent on rows that carry none.
+
     val description: String?,
     val contexts: List<String>,
     val tags: List<String>,
     val startLabel: String?,
     val priorityLabel: String?,
+    val upcomingDate: String? = null,
+    val upcomingLabel: String? = null,
+    val statusLabel: String? = null,
+    val showStatus: Boolean = false,
+    val canComplete: Boolean = true,
   )
 
   enum class DueTone { OVERDUE, TODAY, NORMAL }
 
-  /** A Focus screen section (#1173): title plus its rows, in screen order. */
-  data class Section(val title: String, val detail: String?, val items: List<Item>)
 
-  /** One list a placed Tasks widget can show (#1173). */
+  data class Section(val title: String, val detail: String?, val items: List<Item>, val key: String? = null)
+
+
   data class ListPayload(
     val title: String,
     val dateLabel: String?,
@@ -78,12 +114,15 @@ data class WidgetPayload(
     }
 
     fun renderedTaskCount(): Int =
-      if (sections.isEmpty()) items.size else sections.sumOf { it.items.size }
+      (if (sections.isEmpty()) items else sections.flatMap { it.items }).distinctBy { it.id }.size
 
     fun eligibleTaskCount(): Int = totalCount ?: renderedTaskCount()
   }
 
   data class SavedFilterOption(val id: String, val name: String)
+
+
+  data class UpcomingDays(val today: String, val tomorrow: String, val weekdays: List<String>, val dayFirst: Boolean)
 
   data class Palette(
     val background: Int,
@@ -118,9 +157,13 @@ data class WidgetPayload(
     val audioSaved: String,
     val audioError: String,
     val audioPermissionDenied: String,
+    val descriptionPlaceholder: String = "Description (optional)",
+    val statusLabel: String = "Status",
+    val statusLabels: Map<String, String> = mapOf("inbox" to "Inbox", "next" to "Next Actions", "waiting" to "Waiting For", "someday" to "Someday/Maybe"),
+    val queued: String = "Saved. Your task will be added when Mindwtr opens.",
   )
 
-  /** True when the launcher's own day/night resources should color the widget. */
+
   val usesSystemColors: Boolean get() = palette == null || themeMode == "system"
 
   fun resolvedPalette(context: Context): Palette? = when {
@@ -131,7 +174,7 @@ data class WidgetPayload(
     else -> palette
   }
 
-  /** Every task id the payload can draw, across the flat list, the sections and every named list. */
+
   fun allTaskIds(): Set<String> {
     val ids = HashSet<String>()
     items.forEach { ids.add(it.id) }
@@ -144,22 +187,23 @@ data class WidgetPayload(
     return ids
   }
 
-  /**
-   * Builds the launcher-facing snapshot without mutating the app-published
-   * payload. [sourceTaskIds] deliberately comes from the unfiltered payload so
-   * committed check-offs can still be reconciled after the app ingests them.
-   */
-  fun displaySnapshot(hiddenTaskIds: Set<String>): DisplaySnapshot {
-    if (hiddenTaskIds.isEmpty()) return DisplaySnapshot(allTaskIds(), this)
+
+  fun displaySnapshot(hiddenTaskIds: Set<String>, timeZone: TimeZone = TimeZone.getDefault(), now: Date = Date()): DisplaySnapshot {
+    if (hiddenTaskIds.isEmpty() && lists.keys.none { WidgetListStore.baseListId(it) == UPCOMING_LIST_ID }) return DisplaySnapshot(allTaskIds(), this)
     fun visible(items: List<Item>): List<Item> = items.filterNot { it.id in hiddenTaskIds }
     fun visible(sections: List<Section>): List<Section> = sections.mapNotNull { section ->
-      section.copy(items = visible(section.items)).takeIf { it.items.isNotEmpty() }
+      val groupCount = section.detail?.toIntOrNull()?.takeIf {
+        section.key?.substringBefore(":") in setOf("context", "project", "priority", "area", "tag", "energy", "person")
+      }
+      val hidden = section.items.filter { it.id in hiddenTaskIds }.distinctBy { it.id }.size
+      section.copy(items = visible(section.items), detail = groupCount?.let { (it - hidden).coerceAtLeast(0).toString() } ?: section.detail)
+        .takeIf { it.items.isNotEmpty() }
     }
     fun visible(list: ListPayload): ListPayload {
       val hiddenInList = list.taskIds().count { it in hiddenTaskIds }
       val visibleSections = visible(list.sections)
       val visibleItems = visible(list.items)
-      val visibleRowCount = if (visibleSections.isEmpty()) visibleItems.size else visibleSections.sumOf { it.items.size }
+      val visibleRowCount = (if (visibleSections.isEmpty()) visibleItems else visibleSections.flatMap { it.items }).distinctBy { it.id }.size
       return list.copy(
         sections = visibleSections,
         items = visibleItems,
@@ -171,12 +215,38 @@ data class WidgetPayload(
       payload = copy(
         items = visible(items),
         sections = visible(sections),
-        lists = lists.mapValues { (_, list) -> visible(list) },
+        lists = lists.mapValues { (id, list) ->
+          val unhidden = visible(list)
+          if (WidgetListStore.baseListId(id) == UPCOMING_LIST_ID) unhidden.upcomingSnapshot(timeZone, now) else unhidden
+        },
       ),
     )
   }
 
-  /** The row a tap names, wherever the payload carries it; null when the payload has moved on. */
+  private fun ListPayload.upcomingSnapshot(timeZone: TimeZone, now: Date): ListPayload {
+
+    fun preview(items: List<Item>): List<Item> = items.map { item ->
+      val raw = item.upcomingDate ?: return@map item
+      val date = parseUpcomingDate(raw, timeZone) ?: return@map item
+
+      val day = upcomingDays?.let { upcomingDayLabel(date, !DATE_ONLY.matches(raw), it, now, timeZone) }
+      item.copy(
+        dueLabel = if (day != null && item.upcomingLabel != null) "${item.upcomingLabel} $day" else item.dueLabel,
+        dueEmphasis = false,
+        dueTone = DueTone.NORMAL,
+      )
+    }
+    val nextItems = preview(items)
+    val nextSections = sections.mapNotNull { section ->
+      section.copy(items = preview(section.items)).takeIf { it.items.isNotEmpty() }
+    }
+    return copy(
+      items = nextItems,
+      sections = nextSections,
+    )
+  }
+
+
   fun itemFor(taskId: String): Item? {
     if (taskId.isEmpty()) return null
     items.firstOrNull { it.id == taskId }?.let { return it }
@@ -188,50 +258,50 @@ data class WidgetPayload(
     return null
   }
 
-  /** A list the chooser offers, named even before the app has built its rows. */
+
   fun titleFor(listId: String): String? =
     lists[listId]?.title
+      ?: WidgetListStore.grouping(listId)?.second?.let(::titleFor)
       ?: listTitles[listId]
       ?: savedFilters.firstOrNull { listId == WidgetListStore.FILTER_PREFIX + it.id }?.name
+      ?: (contexts + tags).firstOrNull { it.id == listId }?.name
+      ?: listId.substringAfter(":").takeIf { WidgetListStore.isTokenList(listId) && navigableListIdOrNull(listId) != null }
+      ?: "Upcoming".takeIf { listId == UPCOMING_LIST_ID }
 
-  /** Unknown/retired selections draw and navigate as Focus; known legacy project payloads remain usable. */
+
   fun resolvedListId(listId: String): String =
     navigableListIdOrNull(listId)?.takeIf {
-      !it.startsWith(WidgetListStore.PROJECT_PREFIX) || titleFor(it) != null
+      !WidgetListStore.baseListId(it).startsWith(WidgetListStore.PROJECT_PREFIX) || titleFor(it) != null
     }
       ?: WidgetListStore.DEFAULT_LIST
 
-  /**
-   * The list a widget should draw. A selection the app has not published yet
-   * (a project just picked in the chooser) draws under its own name and empty,
-   * never as the Focus rows wearing another list's title; an id we cannot name
-   * at all falls back to Focus.
-   */
+
   fun listFor(listId: String): ListPayload =
     lists[listId]
       ?: (if (listId == WidgetListStore.DEFAULT_LIST) null else titleFor(listId)?.let { ListPayload(it, null, emptyList(), emptyList()) })
       ?: lists[WidgetListStore.DEFAULT_LIST]
       ?: ListPayload(headerTitle, dateLabel, sections, items)
 
-  /** Compact shows Next Actions only when Focus has no flat or section rows. */
+
   fun compactListId(): String {
     val focus = listFor(WidgetListStore.DEFAULT_LIST)
     val next = lists[NEXT_LIST_ID]
     return if (!focus.hasRows() && next?.hasRows() == true) NEXT_LIST_ID else WidgetListStore.DEFAULT_LIST
   }
 
-  /** Safe app destination for a selected list; unknown legacy ids return Focus. */
+
   fun openUriFor(listId: String): String {
     val safeFocusUri = listAppUriOrNull(focusUri, WidgetListStore.DEFAULT_LIST) ?: DEFAULT_FOCUS_URI
     val validListId = resolvedListId(listId)
     lists[validListId]?.openUri?.let { return it }
-    return when (validListId) {
+    val baseListId = WidgetListStore.baseListId(validListId)
+    return when (baseListId) {
       WidgetListStore.DEFAULT_LIST -> safeFocusUri
       "inbox" -> "mindwtr:///inbox"
-      NEXT_LIST_ID -> listRoute(validListId)
+      NEXT_LIST_ID -> listRoute(baseListId)
       "waiting" -> "mindwtr:///waiting"
       "someday" -> "mindwtr:///someday"
-      else -> listRoute(validListId)
+      else -> listRoute(baseListId)
     }
   }
 
@@ -251,11 +321,118 @@ data class WidgetPayload(
       accent = 0xFF4F9DFF.toInt(), onAccent = 0xFF000000.toInt(),
       border = 0xFF1F2937.toInt(), warning = 0xFFFBBF24.toInt(),
     )
+
+    internal val LIGHT_THEME_PALETTE = Palette(
+      background = 0xFFF8FAFC.toInt(), card = 0xFFFFFFFF.toInt(),
+      text = 0xFF0F172A.toInt(), mutedText = 0xFF475569.toInt(),
+      accent = 0xFF2563EB.toInt(), onAccent = 0xFFFFFFFF.toInt(),
+      border = 0xFFCBD5E1.toInt(), warning = 0xFFD97706.toInt(),
+    )
+    internal val DARK_THEME_PALETTE = Palette(
+      background = 0xFF111827.toInt(), card = 0xFF1F2937.toInt(),
+      text = 0xFFF9FAFB.toInt(), mutedText = 0xFFCBD5E1.toInt(),
+      accent = 0xFF2563EB.toInt(), onAccent = 0xFFFFFFFF.toInt(),
+      border = 0xFF374151.toInt(), warning = 0xFFF59E0B.toInt(),
+    )
     const val DEFAULT_FOCUS_URI = "mindwtr:///focus"
     const val NEXT_LIST_ID = "next"
+    const val UPCOMING_LIST_ID = "upcoming"
     const val MAX_ITEMS = 200
     private const val MAX_LIST_ID_LENGTH = 1_024
-    private val FIXED_LIST_IDS = setOf(WidgetListStore.DEFAULT_LIST, "inbox", NEXT_LIST_ID, "waiting", "someday")
+    private val FIXED_LIST_IDS = setOf(
+      WidgetListStore.DEFAULT_LIST, WidgetListStore.FOCUS_AVAILABLE_LIST, "inbox", NEXT_LIST_ID, UPCOMING_LIST_ID, "waiting", "someday",
+    )
+    private val DATE_ONLY = Regex("""\d{4}-\d{2}-\d{2}""")
+    private val DATE_TIME = Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})?""")
+
+    private const val DAY_MS = 24L * 60 * 60 * 1000
+
+
+    fun upcomingDayLabel(
+      date: Date,
+      hasTime: Boolean,
+      days: UpcomingDays,
+      now: Date,
+      timeZone: TimeZone,
+      locale: Locale = Locale.getDefault(),
+    ): String {
+      fun epochDay(value: Date): Long = Math.floorDiv(value.time + timeZone.getOffset(value.time), DAY_MS)
+      val day = epochDay(date)
+      val ahead = day - epochDay(now)
+      val calendar = java.util.Calendar.getInstance(timeZone).apply { time = date }
+      val month = calendar.get(java.util.Calendar.MONTH) + 1
+      val dayOfMonth = calendar.get(java.util.Calendar.DAY_OF_MONTH)
+      val label = when {
+        ahead == 0L -> days.today
+        ahead == 1L -> days.tomorrow
+        ahead in 2..6 -> days.weekdays[Math.floorMod(day + 4, 7L).toInt()]
+        days.dayFirst -> "$dayOfMonth/$month"
+        else -> "$month/$dayOfMonth"
+      }
+      if (!hasTime) return label
+      val time = DateFormat.getTimeInstance(DateFormat.SHORT, locale).apply { this.timeZone = timeZone }
+      return "$label ${time.format(date)}"
+    }
+
+    private fun parseCaptureDestinations(json: JSONObject?): CaptureDestinations? {
+      json ?: return null
+      val destination = CaptureDestination.parse(json.optJSONObject("defaultDestination")) ?: return null
+      val areaArray = json.optJSONArray("areas") ?: return null
+      val projectArray = json.optJSONArray("projects") ?: return null
+      val sectionArray = json.optJSONArray("sections") ?: return null
+      fun text(row: JSONObject, field: String): String? = (row.opt(field) as? String)?.takeIf { it.isNotBlank() && it.length <= 2000 }
+      val areas = (0 until areaArray.length()).map { index ->
+        val row = areaArray.optJSONObject(index) ?: return null
+        CaptureArea(text(row, "id") ?: return null, text(row, "name") ?: return null)
+      }
+      val projects = (0 until projectArray.length()).map { index ->
+        val row = projectArray.optJSONObject(index) ?: return null
+        CaptureProject(text(row, "id") ?: return null, text(row, "title") ?: return null, text(row, "areaId"))
+      }
+      val sections = (0 until sectionArray.length()).map { index ->
+        val row = sectionArray.optJSONObject(index) ?: return null
+        CaptureSection(text(row, "id") ?: return null, text(row, "title") ?: return null, text(row, "projectId") ?: return null)
+      }
+      if (sections.any { section -> projects.none { it.id == section.projectId } }) return null
+      if (destination.kind == "area" && areas.none { it.id == destination.id }) return null
+      if (destination.kind == "project" && (projects.none { it.id == destination.id }
+          || (destination.sectionId != null && sections.none { it.id == destination.sectionId && it.projectId == destination.id }))) return null
+      val copy = json.optJSONObject("labels") ?: JSONObject()
+      fun label(field: String, fallback: String) = text(copy, field) ?: fallback
+      return CaptureDestinations(destination, areas, projects, sections, CaptureDestinationLabels(
+        label("destination", "Destination"), label("none", "None"), label("areas", "Areas"), label("projects", "Projects"),
+        label("deferred", "Deferred"), label("unavailable", "Destination unavailable"), label("search", "Search"),
+        label("needsSelection", "Choose a destination to save.")))
+    }
+
+    private fun parseUpcomingDays(json: JSONObject?): UpcomingDays? {
+      json ?: return null
+      val weekdays = json.optJSONArray("weekdays")?.let { array -> (0 until array.length()).map { array.optString(it) } }
+      val today = json.optString("today").trim()
+      val tomorrow = json.optString("tomorrow").trim()
+      if (today.isEmpty() || tomorrow.isEmpty() || weekdays?.size != 7 || weekdays.any { it.isBlank() }) return null
+      return UpcomingDays(today, tomorrow, weekdays, json.optBoolean("dayFirst", false))
+    }
+
+    private fun parseUpcomingDate(raw: String, timeZone: TimeZone): Date? {
+      val pattern = when {
+        DATE_ONLY.matches(raw) -> "yyyy-MM-dd'T'HH:mm"
+        DATE_TIME.matches(raw) -> "yyyy-MM-dd'T'HH:mm" +
+          (if (raw.getOrNull(16) == ':') ":ss" else "") +
+          (if ('.' in raw) ".SSS" else "") +
+          (if (raw.endsWith('Z') || raw.drop(10).contains('+') || raw.drop(10).contains('-')) "XXX" else "")
+        else -> return null
+      }
+
+      val normalized = if (DATE_ONLY.matches(raw)) "${raw}T12:00"
+      else raw.replace(Regex("""\.(\d{1,3})(?=Z|[+-]|$)""")) { ".${it.groupValues[1].padEnd(3, '0')}" }
+      val parser = SimpleDateFormat(pattern, Locale.ROOT).apply {
+        isLenient = false
+        this.timeZone = timeZone
+      }
+      val position = ParsePosition(0)
+      return parser.parse(normalized, position)?.takeIf { position.index == normalized.length }
+    }
 
     val EMPTY = WidgetPayload(
       headerTitle = "Today's Focus",
@@ -274,7 +451,7 @@ data class WidgetPayload(
       palette = null,
       quickCapture = QuickCaptureLabels(
         title = "Quick capture",
-        placeholder = "Add task to inbox...",
+        placeholder = "Add a task… use @context +Project #tag",
         save = "Save",
         cancel = "Cancel",
         added = "Task added to Mindwtr.",
@@ -311,7 +488,7 @@ data class WidgetPayload(
           val list = listsJson.optJSONObject(key) ?: continue
           val listSections = parseSections(list.optJSONArray("sections"))
           val listItems = parseItems(list.optJSONArray("items"))
-          val rowCount = if (listSections.isEmpty()) listItems.size else listSections.sumOf { it.items.size }
+          val rowCount = (if (listSections.isEmpty()) listItems else listSections.flatMap { it.items }).distinctBy { it.id }.size
           lists[key] = ListPayload(
             title = list.stringOr("title", key),
             dateLabel = list.optString("dateLabel").trim().takeIf { it.isNotEmpty() && !list.isNull("dateLabel") },
@@ -334,12 +511,20 @@ data class WidgetPayload(
           savedFilters.add(SavedFilterOption(id, name))
         }
       }
-      // Only the app's own routes may be launched from a tap.
+
       val focusUri = appUriOrNull(root.optString("focusUri")) ?: DEFAULT_FOCUS_URI
       val labels = root.optJSONObject("quickCapture")
       val quickCapture = QuickCaptureLabels(
         title = labels.stringOr("title", defaults.quickCapture.title),
-        placeholder = labels.stringOr("placeholder", defaults.quickCapture.placeholder),
+
+        placeholder = if (labels?.optJSONObject("statusLabels") != null) labels.stringOr("placeholder", defaults.quickCapture.placeholder)
+          else defaults.quickCapture.placeholder,
+        statusLabel = labels.stringOr("statusLabel", defaults.quickCapture.statusLabel),
+        statusLabels = defaults.quickCapture.statusLabels.mapValues { (status, fallback) ->
+          labels?.optJSONObject("statusLabels").stringOr(status, fallback)
+        },
+        queued = labels.stringOr("queued", defaults.quickCapture.queued),
+        descriptionPlaceholder = labels.stringOr("descriptionPlaceholder", defaults.quickCapture.descriptionPlaceholder),
         save = labels.stringOr("save", defaults.quickCapture.save),
         cancel = labels.stringOr("cancel", defaults.quickCapture.cancel),
         added = labels.stringOr("added", defaults.quickCapture.added),
@@ -368,14 +553,17 @@ data class WidgetPayload(
         dateLabel = root.stringOr("dateLabel", defaults.dateLabel),
         inboxLabel = inboxLabel,
         inboxCount = inboxCount,
-        // Payloads written before #1173 had no subtitle; keep their exact
-        // Inbox count rather than showing a blank header chip.
+
+
         subtitle = root.stringOr("subtitle", "$inboxLabel: $inboxCount"),
         items = items,
         sections = sections,
         lists = lists,
         listTitles = listTitles,
         savedFilters = savedFilters,
+        contexts = parseTokenOptions(root, "contexts", WidgetListStore.CONTEXT_PREFIX),
+        captureDestinations = parseCaptureDestinations(root.optJSONObject("captureDestinations")),
+        tags = parseTokenOptions(root, "tags", WidgetListStore.TAG_PREFIX),
         emptyMessage = root.stringOr("emptyMessage", defaults.emptyMessage),
         focusUri = focusUri,
         themeMode = root.stringOr("themeMode", "system"),
@@ -383,6 +571,8 @@ data class WidgetPayload(
         quickCapture = quickCapture,
         taskPeek = taskPeek,
         viewAllLabel = root.stringOr("viewAllLabel", defaults.viewAllLabel),
+        prioritiesEnabled = root.optBoolean("prioritiesEnabled", true),
+        upcomingDays = parseUpcomingDays(root.optJSONObject("upcomingDays")),
       )
     }
 
@@ -395,7 +585,8 @@ data class WidgetPayload(
         val section = json.optJSONObject(index) ?: continue
         val sectionItems = parseItems(section.optJSONArray("items"), remaining)
         if (sectionItems.isEmpty()) continue
-        sections.add(Section(section.stringOr("title", ""), section.optString("detail").trim().takeIf { it.isNotEmpty() && !section.isNull("detail") }, sectionItems))
+        sections.add(Section(section.stringOr("title", ""), section.optString("detail").trim().takeIf { it.isNotEmpty() && !section.isNull("detail") },
+          sectionItems, section.optString("key").trim().takeIf { it.isNotEmpty() && !section.isNull("key") }))
         remaining -= sectionItems.size
       }
       return sections
@@ -428,6 +619,11 @@ data class WidgetPayload(
             tags = parseStrings(item.optJSONArray("tags")),
             startLabel = item.optString("startLabel").trim().takeIf { it.isNotEmpty() && !item.isNull("startLabel") },
             priorityLabel = item.optString("priorityLabel").trim().takeIf { it.isNotEmpty() && !item.isNull("priorityLabel") },
+            upcomingDate = item.optString("upcomingDate").takeIf { !item.isNull("upcomingDate") },
+            upcomingLabel = item.optString("upcomingLabel").trim().takeIf { it.isNotEmpty() && !item.isNull("upcomingLabel") },
+            statusLabel = item.optString("statusLabel").trim().takeIf { it.isNotEmpty() && !item.isNull("statusLabel") },
+            showStatus = item.optBoolean("showStatus", false),
+            canComplete = item.optBoolean("canComplete", true),
           ),
         )
       }
@@ -462,9 +658,9 @@ data class WidgetPayload(
 
     fun appUriOrNull(value: String?): String? = value?.takeIf { it.startsWith("mindwtr:") }
 
-    /** List navigation accepts only hostless, hierarchical routes owned by this app. */
+
     private fun listAppUriOrNull(value: String?, listId: String): String? {
-      val validListId = navigableListIdOrNull(listId) ?: return null
+      val validListId = navigableListIdOrNull(listId)?.let(WidgetListStore::baseListId) ?: return null
       val candidate = value?.trim()?.takeIf { it.length in 1..MAX_LIST_URI_LENGTH } ?: return null
       val uri = try {
         URI(candidate)
@@ -486,7 +682,7 @@ data class WidgetPayload(
             return null
           }
           decoded.takeIf {
-            it == NEXT_LIST_ID || it.startsWith(WidgetListStore.FILTER_PREFIX) || it.startsWith(WidgetListStore.PROJECT_PREFIX)
+            it == NEXT_LIST_ID || it == UPCOMING_LIST_ID || it.startsWith(WidgetListStore.FILTER_PREFIX) || it.startsWith(WidgetListStore.PROJECT_PREFIX) || WidgetListStore.isTokenList(it)
           }
             ?: return null
         }
@@ -494,10 +690,7 @@ data class WidgetPayload(
       return candidate.takeIf { routedListId == validListId }
     }
 
-    /**
-     * `#RRGGBB` or `#RRGGBBAA` (CSS order, what core's getAccentTint writes) to
-     * an ARGB int; android.graphics.Color is a stub on the JVM.
-     */
+
     fun parseHexColor(value: String?): Int? {
       val hex = value?.trim()?.removePrefix("#") ?: return null
       val digits = when (hex.length) {
@@ -516,8 +709,23 @@ data class WidgetPayload(
     private const val MAX_LIST_URI_LENGTH = 12_512
     private const val LIST_ROUTE_PREFIX = "/widget-list/"
 
+    private fun parseTokenOptions(root: JSONObject, field: String, prefix: String): List<SavedFilterOption> {
+      val list = root.optJSONArray(field) ?: return emptyList()
+      return (0 until list.length()).mapNotNull { index ->
+        val option = list.optJSONObject(index) ?: return@mapNotNull null
+        val id = option.optString("id")
+        val name = option.optString("name")
+        if (id.startsWith(prefix) && navigableListIdOrNull(id) != null && name.isNotBlank()) SavedFilterOption(id, name) else null
+      }.distinctBy { it.id }
+    }
+
     private fun navigableListIdOrNull(listId: String): String? = when {
+      listId.startsWith("group:") && listId.length <= MAX_LIST_ID_LENGTH * 12 + 32 ->
+        WidgetListStore.grouping(listId)?.second?.let(::navigableListIdOrNull)?.let { listId }
       listId in FIXED_LIST_IDS -> listId
+      WidgetListStore.isTokenList(listId) &&
+        listId.length <= MAX_LIST_ID_LENGTH && listId.substringAfter(":").isNotBlank() &&
+        listId.none(Char::isISOControl) -> listId
       listId.startsWith(WidgetListStore.FILTER_PREFIX) &&
         listId.length <= MAX_LIST_ID_LENGTH &&
         listId.removePrefix(WidgetListStore.FILTER_PREFIX).isNotBlank() &&
@@ -531,7 +739,7 @@ data class WidgetPayload(
   }
 }
 
-/** The one place the payload JSON lives natively: SharedPreferences `mindwtr_widget` / `payload`. */
+
 object WidgetPayloadStore {
   const val PREFS_NAME = "mindwtr_widget"
   const val KEY_PAYLOAD = "payload"
@@ -542,13 +750,13 @@ object WidgetPayloadStore {
   fun read(context: Context): WidgetPayload =
     readRaw(context)?.let { WidgetPayload.parse(it) } ?: WidgetPayload.EMPTY
 
-  /** False when the payload did not reach the disk: the caller publishes it again. */
+
   fun write(context: Context, json: String): Boolean =
-    // commit(), not apply(): the widget provider and the dialog read this from
-    // other components right after the write.
+
+
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_PAYLOAD, json).commit()
 
-  /** The quick-capture dialog saved one Inbox item; show it before the app next publishes. */
+
   fun incrementInboxCount(context: Context) {
     val raw = readRaw(context) ?: return
     val next = incrementInboxCount(raw) ?: return
@@ -571,9 +779,8 @@ object WidgetPayloadStore {
       ?.removePrefix(previousPrefix)
       .orEmpty()
     root.put("inboxCount", nextCount)
-    // Keep the RN-published curated hidden count while advancing the Inbox
-    // count immediately after native quick capture. A legacy or malformed
-    // subtitle safely falls back to Inbox only.
+
+
     root.put("subtitle", "$inboxLabel: $nextCount$curatedSuffix")
     return root.toString()
   }

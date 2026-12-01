@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct HistoryScreen: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -25,8 +25,9 @@ struct HistoryScreen: View {
         ZStack {
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
-                    ForEach(model.historyTabs.objects("tabs").indices, id: \.self) { index in
-                        let tab = model.historyTabs.objects("tabs")[index]
+                    let tabRows = model.historyTabs.objects("tabs")
+                    ForEach(tabRows.indices, id: \.self) { index in
+                        let tab = tabRows[index]
                         Button {
                             searchFocused = false
                             Task { await model.selectHistoryTab(tab.text("id")) }
@@ -180,8 +181,9 @@ struct HistoryScreen: View {
     private var archiveContent: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                ForEach(model.history.objects("segments").indices, id: \.self) { index in
-                    let segment = model.history.objects("segments")[index]
+                let segmentRows = model.history.objects("segments")
+                ForEach(segmentRows.indices, id: \.self) { index in
+                    let segment = segmentRows[index]
                     Button {
                         searchFocused = false
                         Task { await model.setHistoryOption("segment", value: segment.text("id")) }
@@ -222,7 +224,7 @@ struct HistoryScreen: View {
                             .disabled(model.busy || (model.retryNeeded && !model.historyArchiveActionPending))
                             .accessibilityIdentifier("archive-retry")
                     }
-                    if model.historyCurrent {
+                    if model.historyCurrent || (model.busy && !model.history.isEmpty) {
                         if model.history.text("segment") != "tasks", !model.history.text("summary").isEmpty {
                             Text(model.history.text("summary")).rnFont(13, .medium).foregroundStyle(palette.secondary)
                                 .padding(.top, 4).accessibilityIdentifier("archive-summary")
@@ -310,7 +312,7 @@ struct HistoryScreen: View {
             .scrollContentBackground(.hidden)
             .accessibilityIdentifier("archive-scroll")
             .scrollDismissesKeyboard(.interactively)
-            .refreshable { await model.refresh() }
+            .refreshable { await model.pullToRefresh() }
         }
     }
 
@@ -320,8 +322,7 @@ struct HistoryScreen: View {
                 .accessibilityIdentifier("done-bulk-count")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(model.historyDoneBulk.object("bar").objects("statuses").indices, id: \.self) { index in
-                        let option = model.historyDoneBulk.object("bar").objects("statuses")[index]
+                    ForEach(Array(model.historyDoneBulk.object("bar").objects("statuses").enumerated()), id: \.offset) { _, option in
                         Button { Task { await model.restoreSelectedArchiveTasks(doneStatus: option.text("status")) } } label: {
                             Text(option.text("label")).rnFont(13, .semibold)
                                 .fixedSize(horizontal: true, vertical: false)
@@ -657,7 +658,7 @@ struct HistoryScreen: View {
     }
 
     private func inlineMarkdown(_ source: String) -> AttributedString {
-        // This is core's already-shortened inline preview, never task/date policy.
+
         (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(source)
     }
@@ -706,7 +707,7 @@ struct HistoryScreen: View {
 
 private struct HistoryDoneBulkTagDialog: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
 
     private var fields: some View {
@@ -764,7 +765,7 @@ private struct HistoryDoneBulkTagDialog: View {
 }
 
 private struct HistoryDoneBulkRemoveTagDialog: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @FocusState private var focused: Bool
 
@@ -784,8 +785,9 @@ private struct HistoryDoneBulkRemoveTagDialog: View {
                                 .accessibilityLabel(model.doneBulkRemoveOptions.text("placeholder"))
                                 .accessibilityIdentifier("done-bulk-remove-tag-input")
                             AppChipFlow {
-                                ForEach(model.doneBulkRemoveItems.indices, id: \.self) { index in
-                                    let item = model.doneBulkRemoveItems[index]
+                                let removeItems = model.doneBulkRemoveItems
+                                ForEach(removeItems.indices, id: \.self) { index in
+                                    let item = removeItems[index]
                                     let picked = model.doneBulkRemovePicked(item.text("value"))
                                     Button { model.toggleDoneBulkRemove(item.text("value")) } label: {
                                         Text(item.text("label")).rnFont(14).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
@@ -849,7 +851,7 @@ private struct HistoryDoneBulkRemoveTagDialog: View {
 
 private struct HistoryTaskCompletedAtDialog: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     let options: CoreObject
     let prefix: String
@@ -930,7 +932,7 @@ private struct HistoryTaskCompletedAtDialog: View {
 }
 
 struct HistoryPanel: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @FocusState private var focusedField: String?
     private var isFilter: Bool { model.historyPanel == "filters" }
@@ -1000,8 +1002,7 @@ struct HistoryPanel: View {
                     }
                 }
             } else {
-                ForEach(submenu.objects("options").indices, id: \.self) { index in
-                    let option = submenu.objects("options")[index]
+                ForEach(Array(submenu.objects("options").enumerated()), id: \.offset) { _, option in
                     let value = option.text(model.historyArchived ? "id" : "value")
                     let field = model.historyPanel
                     overflowRow(title: option.text("label"), selected: option.flag("selected"), id: menuPrefix + "-" + field + "-" + value) {

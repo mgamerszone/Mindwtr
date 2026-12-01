@@ -1,14 +1,16 @@
 import SwiftUI
 
 struct SomedayScreen: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @Environment(\.scenePhase) private var scenePhase
+    private var showsList: Bool { model.somedayCurrent || (model.busy && !model.someday.isEmpty) }
 
     var body: some View {
         VStack(spacing: 0) {
             if !model.someday.isEmpty { stats }
             if !model.somedayMoveNotice.isEmpty || model.somedayMoveUndoError != nil { moveNotice }
+            if model.statusListSelectionMode { StatusListBulkBar(model: model, palette: palette, idPrefix: "someday") }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
                     if let error = model.somedayError {
@@ -18,19 +20,30 @@ struct SomedayScreen: View {
                             .rnFont(14, .semibold).frame(minHeight: 44).disabled(model.busy || model.retryNeeded)
                             .accessibilityIdentifier("someday-retry")
                     }
-                    if model.somedayCurrent {
+                    if showsList {
                         deferredProjects
                         let items = model.someday.objects("items")
-                        ForEach(items.indices, id: \.self) { index in
-                            let item = items[index]
+                        ForEach(somedayItemKeys(items), id: \.identity) { key in
+                            let item = items[key.index]
                             if item.text("type") == "task" {
                                 let row = item.object("row")
-                                TaskCard(row: row, model: model, palette: palette,
-                                         showDetails: model.someday.flag("showDetails"),
-                                         onMoveToSection: row.text("status") == "someday" && !row.flag("readOnly")
-                                            ? { Task { await model.openSomedaySectionMove(row) } } : nil,
-                                         moveToSectionLabel: model.someday.object("text").text("moveToSection"))
-                                    .id(row.text("id"))
+                                let selecting = model.statusListSelectionMode
+                                let selectable = model.statusListTaskSelectable(row)
+                                HStack(spacing: 8) {
+                                    if selecting && selectable { StatusListSelectButton(model: model, row: row, palette: palette, idPrefix: "someday") }
+                                    TaskCard(row: row, model: model, palette: palette,
+                                             readOnly: selecting || row.flag("readOnly"), hideStatusBadge: selecting,
+                                             showDetails: model.someday.flag("showDetails"),
+                                             onMoveToSection: !selecting && row.text("status") == "someday" && !row.flag("readOnly")
+                                                ? { Task { await model.openSomedaySectionMove(row) } } : nil,
+                                             moveToSectionLabel: model.someday.object("text").text("moveToSection"),
+                                             onSelection: selecting && selectable ? { row in Task { await model.selectStatusListTask(row) } } : nil,
+                                             onSelectionStart: selectable ? { row in Task { await model.selectStatusListTask(row) } } : nil)
+                                }
+                                .id(row.text("id"))
+                            } else if item.text("type") == "project" {
+                                projectRow(item.object("project"), activateLabel: item.text("activateLabel"), sectionItem: item)
+                                    .id("project:" + item.text("id"))
                             } else if item.text("type") == "heading" {
                                 HStack(spacing: 8) {
                                     Text(item.text("title")).rnFont(13, .bold)
@@ -66,8 +79,11 @@ struct SomedayScreen: View {
                 .padding(16)
             }
             .accessibilityIdentifier("someday-scroll")
-            .refreshable { await model.refresh() }
+            .refreshable { await model.pullToRefresh() }
         }
+        .overlay { if !model.somedayProjectMove.isEmpty && model.somedayPanel.isEmpty { projectMoveDialog } }
+        .onChange(of: scenePhase) { model.statusListSelectionOwnerChanged(active: $0 == .active) }
+        .onDisappear { model.statusListSelectionOwnerChanged(active: false) }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
@@ -192,29 +208,7 @@ struct SomedayScreen: View {
                 if model.somedayProjectsExpanded {
                     let entries = collection.objects("items")
                     ForEach(entries.indices, id: \.self) { index in
-                        let project = entries[index]
-                        SwipeActionCard(
-                            palette: palette, enabled: model.somedayActionsEnabled,
-                            id: "someday-project-" + project.text("id"),
-                            leftLabel: deferred.text("activateLabel"), rightLabel: "",
-                            leftSystemImage: "arrow.uturn.backward",
-                            open: { Task { await model.openProject(project) } },
-                            swipe: { _ in Task { await model.activateDeferredProject(project.text("id")) } },
-                            content: HStack(spacing: 10) {
-                                AppIcon(name: "folder", size: 18)
-                                    .foregroundStyle(project.text("color").isEmpty ? palette.secondary : Color(hex: project.text("color")))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(project.text("title")).rnFont(14, .semibold).foregroundStyle(palette.text)
-                                    if !project.text("areaName").isEmpty {
-                                        Text(project.text("areaName")).rnFont(12).foregroundStyle(palette.secondary)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .padding(.vertical, 10).padding(.horizontal, 12).frame(minHeight: 44)
-                            .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
-                        )
+                        projectRow(entries[index], activateLabel: deferred.text("activateLabel"))
                     }
                     if entries.count < collection.number("total") {
                         moreButton("someday-more-deferredProjects") { await model.loadMoreSomeday(deferred: true) }
@@ -225,6 +219,90 @@ struct SomedayScreen: View {
             .background(palette.card, in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1)).padding(.bottom, 4)
         }
+    }
+
+    private func projectRow(_ project: CoreObject, activateLabel: String, sectionItem: CoreObject? = nil) -> some View {
+        SwipeActionCard(
+            palette: palette, enabled: model.somedayActionsEnabled,
+            id: "someday-project-" + project.text("id"),
+            leftLabel: activateLabel, rightLabel: "",
+            leftSystemImage: "arrow.uturn.backward",
+            open: { Task { await model.openProject(project) } },
+            swipe: { _ in Task { await model.activateDeferredProject(project.text("id")) } },
+            sectionMoveLabel: sectionItem == nil ? "" : model.someday.object("text").text("moveToSection"),
+            sectionMove: { if let sectionItem { Task { await model.openSomedayProjectMove(sectionItem) } } },
+            content: HStack(spacing: 10) {
+                AppIcon(name: "folder", size: 18)
+                    .foregroundStyle(project.text("color").isEmpty ? palette.secondary : palette.einkSafe(Color(hex: project.text("color"))))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project.text("title")).rnFont(14, .semibold).foregroundStyle(palette.text)
+                    if !project.text("areaName").isEmpty {
+                        Text(project.text("areaName")).rnFont(12).foregroundStyle(palette.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 10).padding(.horizontal, 12).frame(minHeight: 44)
+            .background(palette.card, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1)).contentShape(Rectangle())
+        )
+    }
+
+    private var projectMoveDialog: some View {
+        let dialog = model.somedayProjectMove, choices = dialog.object("choices").objects("items")
+        return ZStack {
+            Color.black.opacity(0.35).ignoresSafeArea()
+                .onTapGesture { model.closeSomedayProjectMove() }.accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(dialog.text("title")).rnFont(17, .bold).accessibilityAddTraits(.isHeader)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 4)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(choices.indices, id: \.self) { index in
+                            let choice = choices[index]
+                            Button { Task { await model.chooseSomedayProjectSection(index) } } label: {
+                                HStack(spacing: 10) {
+                                    Text(choice.text("title")).rnFont(15, choice.flag("selected") ? .semibold : .regular)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if choice.flag("selected") {
+                                        Image(systemName: "checkmark").font(.system(size: 16)).foregroundStyle(palette.tint)
+                                    }
+                                }
+                                .padding(.horizontal, 10).frame(minHeight: 48).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain).disabled(!model.somedayProjectMoveActionsEnabled)
+                            .accessibilityAddTraits(choice.flag("selected") ? .isSelected : [])
+                            .accessibilityIdentifier("someday-project-move-choice-" + String(index))
+                        }
+                        Button { Task { await model.openSomedayProjectSectionCreate() } } label: {
+                            Text("+ " + model.label("viewSections.add")).rnFont(15, .medium)
+                                .foregroundStyle(palette.tint)
+                                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                                .padding(.horizontal, 10).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).disabled(!model.somedayProjectMoveActionsEnabled)
+                        .accessibilityIdentifier("someday-project-move-new-section")
+                    }
+                }
+                .frame(maxHeight: 360).fixedSize(horizontal: false, vertical: true)
+                if let message = model.somedayProjectMoveError {
+                    Text(message).rnFont(13).foregroundStyle(palette.danger).fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("someday-project-move-error")
+                }
+                if model.retryNeeded {
+                    Button(model.label("common.retry")) { Task { await model.retry() } }
+                        .rnFont(14, .semibold).frame(minHeight: 44).disabled(model.busy)
+                        .accessibilityIdentifier("someday-project-move-retry")
+                }
+                Button(dialog.text("cancelLabel")) { model.closeSomedayProjectMove() }
+                    .rnFont(15, .semibold).foregroundStyle(palette.tint).frame(maxWidth: .infinity, minHeight: 44)
+                    .disabled(model.busy || model.retryNeeded).accessibilityIdentifier("someday-project-move-cancel")
+            }
+            .padding(16).frame(maxWidth: 440).background(palette.card, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1)).padding(.horizontal, 24)
+        }
+        .foregroundStyle(palette.text).accessibilityElement(children: .contain).accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { model.closeSomedayProjectMove() }
     }
 
     private func moreButton(_ identifier: String, action: @escaping () async -> Void) -> some View {
@@ -240,7 +318,7 @@ struct SomedayPanel: View {
     @FocusState private var focusedField: String?
     @State private var createFocusedOnce = false
     @State private var taskFocusedOnce = false
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     private var menu: CoreObject { model.someday.object("menu") }
     private var isFilter: Bool { model.somedayPanel == "filters" }
@@ -325,7 +403,7 @@ struct SomedayPanel: View {
             }
             Text(model.somedayPanel == "menu" ? menu.text("moreLabel") : menu.object(model.somedayPanel).text("label"))
                 .rnFont(17, .bold).frame(maxWidth: .infinity, alignment: .leading).accessibilityAddTraits(.isHeader)
-            Button { close() } label: { AppIcon(name: "x", size: 20).frame(width: 44, height: 44) }
+            Button { close() } label: { AppIcon(name: "x", size: 20).frame(width: 44, height: 44).contentShape(Rectangle()) }
                 .buttonStyle(.plain).accessibilityLabel(menu.text("closeLabel")).accessibilityIdentifier("someday-menu-close")
         }
         .frame(minHeight: 44).padding(.bottom, 12)
@@ -630,5 +708,20 @@ struct SomedayPanel: View {
         else if isPicker { model.closeSomedayPicker() }
         else if !isFilter && model.somedayPanel != "menu" { model.somedayPanel = "menu" }
         else { close() }
+    }
+}
+
+struct SomedayItemKey {
+    let identity: String
+    let index: Int
+}
+
+func somedayItemKeys(_ items: [CoreObject]) -> [SomedayItemKey] {
+    var seen: [String: Int] = [:]
+    return items.indices.map { index in
+        let item = items[index], type = item.text("type")
+        let base = type + ":" + (type == "task" ? item.object("row").text("id") : item.text("id"))
+        let occurrence = seen[base, default: 0]; seen[base] = occurrence + 1
+        return SomedayItemKey(identity: base + "#" + String(occurrence), index: index)
     }
 }

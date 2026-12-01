@@ -51,6 +51,8 @@ describe('prepared notification Settings', () => {
         { type: 'dueDateNotificationsEnabled', value: false }, { type: 'weeklyReviewEnabled', value: false },
         { type: 'dailyDigestMorningEnabled', value: false }, { type: 'dailyDigestEveningEnabled', value: false },
         { type: 'weeklyReviewDay', value: 6 }, { type: 'weeklyReviewTime', value: '00:00' },
+        { type: 'dateOnlyStartReminderTime', value: '07:15' }, { type: 'dateOnlyDueReminderTime', value: '18:30' },
+        { type: 'dateOnlyStartReminderTime', value: '' }, { type: 'dateOnlyDueReminderTime', value: '' },
         { type: 'dailyDigestMorningTime', value: '23:59' }, { type: 'dailyDigestEveningTime', value: '08:05' },
     ];
     it.each(edits)('writes only $type and replays the exact same-host reply', async (edit) => {
@@ -65,6 +67,47 @@ describe('prepared notification Settings', () => {
         expect(await env.host.commitPreparedNotificationSetting(envelope)).toEqual(result);
         expect(env.saves()).toBe(1);
         expect(env.data().settings.deviceId).toBeUndefined();
+    });
+
+    it('validates app-store clock edits before any settings mutation and preserves task dates on save', async () => {
+        const data = structuredClone(initial());
+        data.tasks[0].startTime = '2026-09-02';
+        data.tasks[0].dueDate = '2026-09-03';
+        const env = await open(data);
+        const before = structuredClone(useTaskStore.getState().settings);
+        const tasks = structuredClone(useTaskStore.getState()._allTasks);
+        for (const value of ['7:15', '24:00', '12:60', null, false]) {
+            await useTaskStore.getState().updateSettings({ dateOnlyStartReminderTime: value } as never);
+            expect(useTaskStore.getState().settings).toEqual(before);
+            expect(env.saves()).toBe(0);
+        }
+        await useTaskStore.getState().updateSettings({ dateOnlyStartReminderTime: '07:15', dateOnlyDueReminderTime: '18:30' });
+        await flushPendingSave();
+        expect(env.data().settings).toMatchObject({ dateOnlyStartReminderTime: '07:15', dateOnlyDueReminderTime: '18:30' });
+        expect(env.data().tasks).toEqual(tasks);
+        await useTaskStore.getState().updateSettings({ dateOnlyStartReminderTime: '' });
+        await flushPendingSave();
+        expect(env.data().settings).toMatchObject({ dateOnlyStartReminderTime: '', dateOnlyDueReminderTime: '18:30' });
+        expect(env.data().tasks).toEqual(tasks);
+    });
+
+    it('syncs a changed task default once while leaving device notification switches alone', async () => {
+        const data = initial(); data.settings.notificationsEnabled = false;
+        data.settings.syncPreferencesUpdatedAt = { language: AT, gtd: '2099-01-01T00:00:00.000Z' };
+        const env = await open(data);
+        const { request, envelope } = await plan(env, { type: 'taskReminderDefault', value: 'skip' });
+        expect(await env.host.commitPreparedNotificationSetting(envelope)).toMatchObject({ ok: true });
+        const after = structuredClone(env.data());
+        expect(after.settings.taskReminderDefault).toBe('skip');
+        expect(after.settings.notificationsEnabled).toBe(false);
+        expect(Date.parse(after.settings.syncPreferencesUpdatedAt!.gtd!)).toBeGreaterThan(Date.parse(data.settings.syncPreferencesUpdatedAt.gtd));
+        expect(after.settings.syncPreferencesUpdatedAt!.language).toBe(AT);
+        expect(after.tasks).toEqual(data.tasks);
+        expect(env.saves()).toBe(1);
+        expect(env.host.probeNotificationSettingOutcome(request)).toMatchObject({ ok: true });
+        expect(await env.host.commitPreparedNotificationSetting(envelope)).toMatchObject({ ok: true });
+        expect(env.data()).toEqual(after);
+        expect(env.saves()).toBe(1);
     });
 
     it('keeps options/noop pure and distinguishes absent defaults from explicit values', async () => {
@@ -179,7 +222,7 @@ describe('prepared notification Settings', () => {
             { ...request, requestId: 'not-a-uuid' }, { ...request, expected: { present: false, value: 0 } },
             { ...request, expected: { present: true, value: 'x'.repeat(1025) } },
             ...badEdits.map((edit) => ({ ...request, edit }))];
-        // This UUID contains no letters; use an uppercase UUID with an actual alpha cell.
+
         badRequests[3] = { ...request, requestId: 'AAAAAAAA-0000-4000-8000-000000000442' };
         for (const input of badRequests) {
             expect(await env.host.prepareNotificationSetting(input)).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });

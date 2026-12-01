@@ -6,7 +6,7 @@ import { loadTranslations } from './i18n/i18n-loader';
 import { normalizeRecurrenceForLoad } from './recurrence';
 import { WEEKDAY_ORDER } from './recurrence-constants';
 import { applyTaskUpdates } from './store-helpers';
-import { createTaskDraft, setTaskDraftField, type TaskDraft, type TaskDraftField } from './task-draft';
+import { createTaskDraft, setTaskDraftField, taskDraftToChangedUpdatePatch, type TaskDraft, type TaskDraftField } from './task-draft';
 import { getTaskEditorDateIssueLabel } from './task-date-coherence';
 import {
     buildTaskEditUpdatePatch,
@@ -36,6 +36,7 @@ import {
     parseTaskEditorTimeEstimate,
     parseTaskEditorTimeSpent,
     setTaskDraftDate,
+    setTaskDraftReviewTime,
     setTaskDraftTime,
     type TaskDraftRecurrenceEdit,
     type TaskEditorDateField,
@@ -160,8 +161,7 @@ describe('task editor schedule parity with the mobile editor', () => {
         expect(display).toEqual(snapshot.display);
     });
 
-    // The mobile editor after the move: core computes each draft write; React keeps
-    // the picker's pending day and the weekly day selection as UI state.
+
     const replayDateOp = (task: Task, settings: AppSettings, field: TaskEditorDateField, op: string) => {
         const formatDate = createDateFormatter(fixture.formats.us);
         const defaultScheduleTime = normalizeClockTimeInput(settings.gtd?.defaultScheduleTime) || '';
@@ -175,7 +175,7 @@ describe('task editor schedule parity with the mobile editor', () => {
             pending = hasTimeComponent(value) ? safeParseDate(value) : new Date(day);
             edit(target, value);
         };
-        // The picked hour and minute, as a host sends them.
+
         const pickTime = (target: TaskEditorDateField, time: string) => {
             const [hours, minutes] = time.split(':').map(Number);
             edit(target, setTaskDraftTime(draft[target], { hours, minutes }, pending));
@@ -186,7 +186,7 @@ describe('task editor schedule parity with the mobile editor', () => {
             const patch = control && getTaskDraftRelativeStartEdit(draft.dueDate, control.amount, control.unit);
             if (patch) draft = applyFields(draft, patch);
         };
-        // Only the picked local day matters.
+
         const day = (value: string) => {
             const [year, month, date] = value.split('-').map(Number);
             return new Date(year, month - 1, date, 12, 0, 0);
@@ -255,8 +255,8 @@ describe('task editor schedule parity with the mobile editor', () => {
         }
         expect(Object.keys(ops).length).toBeGreaterThan(600);
         expect(ops).toEqual(dst.ops);
-        // Spelled out: 02:30 does not exist on 2027-03-14 and becomes 03:30; on 2027-03-20
-        // (picked while today is 2027-03-14) it stays 02:30; 23:30 stays on its own day.
+
+
         const due = (key: string) => (dst.ops[key] as [string[]])[0][1];
         expect(safeParseDate(due('2027-03-14T10:00:00|spring-day|plain|dueDate|time:02:30'))?.getHours()).toBe(3);
         expect(safeParseDate(due('2027-03-14T10:00:00|spring-week|plain|dueDate|time:02:30'))?.getHours()).toBe(2);
@@ -277,7 +277,7 @@ describe('task editor schedule parity with the mobile editor', () => {
             draft = applyFields(draft, next);
         };
         for (const rawStep of op.split('+')) {
-            // "weekday:MO+TH" presses Monday, then Thursday.
+
             const step = WEEKDAY_ORDER.includes(rawStep as RecurrenceWeekday) ? `weekday:${rawStep}` : rawStep;
             const [name, arg] = [step.slice(0, step.indexOf(':') === -1 ? step.length : step.indexOf(':')), step.slice(step.indexOf(':') + 1)];
             if (name === 'rule') {
@@ -308,7 +308,7 @@ describe('task editor schedule parity with the mobile editor', () => {
             }
         }
         const display = recurrenceDisplay(task, draft, weekdays, formatDate);
-        // The interval input keeps the text as typed until it is left.
+
         if (typedInterval !== null && draft.recurrence) display.interval = [typedInterval];
         return [encodeDraft(draft), display];
     };
@@ -336,7 +336,7 @@ describe('task editor schedule parity with the mobile editor', () => {
             expected[key] = value;
         }
         expect(ops).toEqual(expected);
-        // The native review's case, spelled out: Weekly with COUNT=5, then Daily.
+
         expect((snapshot.ops['weekly-count|plain|recurrence|rule:recurrence.daily'][0] as string[])[6]).toBe('FREQ=DAILY;COUNT=5');
     });
 
@@ -381,7 +381,7 @@ describe('task editor schedule parity with the mobile editor', () => {
                 const input = typed.slice('type:'.length);
                 const parsed = parseTaskEditorTimeEstimate(input);
                 if (parsed) expect(parsed, key).toBe(value);
-                // A text that does not parse keeps the estimate, and leaving the input restores its text.
+
                 if (!parsed && blur) expect(text, key).toEqual([formatTimeEstimateLabel(value as never)]);
                 if (!blur || parsed) expect(text, key).toEqual([input]);
             } else if (step === 'spent' && typed) {
@@ -519,19 +519,30 @@ describe('task editor schedule rules', () => {
             .toBe(new Date(2026, 8, 25, 16, 20).toString());
     });
 
+    it.each([
+        ['2027-03-20', 14, 30, '2027-03-20T14:30'],
+        ['2027-03-14', 2, 30, '2027-03-14T03:30'],
+        ['2027-11-07', 1, 30, '2027-11-07T01:30'],
+        [undefined, 14, 30, '2027-03-14T14:30'],
+    ] as const)('keeps review clock edits as local wall time for %s', (value, hours, minutes, expected) => {
+        const picked = setTaskDraftReviewTime(value, { hours, minutes }, formatDate, new Date(2027, 2, 14, 10));
+        expect(picked).toBe(expected);
+        expect(getTaskDraftDateOnly(picked, formatDate)).toBe(expected.slice(0, 10));
+    });
+
     it('moves a relative start with its due date and ends the link on a hand-set start', () => {
         const draft = createTaskDraft({ ...base, dueDate: '2026-09-28', startTime: '2026-09-26', relativeStartOffset: { amount: -2, unit: 'day' } });
         const moved = setTaskDraftField(draft, 'dueDate', '2026-10-05');
         expect(moved).toMatchObject({ startTime: '2026-10-03', relativeStartOffset: { amount: -2, unit: 'day' } });
         expect(setTaskDraftField(draft, 'dueDate', '').relativeStartOffset).toBeUndefined();
-        // Hours cannot be computed before a date-only due: the link ends.
+
         const hours = createTaskDraft({ ...base, dueDate: '2026-09-28T18:00', startTime: '2026-09-28T15:00', relativeStartOffset: { amount: -3, unit: 'hour' } });
         expect(setTaskDraftField(hours, 'dueDate', '2026-09-28')).toMatchObject({ startTime: '2026-09-28T15:00', relativeStartOffset: undefined });
         expect(setTaskDraftField(draft, 'startTime', '2026-09-25').relativeStartOffset).toBeUndefined();
-        // The start the link computes keeps it, so "offset, then its start" writes both.
+
         const relative = applyFields(createTaskDraft({ ...base, dueDate: '2026-09-28' }), getTaskDraftRelativeStartEdit('2026-09-28', 1, 'week')!);
         expect(relative).toMatchObject({ startTime: '2026-09-21', relativeStartOffset: { amount: -1, unit: 'week' } });
-        // The editor's start controls end the link even on the computed start.
+
         expect(applyFields(draft, getTaskDraftDateEdit('startTime', '2026-09-26')).relativeStartOffset).toBeUndefined();
     });
 
@@ -543,7 +554,7 @@ describe('task editor schedule rules', () => {
         expect(applyTaskUpdates(stored, patch, '2026-09-23T14:00:00.000Z').updatedTask).toMatchObject({
             dueDate: '2026-10-05', startTime: '2026-10-03', relativeStartOffset: { amount: -2, unit: 'day' },
         });
-        // An unrelated edit does not send the link.
+
         const titled = setTaskDraftField(createTaskDraft(stored), 'title', 'Renamed');
         expect(buildTaskEditUpdatePatch({ draft: titled, checklist: undefined, attachments: undefined }, stored)).toEqual({ title: 'Renamed' });
     });
@@ -564,9 +575,7 @@ describe('task editor schedule rules', () => {
     });
 });
 
-// Literal output oracle captured from the unmodified RN caller at 2d62a09a.
-// The cleared-date expectation includes date-less daily projection (#1322).
-// Existing schedule/model fixture JSON remains byte-for-byte unchanged.
+
 describe('task editor recurrence calendar preview parity', () => {
     const originalTZ = process.env.TZ;
     beforeAll(() => { process.env.TZ = 'America/New_York'; });
@@ -601,5 +610,139 @@ describe('task editor recurrence calendar preview parity', () => {
         expect(getTaskEditorRecurrenceCalendarPreviewHint({ task: null, draft, t: () => 'Localized preview', formatDate: format, now }))
             .toBe('Localized preview: localized date.');
         expect(format).toHaveBeenCalledWith('2026-10-02', 'PP');
+    });
+});
+
+
+describe('task reminder policy controls', () => {
+    const task: Task = { id: 'policy', title: 'Task', status: 'next', tags: [], contexts: [],
+        createdAt: '2026-10-14', updatedAt: '2026-10-14', dueDate: '2026-10-15T10:00', repeatReminderMinutes: 15 };
+    it.each([
+        ['inherit', 'send', true], ['inherit', 'skip', false],
+        ['send', 'skip', true], ['skip', 'send', false],
+    ] as const)('resolves %s against %s without changing the saved repeat', (reminderPolicy, taskReminderDefault, showRepeat) => {
+        const draft = createTaskDraft({ ...task, reminderPolicy });
+        const before = structuredClone(draft);
+        const model = getTaskEditorReminders(draft, (key) => key, { taskReminderDefault, notificationsEnabled: false });
+        expect(model.policyOptions.map((option) => option.value)).toEqual(['inherit', 'send', 'skip', 'start', 'due']);
+        expect(model.policyOptions.filter((option) => option.selected).map((option) => option.value)).toEqual([reminderPolicy]);
+        expect(model.policyOptions[0].label).toBe(`Use default (${taskReminderDefault === 'skip' ? 'Skip' : 'Send'})`);
+        expect(model.showRepeat).toBe(showRepeat);
+        expect(model.hint).toContain('explicit time');
+        expect(model.disabledHint).toContain('turned off');
+        expect(draft).toEqual(before);
+    });
+    it.each(['start', 'due'] as const)('shows only the %s advance and preserves hidden settings', (reminderPolicy) => {
+        const draft = createTaskDraft({ ...task, startTime: '2026-10-15T09:00', reminderPolicy,
+            suppressMindwtrReminders: true, startReminderLeadMinutes: 15, dueReminderLeadMinutes: 30 });
+        const before = structuredClone(draft);
+        const model = getTaskEditorReminders(draft, (key) => key, { taskReminderDefault: 'skip' });
+        expect(model.policyValueLabel).toBe(reminderPolicy === 'start' ? 'Start only' : 'Due only');
+        expect(model.policyOptions.filter((option) => option.selected).map((option) => option.value)).toEqual([reminderPolicy]);
+        expect(model.startAdvance?.enabled ?? false).toBe(reminderPolicy === 'start');
+        expect(model.showDueAdvance).toBe(reminderPolicy === 'due');
+        expect(model.showAdvance).toBe(reminderPolicy === 'due');
+        expect(model.showRepeat).toBe(false);
+        expect(model.hint).toContain('or its advance time instead');
+        expect(model.hint).toContain('Repeat reminders are ignored');
+        expect(draft).toEqual(before);
+        const restored = getTaskEditorReminders(setTaskDraftField(draft, 'reminderPolicy', 'send'), (key) => key);
+        expect(restored.startAdvance?.valueLabel).toBe('15 min before');
+        expect(restored.advanceValueLabel).toBe('30 min before');
+        expect(restored.repeatValueLabel).toBe('Every 15 min');
+        expect(restored.showRepeat).toBe(true);
+    });
+
+    it.each(['start', 'due'] as const)('keeps %s-only inactive without a matching explicit time', (reminderPolicy) => {
+        const draft = createTaskDraft({ ...task, startTime: '2026-10-15', dueDate: '2026-10-15', reminderPolicy });
+        const model = getTaskEditorReminders(draft, (key) => key);
+        expect(model.startAdvance).toBeNull();
+        expect(model.showAdvance).toBe(false);
+        expect(model.showRepeat).toBe(false);
+        expect(draft.startTime).toBe('2026-10-15');
+        expect(draft.dueDate).toBe('2026-10-15');
+    });
+
+    it('exposes date-only defaults and Skip without changing the draft', () => {
+        const draft = createTaskDraft({ ...task, startTime: '2026-10-15', dueDate: '2026-10-16', reminderPolicy: 'send' });
+        const before = structuredClone(draft);
+        const model = getTaskEditorReminders(draft, (key) => key, {
+            dateOnlyStartReminderTime: '08:00', dateOnlyDueReminderTime: '09:00',
+        });
+        expect(model.showSkip).toBe(true);
+        expect(model.startAdvance?.enabled).toBe(true);
+        expect(model.showAdvance).toBe(true);
+        expect(model.showRepeat).toBe(true);
+        expect(model.hint).toContain('Start reminder: 08:00');
+        expect(model.hint).toContain('Due reminder: 09:00');
+        expect(model.policyOptions.some((option) => option.value === 'skip')).toBe(true);
+        const skipped = getTaskEditorReminders({ ...draft, reminderPolicy: 'skip' }, (key) => key, {
+            dateOnlyStartReminderTime: '08:00', dateOnlyDueReminderTime: '09:00',
+        });
+        expect(skipped.showSkip).toBe(true);
+        expect(skipped.showAdvance).toBe(false);
+        expect(skipped.showRepeat).toBe(false);
+        expect(draft).toEqual(before);
+    });
+
+    it('ignores date-only defaults for explicit times and invalid preferences', () => {
+        const timed = getTaskEditorReminders(createTaskDraft(task), (key) => key, { dateOnlyDueReminderTime: '09:00' });
+        expect(timed.hint).not.toContain('date-only default');
+        const dateOnly = getTaskEditorReminders(createTaskDraft({ ...task, dueDate: '2026-10-15' }), (key) => key, {
+            dateOnlyDueReminderTime: '25:00',
+        });
+        expect(dateOnly.showSkip).toBe(false);
+        expect(dateOnly.showAdvance).toBe(false);
+        expect(dateOnly.showRepeat).toBe(false);
+    });
+
+    it('keeps date-only reminders out of the controls and never invents a time', () => {
+        const draft = createTaskDraft({ ...task, dueDate: '2026-10-15', reminderPolicy: 'send' });
+        const model = getTaskEditorReminders(draft, (key) => key);
+        expect(model.showSkip).toBe(false);
+        expect(model.showRepeat).toBe(false);
+        expect(draft.dueDate).toBe('2026-10-15');
+    });
+});
+
+
+describe('advance reminder editor', () => {
+    const task: Task = { id: 'advance', title: 'advance', status: 'next', tags: [], contexts: [],
+        createdAt: '2026-10-14', updatedAt: '2026-10-14', dueDate: '2026-10-15T10:00' };
+    const t = (key: string) => key;
+    it('defaults Off and offers the bounded presets with human labels', () => {
+        const model = getTaskEditorReminders(createTaskDraft(task), t);
+        expect(model.showAdvance).toBe(true);
+        expect(model.advanceValueLabel).toBe('Off');
+        expect(model.advanceOptions.map(({ value }) => value)).toEqual([0, 5, 15, 30, 60, 120, 1440, 2880, 10080]);
+        expect(model.advanceOptions.map(({ label }) => label)).toEqual(['Off', '5 min before', '15 min before', '30 min before', '1 hour before', '120 min before', '1 day before', '2 days before', '1 week before']);
+    });
+    it('shows a valid stored nonpreset without offering custom input', () => {
+        const model = getTaskEditorReminders(createTaskDraft({ ...task, dueReminderLeadMinutes: 90 }), t);
+        expect(model.advanceValueLabel).toBe('90 min before');
+        expect(model.advanceOptions.filter(({ selected }) => selected)).toEqual([{ value: 90, label: '90 min before', selected: true }]);
+    });
+    it('keeps the option through date-only or skipped reminders, with an explanation', () => {
+        const draft = createTaskDraft({ ...task, dueReminderLeadMinutes: 1440 });
+        for (const inactive of [setTaskDraftField(draft, 'dueDate', '2026-10-15'), setTaskDraftField(draft, 'dueDate', ''), setTaskDraftField(draft, 'reminderPolicy', 'skip')]) {
+            const model = getTaskEditorReminders(inactive, t);
+            expect(model.showAdvance).toBe(false);
+            expect(model.advanceHint).toBeTruthy();
+            expect(inactive.dueReminderLeadMinutes).toBe(1440);
+            expect(model.advanceOptions.find(({ selected }) => selected)?.value).toBe(1440);
+        }
+    });
+    it('saves, reloads and explicitly clears without changing the deadline or repeat', () => {
+        const saved = { ...task, repeatReminderMinutes: 15 };
+        const chosen = setTaskDraftField(createTaskDraft(saved), 'dueReminderLeadMinutes', 30);
+        const updates = taskDraftToChangedUpdatePatch(chosen, saved);
+        expect(updates).toMatchObject({ dueReminderLeadMinutes: 30 });
+        const reloaded = createTaskDraft({ ...saved, ...updates });
+        expect(getTaskEditorReminders(reloaded, t).advanceValueLabel).toBe('30 min before');
+        const off = setTaskDraftField(reloaded, 'dueReminderLeadMinutes', 0);
+        const cleared = { ...saved, ...updates, ...taskDraftToChangedUpdatePatch(off, { ...saved, ...updates }) };
+        expect(createTaskDraft(cleared).dueReminderLeadMinutes).toBe(0);
+        expect(cleared.dueDate).toBe(saved.dueDate);
+        expect(cleared.repeatReminderMinutes).toBe(15);
     });
 });

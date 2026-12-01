@@ -47,6 +47,25 @@ describe('resolveAttachmentReadPath', () => {
         managedDataDirMock.mockResolvedValue('/new-profile');
     });
 
+    it.each([
+        '\\\\host\\share\\report.pdf',
+        '//host/share/report.pdf',
+        '\\\\?\\UNC\\host\\share\\report.pdf',
+        '\\\\.\\C:\\report.pdf',
+        'file://host/share/report.pdf',
+        'file:////host/share/report.pdf',
+        'file:///%2fhost/share/report.pdf',
+        'file:///%5c%5chost/share/report.pdf',
+        'C:\\report.pdf:payload.cmd',
+        'C:\\NUL.pdf',
+        'C:\\CON .txt',
+        'C:\\report.cmd.\\safe.pdf',
+    ])('rejects %s before probing the filesystem', async (uri) => {
+        await expect(resolveAttachmentReadPath(uri, 'remote')).rejects.toThrow('Only local file paths');
+        expect(existsMock).not.toHaveBeenCalled();
+        expect(managedDataDirMock).not.toHaveBeenCalled();
+    });
+
     it('keeps the recorded path whenever it still resolves', async () => {
         existsMock.mockResolvedValue(true);
         expect(await resolveAttachmentReadPath('/old-profile/attachments/a1.pdf', 'a1'))
@@ -55,8 +74,8 @@ describe('resolveAttachmentReadPath', () => {
     });
 
     it('falls back to the current managed dir when the recorded path is stale', async () => {
-        // #1038: a moved portable profile strands every absolute attachment URI
-        // even though the file travelled along inside attachments/.
+
+
         existsMock.mockImplementation(async (path) => path === '/new-profile/attachments/a1.pdf');
         expect(await resolveAttachmentReadPath('/old-profile/attachments/a1.pdf', 'a1'))
             .toBe('/new-profile/attachments/a1.pdf');
@@ -88,9 +107,7 @@ describe('resolveAttachmentReadPath', () => {
         expect(existsMock).toHaveBeenCalledTimes(1);
     });
 
-    // #1245 moved an installed Windows/macOS profile's managed folders from
-    // <root>/ down into <root>/data/. Audio captures are the case the #1038
-    // fallback cannot reach: the file name is a timestamp, never the attachment id.
+
     it('re-homes a capture recorded at the flat profile root into the data subfolder', async () => {
         managedDataDirMock.mockResolvedValue('/os-data/mindwtr/data');
         const moved = '/os-data/mindwtr/data/audio-captures/mindwtr-audio-1756-abc.wav';

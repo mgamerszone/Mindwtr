@@ -1,5 +1,86 @@
-// Split from i18n-translations.ts to make community translation contributions easier.
+
 export const en: Record<string, string> = {
+    "projects.calendarLimit": "Showing the first 200 matches. Search to find another event.",
+    "projects.calendarTitle": "Calendar",
+    "projects.calendarLink": "Link calendar event",
+    "projects.calendarReplace": "Replace linked event",
+    "projects.calendarUnlink": "Unlink calendar event",
+    "projects.calendarScheduled": "Scheduled next step",
+    "projects.calendarElapsed": "Review event outcome",
+    "projects.calendarUnavailable": "Calendar unavailable · Last known event details",
+    "projects.calendarHelp": "Link an existing event as this project’s scheduled next step. Calendar events stay read-only.",
+    "projects.calendarWindow": "Upcoming events · next 90 days",
+    "projects.calendarEmpty": "No upcoming events in enabled calendar feeds.",
+    "projects.calendarLoadFailed": "Calendar events could not be loaded. Close and try again.",
+    "projects.calendarSaveFailed": "Calendar reference could not be saved. Try again.",
+    "projects.calendarReviewStep": "Review scheduled next step",
+    "projects.calendarLastKnown": "Last known event details",
+
+    "quickAdd.invalidReminderCommand": "Invalid reminder: use a supported duration and an explicit date and time",
+    "taskEdit.startAdvanceReminderLabel": "Before start",
+    "taskEdit.advanceReminderLabel": "Advance reminder",
+    "taskEdit.advanceReminderMinutes": "{count} min before",
+    "taskEdit.advanceReminderHour": "1 hour before",
+    "taskEdit.advanceReminderDay": "1 day before",
+    "taskEdit.advanceReminderTwoDays": "2 days before",
+    "taskEdit.advanceReminderWeek": "1 week before",
+    "taskEdit.advanceReminderNeedsDueTime": "Add a due date and time to set an advance reminder.",
+    "taskEdit.advanceReminderSkipped": "Enable start/due reminders for this task to use an advance reminder.",
+    "settings.speechUseGemini": "Use Gemini",
+    "settings.speechNativeUnsupported": "This speech provider is not supported here yet. Select Gemini, OpenAI or Whisper to use voice capture.",
+    "settings.speechGeminiDisclosure": "Recordings are sent directly to Gemini for transcription. Mindwtr does not collect them.",
+    "settings.speechGeminiCredentialShared": "This Gemini API key is also used by Gemini text AI on this device.",
+    "settings.speechOpenAIDisclosure": "Recordings are sent directly to OpenAI or your configured transcription server. In smart mode, the transcript is also sent to OpenAI when an API key is available. Mindwtr does not collect this data.",
+    "settings.speechOpenAICredentialShared": "This API key is also used by OpenAI text AI on this device and sent to the configured transcription server.",
+    "quickAdd.audioStopAndSave": "Stop & save",
+    "quickAdd.audioTooLarge": "Recording is too large. Try a shorter recording.",
+    "quickAdd.audioNoSpeech": "No speech was found in the recording.",
+    "quickAdd.audioNotRetained": "Audio retention is off. Transcription will not resume after restarting the app.",
+    "quickAdd.audioSingleTaskOnly": "A recording can be saved to one task. Remove extra task lines.",
+    "settings.aiConfigureTextAssistant": "Configure text assistant",
+    "settings.aiRefreshModels": "Refresh models",
+    "settings.aiCredentialPresent": "API key available",
+    "settings.aiCredentialMissing": "No API key saved",
+    "settings.aiConsentRecordFailed": "Your agreement was accepted, but could not be saved on this device. You may be asked again.",
+    "settings.aiConfigurationSaved": "AI settings saved",
+    "settings.aiCredentialSaved": "API key saved",
+    "settings.aiCredentialCleared": "API key cleared",
+    "settings.gmailCapture": "Gmail",
+    "settings.gmailCaptureDesc": "Connect Google and capture emails from a label you choose.",
+    "settings.gmailCaptureDisclosure": "Google grants read-only access to your whole mailbox, even though Mindwtr imports only emails with your selected label. Mindwtr never changes email or labels. Imported sender and email text become ordinary task data and may enter your configured sync, backups, exports, or optional AI features. Only use a designated test account.",
+    "settings.gmailCaptureUnavailable": "Gmail capture is unavailable in this build.",
+    "settings.gmailCaptureConnect": "Connect Gmail",
+    "settings.gmailCaptureConnecting": "Waiting for Google…",
+    "settings.gmailCaptureCancel": "Cancel connection",
+    "settings.gmailCaptureReconnect": "Reconnect Gmail",
+    "settings.gmailCaptureDisconnect": "Disconnect Gmail",
+    "settings.gmailCaptureDisconnected": "Gmail disconnected. Existing tasks were kept.",
+    "settings.gmailCaptureRevokeManually": "Local credentials were removed. Google could not confirm revocation; remove Mindwtr access in your Google Account permissions.",
+    "settings.gmailCaptureAccount": "Connected account",
+    "settings.gmailCaptureLabel": "Gmail label",
+    "settings.gmailCaptureChooseLabel": "Choose a label",
+    "settings.gmailCaptureLabelHint": "Create a label in Gmail first if needed. Selecting a label does not start import; confirm with Start capture.",
+    "settings.gmailCaptureSave": "Start capture / save label",
+    "settings.gmailCaptureSaving": "Saving…",
+    "settings.gmailCaptureActive": "Capturing emails from the saved label.",
+    "settings.gmailCapturePaused": "Capture is paused until you confirm a label.",
+    "settings.gmailCaptureCheckNow": "Check now",
+    "settings.gmailCaptureChecking": "Checking…",
+    "settings.gmailCaptureLastChecked": "Last checked",
+    "settings.gmailCaptureNeverChecked": "Not checked yet",
+    "settings.gmailCaptureImportedCount": "Imported {{count}} emails",
+    "settings.gmailCaptureFailed": "Gmail capture failed. Try again.",
+    "settings.gmailCaptureAuthFailed": "Reconnect Gmail to restore access.",
+    "settings.gmailCaptureNetworkFailed": "Gmail is temporarily unreachable. Capture will retry later.",
+    "settings.gmailCaptureConfigFailed": "Check your Gmail label and connection.",
+    "settings.gmailCaptureStorageFailed": "Gmail capture could not save securely. Check secure storage and available disk space.",
+    "settings.gmailCaptureReceiptsReset": "Gmail capture's record of saved emails was damaged, so it was reset and capture is off. Choose a label and start capture again.",
+    "settings.gmailCaptureCancelled": "Gmail connection cancelled.",
+
+    "task.addToChecklist": "Add to checklist…",
+
+    "task.addedToChecklist": "Added to checklist",
+
     "task.expandChecklist": "Turn checklist items into project tasks",
     "task.keepChecklistDescription": "Keep the original task and its checklist inside the project.",
     "task.expandChecklistDescription": "Create one task per checklist item, keeping their order and checked state. Move notes, attachments and dates to the new project; keep tags and contexts on the new tasks. The original goes to Trash. Focus is not copied. You can undo this conversion.",
@@ -24,23 +105,32 @@ export const en: Record<string, string> = {
     "settings.mcpPrivacy": "The connection stays on this computer. Your AI client may send task data to a remote service; this does not make the AI entirely local.",
     "settings.mcpRunning": "Running",
     "settings.mcpStopped": "Stopped",
-    "settings.mcpAllowWrite": "Allow changes",
-    "settings.mcpAllowWriteDesc": "Allow connected AI clients to add, edit, complete, and delete tasks, and to add, edit, or delete projects. Off means read-only access.",
+    "settings.mcpAllowWrite": "Allow task and project edits",
+    "settings.mcpAllowWriteDesc": "Allow connected AI clients to add, edit, complete, and restore tasks, and to add or edit projects. Archiving and deletion have separate permissions in Advanced.",
+    "settings.mcpAllowArchive": "Allow archiving",
+    "settings.mcpAllowArchiveDesc": "Allow connected AI clients to archive tasks and projects without deleting them.",
+    "settings.mcpAllowDelete": "Allow deletion",
+    "settings.mcpAllowDeleteDesc": "Allow connected AI clients to delete tasks and projects.",
+    "settings.mcpPort": "MCP port",
+    "settings.mcpPortDesc": "Choose a port from 1024 to 65535. Saving restarts the server and requires updating your AI client connection.",
     "settings.mcpCopyHint": "Connection details include a private access token. Share them only with an AI client you trust.",
     "settings.mcpCopy": "Copy connection details",
+    "settings.mcpCopyCodex": "Copy for Codex",
     "settings.mcpRotate": "Regenerate access token",
     "settings.mcpRotateHint": "Regenerating revokes all old connections. Update your AI client with the new connection details.",
     "settings.mcpCopied": "Connection details copied.",
     "settings.mcpCopyFailed": "Could not copy connection details.",
     "settings.mcpTokenRotated": "Access token regenerated. Old connections are revoked.",
-    "settings.mcpError.port_in_use": "Port 8722 is in use. Close the other listener and retry.",
+    "settings.mcpError.port_in_use": "The selected port is in use. Choose another port in Advanced, or close the other listener and retry.",
+    "settings.mcpError.invalid_port": "Enter a whole-number port from 1024 to 65535.",
     "settings.mcpError.start_failed": "The MCP server could not start. Try again.",
     "settings.mcpError.exited": "The MCP server stopped unexpectedly. Try again.",
     "settings.mcpError.config_failed": "Could not load or save the MCP configuration. Try again.",
     'settings.archiveRetention': 'Archive retention',
-    'settings.archiveRetentionDesc': 'Automatically remove archived tasks and projects, including cancelled items, after a chosen number of days. This setting syncs across devices.',
-    'settings.archiveRetentionSafety': 'Removal is permanent in your current library; turning this off does not restore items. Backups, exports, and sync provider history are unchanged. Older archived items without an archive date get a fresh full period when enabled.',
+    'settings.archiveRetentionDesc': 'Automatically remove archived tasks and projects after a set number of days.',
+    'settings.archiveRetentionSafety': 'Removal is permanent. Backups and sync history are not changed.',
     'settings.archiveRetentionCurrent': 'Current setting',
+    'settings.archiveRetentionLearnMore': 'Learn more',
     'settings.archiveRetentionDays': '{days} days',
     'settings.archiveRetentionDaysLabel': 'Remove after days',
     'settings.archiveRetentionNever': 'Never',
@@ -89,6 +179,28 @@ export const en: Record<string, string> = {
     'sandbox.confirmTitle': "Enter sandbox?",
     'sandbox.confirmDescription': "Use fictional tasks and projects to record a bug or give a demo. Your personal data stays separate. Sandbox changes are discarded when you exit.",
     'sandbox.enter': "Enter sandbox",
+    'workspaces.title': "Workspaces",
+    'workspaces.description': "Keep separate tasks, attachments, sync servers and settings on this computer. One workspace is open at a time, and only the open one syncs and sends reminders.",
+    'workspaces.defaultName': "Default",
+    'workspaces.open': "Open",
+    'workspaces.add': "Add workspace",
+    'workspaces.namePlaceholder': "Workspace name",
+    'workspaces.switch': "Switch",
+    'workspaces.switchTitle': "Switch workspace?",
+    'workspaces.switchDesc': "Mindwtr restarts to open {{name}}.",
+    'workspaces.switchNow': "Switch now",
+    'workspaces.createdTitle': "Workspace added",
+    'workspaces.later': "Later",
+    'workspaces.saveFailed': "Your changes could not be saved, so the workspace was not switched. Try again.",
+    'workspaces.failed': "The workspace could not be changed.",
+    'workspaces.deleteTitle': "Delete {{name}}?",
+    'workspaces.deleteDesc': "This removes the workspace's local tasks, attachments and settings from this computer. Nothing changes on its sync server.",
+    'workspaces.dataFolder': "Data folder",
+    'workspaces.cliHint': "The MCP server and command line open the default workspace. For another workspace, pass its mindwtr.db file with --db.",
+    'workspaces.unavailable': "Workspaces are unavailable until Mindwtr finishes moving its profile folder. Restart Mindwtr and try again.",
+    'workspaces.unreadable': "The workspace list could not be read, so the default workspace opened. Check workspaces.toml in the Mindwtr config folder.",
+    'workspaces.iCloudDefaultOnly': "iCloud sync is available only in the default workspace.",
+    'workspaces.switcherLabel': "Workspace",
     'sandbox.title': "Sandbox · Sample data",
     'sandbox.exit': "Exit sandbox",
     'sandbox.reset': "Reset sample data",
@@ -109,7 +221,7 @@ export const en: Record<string, string> = {
         'settings.automationCaptureCopyFailed': "Couldn't copy the capture token.",
         'settings.automationCaptureLoadFailed': "Couldn't load automation capture settings.",
         'settings.automationCaptureUpdateFailed': "Couldn't update automation capture settings.",
-        // App
+
         'app.name': 'Mindwtr',
         'app.closeStillSavingTitle': 'Mindwtr is still saving',
         'app.closeStillSavingBody': 'Mindwtr has not finished saving your recent changes. Close anyway? Unsaved changes will be lost.',
@@ -117,6 +229,12 @@ export const en: Record<string, string> = {
         'donationPrompt.body': "Mindwtr has no ads, tracking, or paywalls. It is built by one person and supported by people who find it useful. If it helps you stay clear, a small donation helps keep it improving.",
         'donationPrompt.dismiss': "Maybe later",
         'donationPrompt.action': "Support Mindwtr",
+        'updateReminder.title': "Update available",
+        'updateReminder.body': "Mindwtr {{latestVersion}} is available. You are using {{currentVersion}}. Update when you have a minute to keep fixes and improvements current.",
+        'updateReminder.updateNow': "Update now",
+        'updateReminder.viewRelease': "View release",
+        'common.notNow': "Not now",
+        'announcement.dismiss': "Dismiss announcement",
         'settings.donateLinkValue': "Donate",
         'settings.documentationLinkValue': "Docs",
         'markdown.copyCode': 'Copy code',
@@ -124,7 +242,7 @@ export const en: Record<string, string> = {
         'markdown.openLinkFailed': "Could not open this link. Make sure the app that handles it is installed. You can copy the link and open it there.",
         'markdown.copyLinkFailed': "Could not copy this link.",
 
-        // Navigation
+
         'nav.main': 'Main',
         'nav.inbox': 'Inbox',
         'nav.board': 'Board View',
@@ -143,6 +261,11 @@ export const en: Record<string, string> = {
         'timeline.dateEditFailed': "Could not update dates. Check the date range and try again.",
         'timeline.dateUndoConflict': "Dates changed since this edit. Undo was skipped.",
         'timeline.dateUndoFailed': "Could not undo date changes. Try again.",
+        "timeline.reorderTask": "Reorder task",
+        "timeline.reorderProject": "Reorder project",
+        "timeline.reorderConflict": "Order changed elsewhere. Try again.",
+        "timeline.reorderFailed": "Could not save the new order. Try again.",
+        "timeline.reorderInstructions": "Press Space to pick up a row, Up or Down to move within its group, Space to drop, or Escape to cancel.",
         'nav.projects': 'Projects',
         'nav.contexts': 'Contexts',
         'nav.next': 'Next Actions',
@@ -166,12 +289,12 @@ export const en: Record<string, string> = {
         'nav.sectionOrganize': 'Organize',
         'nav.sectionArchive': 'Archive',
 
-        // Accessibility
+
         'accessibility.skipToContent': 'Skip to content',
         'accessibility.mainContent': 'Main content',
 
-        // Quick Add
-        'quickAdd.help': 'Quick add supports /start:<when>, /due:<when>, /review:<when>, /estimate:45m, /note:<text>, /link:<url>, /energy:<level>, /priority:<level>, /next, /* focus, /area:<name> or !Area, @context, #tag, +Project, %Person (or %"Full Name"). Due dates stay date-only unless you include a time.',
+
+        'quickAdd.help': 'Quick add supports /start:<when>, /due:<when>, /review:<when>, /remind-due:1d, /remind-start:30m, /estimate:45m, /note:<text>, /link:<url>, /energy:<level>, /priority:<level>, /next, /* focus, /area:<name> or !Area, @context, #tag, +Project, %Person (or %"Full Name"). Due dates stay date-only unless you include a time.',
         'quickAdd.example': 'e.g. Call mom /due:tomorrow @phone',
         'quickAdd.pastedImageTitle': 'Screenshot',
         'quickAdd.pastedImageSaving': 'Attaching image...',
@@ -180,7 +303,10 @@ export const en: Record<string, string> = {
         'quickAdd.pastedImagesAttached': '{{count}} images attached',
         'quickAdd.inlineHint': 'Try: Call mom /due:tomorrow 5pm @phone #family',
         'quickAdd.syntaxHelp': 'Quick Add syntax help',
+        'quickAdd.pasteImagesHint': 'Paste images or screenshots with {{shortcut}} to attach them.',
         'quickAdd.placeholder': 'Add a task… use @context +Project #tag',
+        'quickAdd.destinationUnavailable': "Destination unavailable. Choose another destination.",
+        "quickAdd.destinationNeedsSelection": "Choose a destination to save.",
         'quickAdd.addAnother': 'Add another',
         'quickAdd.inputLabel': 'Task title',
         'quickAdd.inputHint': 'Type a task title, then press add or the return key.',
@@ -190,6 +316,7 @@ export const en: Record<string, string> = {
         'quickAdd.audioRecording': 'Recording...',
         'quickAdd.audioReady': 'Recording ready to save.',
         'quickAdd.audioQueued': 'Saved. Audio will be transcribed when you open Mindwtr.',
+        'quickAdd.textQueued': 'Saved. Your task will be added when Mindwtr opens.',
         'quickAdd.audioProcessing': 'Processing audio capture...',
         'quickAdd.audioSavingSpeechToText': 'Saving the recording and applying speech-to-text.',
         'quickAdd.audioNoteTitle': 'Audio Note',
@@ -208,10 +335,10 @@ export const en: Record<string, string> = {
         'quickAdd.bulkCreateError': 'Could not create all tasks.',
         'quickAdd.saveAndEdit': 'Save & edit',
 
-        // Checklist
+
         'checklist.progress': 'Checklist progress',
 
-        // Keybindings (Desktop)
+
         'keybindings.helpTitle': 'Keyboard Shortcuts',
         'keybindings.helpSubtitle': 'Press Esc to close',
         'keybindings.styleLabel': 'Keybinding Style',
@@ -266,7 +393,7 @@ export const en: Record<string, string> = {
         'keybindings.list.toggleDetails': 'Toggle list details',
         'keybindings.list.toggleDensity': 'Toggle density',
 
-        // Tabs (Mobile)
+
         'tab.inbox': 'Inbox',
         'tab.next': 'Focus',
         'tab.board': 'Board',
@@ -275,7 +402,7 @@ export const en: Record<string, string> = {
         'tab.calendar': 'Calendar',
         'tab.review': 'Review',
 
-        // List Views
+
         'list.inbox': 'Inbox',
         'list.todo': 'Todo',
         'list.inProgress': 'In Progress',
@@ -292,8 +419,9 @@ export const en: Record<string, string> = {
         'list.confirmBatchDelete': 'Delete selected tasks?',
         'list.taskDeleted': 'Task deleted',
         'list.taskCopied': 'Task copied to clipboard',
+    'task.copyDetails': "Copy task details",
         'task.copyTitle': 'Copy Title',
-        "task.copyTaskLink": "Copy task link",
+        "task.copyTaskLink": "Copy Mindwtr link",
         "task.copyTaskId": "Copy task ID",
         "task.linkNotFound": "This task is not in this library. It may have been deleted or not synced to this device.",
         'task.titleCopied': 'Title copied',
@@ -330,7 +458,7 @@ export const en: Record<string, string> = {
         'reference.empty': 'Nothing filed yet',
         'reference.emptyHint': 'Reference holds info you might want later — no action required.',
 
-        // Status Labels
+
         'status.inbox': 'Inbox',
         'status.todo': 'Todo',
         'status.next': 'Next',
@@ -342,7 +470,7 @@ export const en: Record<string, string> = {
         'status.archived': 'Archived',
         'status.active': 'Active',
 
-        // Priority Labels
+
         'priority.low': 'Low',
         'priority.medium': 'Medium',
         'priority.high': 'High',
@@ -351,11 +479,16 @@ export const en: Record<string, string> = {
         'energyLevel.medium': 'Medium energy',
         'energyLevel.high': 'High energy',
 
-        // Task Edit
+
         'taskEdit.editTask': 'Edit Task',
         'taskEdit.aiAssistant': 'AI assistant',
         'task.dateIssue.startAfterDue': 'Starts after due date',
         'taskEdit.checklist': 'Checklist',
+        'taskEdit.dragChecklistItem': "Drag to reorder",
+        'taskEdit.checklistItemActions': "Checklist item actions",
+        'taskEdit.moveChecklistTop': "Move to top",
+        'taskEdit.moveChecklistBottom': "Move to bottom",
+        'taskEdit.addChecklistBelow': "Add item below",
         'taskEdit.tab.task': 'Task',
         'taskEdit.tab.list': 'List',
         'taskEdit.tab.view': 'View',
@@ -366,6 +499,8 @@ export const en: Record<string, string> = {
         'taskEdit.shoppingListPrompt': 'Shopping list?',
         'taskEdit.openChecklistMode': 'Open Checklist Mode',
         'taskEdit.addItem': 'Add Item',
+        'taskEdit.resetChecklistOnRepeat': "Reset checklist for the next occurrence",
+        'taskEdit.resetChecklistOnRepeatHint': "Turn off to keep checked items checked when this task repeats.",
         'taskEdit.resetChecklist': 'Reset checklist',
         'task.convertToReference': 'Convert to Reference',
         'task.convertToSection': 'Convert to Section',
@@ -453,6 +588,9 @@ export const en: Record<string, string> = {
         'markdown.toolbar.italic': 'Italic',
         'markdown.toolbar.strikethrough': 'Strikethrough',
         'markdown.toolbar.bulletList': 'Bullet list',
+        'markdown.toolbar.quote': 'Quote',
+        'markdown.toolbar.orderedList': 'Numbered list',
+        'markdown.toolbar.taskList': 'Task list',
         'markdown.toolbar.horizontalRule': 'Horizontal rule',
         'markdown.toolbar.link': 'Insert link',
         'markdown.toolbar.code': 'Inline code',
@@ -476,6 +614,13 @@ export const en: Record<string, string> = {
         'attachments.attachObsidianNote': 'Attach Obsidian note',
         'attachments.obsidianLinkPlaceholder': 'obsidian://open?vault=Vault&file=Note',
         'attachments.obsidianLinkInputHint': 'Paste an obsidian:// note link, or use "Title | obsidian://...".',
+        "attachments.webUploadRequiresCloud": "Browser uploads require self-hosted Cloud sync.",
+        "attachments.webUploadEncrypted": "Browser uploads require sync encryption to be off.",
+        "attachments.webUploadOffline": "Files cannot be uploaded while offline.",
+        "attachments.webUploadChanged": "The draft or sync configuration changed. Reselect the file.",
+        "attachments.webUploadFailed": "The attachment was not saved.",
+        "attachments.webUploadRetry": "Retry Save or remove the file to continue.",
+        "attachments.webProjectUploadUnsupported": "Browser project uploads are unavailable. Add the file to a task instead.",
         'attachments.fileNotSupported': 'File attachments are only supported in the desktop app.',
         'attachments.webUnavailable': 'This attachment is not available in the web app.',
         'attachments.fileTooLarge': 'File is too large to upload.',
@@ -569,13 +714,13 @@ export const en: Record<string, string> = {
         'task.aria.dueTime': 'Due time',
         'task.aria.location': 'Location',
 
-        // Compact unit labels (time-estimate chips, calendar duration labels)
+
         'units.minutesShort': '{{minutes}}m',
         'units.hoursShort': '{{hours}}h',
         'units.hoursMinutesShort': '{{hours}}h {{minutes}}m',
         'units.hoursPlusShort': '{{hours}}h+',
 
-        // Recurrence Labels
+
         'recurrence.none': 'None',
         'recurrence.daily': 'Daily',
         'recurrence.weekly': 'Weekly',
@@ -590,7 +735,7 @@ export const en: Record<string, string> = {
         'recurrence.endsOnDate': 'On date',
         'recurrence.endsAfterCount': 'After',
         'recurrence.occurrenceUnit': 'occurrence(s)',
-        // Separator for the "After 6 of 10 occurrence(s)" progress form.
+
         'recurrence.occurrenceProgressOf': 'of',
         'recurrence.dayUnit': 'day(s)',
         'recurrence.weekUnit': 'week(s)',
@@ -623,8 +768,9 @@ export const en: Record<string, string> = {
         'recurrence.showFutureInCalendarHint': 'Planning-only preview; the next task is still created when this one is completed.',
         'recurrence.nextCalendarPreview': 'Next calendar preview',
 
-        // Inbox (Mobile)
+
         'inbox.title': 'Inbox',
+        'inbox.completedInSession': 'Completed in this session',
         'inbox.processButton': 'Process Inbox',
         'inbox.projectHint': 'Something that takes more than one action? While processing, choose “Yes, make it a project” to name the outcome and its first next action.',
         'inbox.addPlaceholder': 'Add task to inbox...',
@@ -674,7 +820,7 @@ export const en: Record<string, string> = {
         'inbox.movedToTrash': '{{title}} moved to Trash',
         'inbox.fileIt': 'File it',
 
-        // Next Actions (Mobile)
+
         'next.title': 'Next Actions',
         'next.ready': 'tasks ready to go',
         'next.current': 'Current Actions',
@@ -682,11 +828,13 @@ export const en: Record<string, string> = {
         'next.promoteHint': 'Tap arrow to move to Next Actions',
         'next.noTasks': 'No tasks in Todo. Add to Inbox and process first.',
         'next.noContext': 'No Next Actions with',
-        'next.warningCount': 'items in Next Actions',
-        'next.warningHint': 'Consider focusing on fewer projects. GTD recommends keeping Next Actions to 10-15 items for clarity.',
 
-        // Contact / Contexts (Mobile updates)
+
+    'contexts.new': 'New context',
+    'tags.new': 'New tag',
         'contexts.title': 'Contexts',
+        "contexts.collapseSidebar": "Collapse contexts panel",
+        "contexts.expandSidebar": "Expand contexts panel",
         'contexts.filter': 'Filter tasks by context',
         'contexts.dropAdd': 'Add {context}',
         'contexts.dropAdded': 'Added {context}',
@@ -712,6 +860,13 @@ export const en: Record<string, string> = {
         'filters.starred': 'Starred',
         'filters.notStarred': 'Not starred',
         'filters.datePreset.today': 'Today',
+        "filters.taskDates": "Task dates",
+        "filters.anyTime": "Any time",
+        "filters.datePreset.next_7_days": "Next 7 days",
+        "filters.datePreset.overdue_next_7_days": "Overdue + next 7 days",
+        "filters.datePreset.next_14_days": "Next 14 days",
+        "filters.datePreset.next_30_days": "Next 30 days",
+        "filters.datePreset.upcoming": "All upcoming",
         'filters.datePreset.this_week': 'This week',
         'filters.datePreset.this_month': 'This month',
         'filters.datePreset.overdue': 'Overdue',
@@ -732,7 +887,7 @@ export const en: Record<string, string> = {
         'contexts.noContexts': 'No contexts found. Add contexts like @home, @work, @computer to your tasks',
         'contexts.noTasks': 'No active tasks for this context',
 
-        // Board
+
         'board.title': 'Board View',
         'board.next': 'Next Actions',
         'board.todo': 'Todo',
@@ -743,7 +898,7 @@ export const en: Record<string, string> = {
         'board.dragTask': 'Drag task',
         'board.delete': 'Delete',
 
-        // Calendar
+
         'calendar.title': 'Calendar',
         'calendar.tasksAndEvents': 'Tasks and external events by date',
         'calendar.today': 'Today',
@@ -827,7 +982,7 @@ export const en: Record<string, string> = {
         'shortcuts.captureUnavailable': 'Capture shortcut unavailable',
         'shortcuts.missingTitle': 'Mindwtr could not read a task title from that shortcut link.',
 
-        // Projects
+
         'projects.title': 'Projects',
         'projects.statusLabel': 'Status',
         'projects.activeSection': 'Active Projects',
@@ -839,6 +994,11 @@ export const en: Record<string, string> = {
         'projects.noActiveTasks': 'No active tasks in this project.',
         'projects.projectName': 'Project Name',
         'projects.color': 'Color',
+        'projects.useAreaColor': 'Use Area color',
+        'projects.colorSaveFailed': 'Color could not be saved.',
+        'projects.sequenceMode': "Flow Mode",
+        'projects.perSection': "Per section",
+        'projects.perSectionTooltip': "Per section: each section is Parallel or Sequential, chosen from its menu.",
         'projects.colorBlue': 'Blue',
         'projects.colorGreen': 'Green',
         'projects.colorAmber': 'Amber',
@@ -883,6 +1043,7 @@ export const en: Record<string, string> = {
         'projects.deleteSectionConfirm': 'Delete this section? Its tasks are not deleted; they move to No Section.',
         'projects.areaFilter': 'Area filter',
         'projects.allAreas': 'All areas',
+        'inbox.browseProjects': 'Browse projects',
         'projects.noArea': 'No area',
         'projects.areaReorderFailed': 'Failed to reorder areas',
         'projects.moveProjectFailed': 'Failed to move project',
@@ -906,6 +1067,7 @@ export const en: Record<string, string> = {
         'projects.moveDown': 'Move down',
         'projects.reorderSections': 'Reorder sections',
         'focus.reorderPosition': '{{title}}. Position {{position}} of {{count}}',
+        'focus.hiddenByArea': "{{count}} selected in other areas",
         'focus.reorderHint': 'Long press and drag to reorder',
         'focus.reorderScreenHint': 'Opens a focused screen for reordering these tasks',
         'projects.tagFilter': 'Tag filter',
@@ -930,6 +1092,7 @@ export const en: Record<string, string> = {
         'projects.convertNavigationFailed': 'Converted, but could not change the Area filter.',
         'projects.convertBlocked.missing-source': 'Project no longer exists.',
         'projects.convertBlocked.source-inactive': 'Only active projects can be converted.',
+        'projects.convertBlocked.destination-section-sequence': 'Choose a destination set to Sequential → Within sections. The new section keeps its task sequence; other sections keep progressing independently.',
         'projects.convertBlocked.source-sequential': 'Switch this project to Parallel first.',
         'projects.convertBlocked.source-sections': 'Move or remove this project’s sections first.',
         'projects.convertBlocked.source-attachments': 'Remove this project’s attachments first.',
@@ -1004,11 +1167,13 @@ export const en: Record<string, string> = {
         'projects.collapseSidebar': 'Collapse projects panel',
         'projects.resizeSidebar': 'Resize projects panel',
 
-        // Review Steps
+
         'review.title': 'Review',
         'review.openTasks': 'Open tasks',
         'review.intro': 'Get clear, get current, and get creative.',
         'review.openGuide': 'Weekly Review',
+        'review.startDailyReview': 'Start daily review',
+        'review.startWeeklyReview': 'Start weekly review',
         'dailyReview.openGuide': 'Daily Review',
         'dailyReview.title': 'Daily Review',
         'dailyReview.introTitle': 'Daily reset',
@@ -1075,6 +1240,7 @@ export const en: Record<string, string> = {
         'review.projectsStepDesc': 'Ensure every active project has a next action.',
         'review.projectsHint': 'Review each project. Does it have at least one concrete Next Action? If not, add one now. Mark completed projects as done.',
         'review.hasNextAction': 'Has Next Action',
+    'review.projectDeferred': 'Scheduled',
         'review.needsAction': 'Needs Action',
         'review.noActiveTasks': 'No active tasks',
         'review.somedayStep': 'Someday/Maybe',
@@ -1104,7 +1270,7 @@ export const en: Record<string, string> = {
         'review.nextStepBtn': 'Next Step',
         'review.stuckQuestion': 'Is this item stuck?',
         'review.stuckPrompt': 'Try rewording it to be more actionable, or delete/incubate it if it\'s no longer relevant.',
-        // Mobile Review keys
+
         'review.notSet': 'Not set',
         'review.description': 'Description',
         'review.startTime': 'Defer until',
@@ -1118,7 +1284,7 @@ export const en: Record<string, string> = {
         'review.scopeAll': 'All open tasks',
         'review.dueHelp': 'Review reminders due now. Tasks without a review date stay in the overview.',
         'review.overviewHelp': 'Browse open tasks across your system.',
-        'review.dueEmpty': 'No review reminders are due.',
+        'review.dueEmpty': 'No review reminders are due. Tasks without a review date are in All open tasks.',
         'review.overviewEmpty': 'No open tasks to review.',
         'review.addTaskPlaceholder': 'Enter task title',
         'review.activeTasks': 'active tasks',
@@ -1133,7 +1299,7 @@ export const en: Record<string, string> = {
         'review.expandEverything': 'Expand projects',
         'review.collapseEverything': 'Collapse all',
 
-        // Processing
+
         'process.title': 'Process Item',
         'process.refineTitle': 'Refine the task',
         'process.refineDesc': 'Clarify what this is before deciding what to do with it.',
@@ -1207,7 +1373,7 @@ export const en: Record<string, string> = {
         'process.delegateSendError': 'Could not send the delegation message.',
         'process.delegateRequestCopied': 'Request copied — paste it into an email or chat.',
 
-        // Settings
+
         'settings.title': 'Settings',
         'settings.subtitle': 'Customize your Mindwtr experience',
         'settings.appearance': 'Appearance',
@@ -1223,6 +1389,8 @@ export const en: Record<string, string> = {
         'settings.nord': 'Nord',
         'settings.catppuccinMacchiato': 'Catppuccin Macchiato',
         'settings.dracula': 'Dracula',
+        'settings.gruvboxLight': 'Gruvbox Light',
+        'settings.gruvboxDark': 'Gruvbox Dark',
         'settings.sepia': 'Sepia',
         'settings.oled': 'OLED / Midnight',
         'settings.material3Light': 'Material 3 (Light)',
@@ -1275,7 +1443,7 @@ export const en: Record<string, string> = {
         'settings.logCleared': 'Log file cleared.',
         'settings.logClearFailed': 'Could not clear the log file.',
         'settings.shareUnavailable': 'Sharing is not available on this device.',
-        // Mobile Settings
+
         'settings.useSystem': 'Use System Theme',
         'settings.followDevice': 'Follow device appearance settings',
         'settings.darkMode': 'Dark Mode',
@@ -1290,7 +1458,13 @@ export const en: Record<string, string> = {
         'settings.terms': 'Terms of Use',
         'settings.mobile.appLock': 'App lock',
         'settings.mobile.appLockDesc': 'Require your device lock when opening Mindwtr or returning to the app. This protects the app view, not the on-device database.',
+        'settings.mobile.appLockRelock': 'Require unlock',
+        'settings.mobile.appLockRelockImmediately': 'Immediately',
+        'settings.mobile.appLockRelockAfter1': 'After 1 minute',
+        'settings.mobile.appLockRelockAfter5': 'After 5 minutes',
+        'settings.mobile.appLockRelockAfter15': 'After 15 minutes',
         'appLock.title': 'Mindwtr is locked',
+        "appLock.loadFailed": "Mindwtr could not load your data. Try again.",
         'appLock.description': 'Use your device lock to open Mindwtr. This protects the app view, not the on-device database.',
         'appLock.prompt': 'Unlock Mindwtr',
         'appLock.enablePrompt': 'Enable Mindwtr app lock',
@@ -1300,6 +1474,14 @@ export const en: Record<string, string> = {
         'appLock.unavailable': 'Set up a device passcode or biometrics to use app lock.',
         'appLock.cancelled': 'Mindwtr is still locked.',
         'appLock.failed': 'Authentication failed. Try again.',
+        "settings.desktopAppLockDesc": "Require Windows Hello or Touch ID (or your Mac password) when Mindwtr opens and after you step away. This hides the app window only; the macOS widget, local API, and MCP server can still read your data.",
+        "settings.desktopAppLockUnavailable": "Set up Windows Hello or a Mac login password to use the app lock.",
+        "appLock.lockNow": "Lock Mindwtr",
+        "appLock.lockedReminder": "Mindwtr reminder",
+        "appLock.turnOff": "Turn off app lock",
+        "appLock.osCheckUnavailable": "Windows Hello or Touch ID is not available on this device right now.",
+        "appLock.macUnlockReason": "unlock and show your tasks",
+        "appLock.macEnableReason": "turn on the app lock",
         'settings.data': 'Data',
         'settings.menuDesc.general': 'Appearance, language, display',
         'settings.menuDesc.gtd': 'Capture, review, task editor',
@@ -1347,6 +1529,11 @@ export const en: Record<string, string> = {
         'settings.syncEncryption': 'Encryption',
         'settings.syncEncryptionDesc': 'Encrypt the synced files with a passphrase. Devices without the passphrase cannot read them.',
         'settings.syncEncryptionEnable': 'Enable encryption',
+        "settings.syncEncryptionUpgrade": "Upgrade sync encryption",
+        "settings.syncEncryptionUpgradeWarning": "Update Mindwtr on every device first. Older versions cannot read upgraded sync files. The upgrade uses a verified local copy and stops if the synced copy differs. Existing encrypted copies are retained. Keep this passphrase to recover the retained copies, even if you change it later.",
+        "settings.syncEncryptionErrorLegacy": "This sync location uses older encryption. Update every device, then choose Upgrade sync encryption.",
+        "settings.syncEncryptionErrorReconciliation": "The local and synced copies could not be verified as matching. Compare your trusted copies and resolve differences before retrying. Sync stays paused.",
+        "settings.syncEncryptionErrorTrustedLocal": "Open a complete, saved local library on this device before upgrading. Sync stays paused.",
         'settings.syncEncryptionPassphrase': 'Passphrase',
         'settings.syncEncryptionPassphraseConfirm': 'Confirm passphrase',
         'settings.syncEncryptionCurrentPassphrase': 'Current passphrase',
@@ -1439,6 +1626,10 @@ export const en: Record<string, string> = {
         'settings.syncServerUnreachable': "Couldn't reach the sync server. Check that Mindwtr is allowed to use the network (cellular data, VPN, or firewall).",
         'settings.syncQueuedBody': 'Local changes arrived during sync. A retry was queued automatically.',
         'settings.syncActivationRequeuedBody': 'Mindwtr found new changes while testing this sync setup. Run Sync Now again.',
+        'settings.syncMissingFilesTitle': 'Some attachment files are missing',
+        'settings.syncMissingFilesBody': 'These attachment files are not on this device and not at the new sync location:\n\n{files}\n\nYou can continue without them. The attachments stay in your tasks and projects and show as missing. The files stay where they were and are not deleted.',
+        'settings.syncMissingFilesMore': 'and {count} more',
+        'settings.syncMissingFilesContinue': 'Continue without these files',
         'settings.syncCompleted': 'Sync completed!',
         'settings.syncCompletedWithConflicts': 'Sync completed with {count} conflicts (resolved automatically).',
         'settings.syncClockSkewWarning': 'Large device clock skew detected ({skew}). Check time settings on each device.',
@@ -1454,6 +1645,7 @@ export const en: Record<string, string> = {
         'settings.allowInsecureHttpHint': 'Only use this on trusted networks. Data will be sent unencrypted.',
         'settings.cleartextSyncWarningWebdav': 'WebDAV sync is using HTTP. Data is unencrypted; use it only on a trusted network.',
         'settings.cleartextSyncWarningCloud': 'Self-hosted sync is using HTTP. Data is unencrypted; use it only on a trusted network.',
+        'settings.cleartextSyncDismiss': 'Dismiss for this sync destination',
         'settings.webdavBrowserStorageWarning': 'WebDAV passwords are stored in browser storage. Use only on trusted devices.',
         'settings.cloudUrl': 'Self-hosted URL',
         'settings.cloudUrlPlaceholder': 'https://example.com',
@@ -1490,6 +1682,11 @@ export const en: Record<string, string> = {
         'settings.notifications': 'Notifications',
         'settings.notificationsDesc': 'Enable reminders for tasks with start or due dates.',
         'settings.notificationsEnable': 'Task reminders',
+        'settings.reminderSoundVibration': 'Reminder sound and vibration',
+        'settings.appIconBadge': 'App icon badge',
+        'settings.appIconBadgeHint': 'Count tasks due today and overdue on this device. Updates when Mindwtr runs; the count may be outdated while the app is closed.',
+        'settings.appIconBadgeDenied': 'Allow badges for Mindwtr in iOS Settings to enable this count.',
+        'settings.appIconBadgeError': 'Could not update the app icon badge setting. Please try again.',
         'settings.notificationsDisabled': 'Notifications disabled',
         'settings.notificationsDisabledMessage': 'Mindwtr can no longer schedule reminders until notification access is restored.',
         'settings.startDateNotifications': 'Start date reminders',
@@ -1503,6 +1700,7 @@ export const en: Record<string, string> = {
         'settings.advanced': 'Advanced',
         'settings.aiDesc': 'Optional help for clarifying and breaking down tasks.',
         'settings.aiEnable': 'Enable AI assistant',
+        'settings.aiSummaryReadOnly': "AI requests are not available in this native app yet.",
         'ai.appleClarification.stale': 'The item or its available associations changed. Ask for a fresh suggestion.',
         'ai.appleClarification.suggestionTitle': 'On-device suggestion',
         'settings.appleClarification.title': 'Inbox clarification',
@@ -1558,6 +1756,7 @@ export const en: Record<string, string> = {
         'settings.aiProviderOpenAI': 'OpenAI',
         'settings.aiProviderGemini': 'Gemini',
         'settings.aiProviderAnthropic': 'Anthropic (Claude)',
+        'settings.aiEffortMinimalSaved': 'Saved: Minimal',
         'settings.aiEffortLow': 'Low',
         'settings.aiEffortMedium': 'Medium',
         'settings.aiEffortHigh': 'High',
@@ -1581,6 +1780,7 @@ export const en: Record<string, string> = {
         'ai.addSteps': 'Add steps',
         'ai.working': 'Working...',
         'ai.breakdownTitle': 'Suggested steps',
+        'copilot.suggest': 'Suggest',
         'copilot.suggested': 'Suggested',
         'copilot.applyHint': 'Tap to apply',
         'copilot.applyAll': 'Apply all',
@@ -1715,7 +1915,7 @@ export const en: Record<string, string> = {
         'digest.reviewDue': 'Review due',
         'digest.noItems': 'No urgent items today.',
 
-        // Common
+
         'common.tasks': 'tasks',
         'common.day': 'day',
         'common.days': 'days',
@@ -1785,7 +1985,7 @@ export const en: Record<string, string> = {
         'attachments.transcriptionUnavailable': 'Speech-to-text is not ready. Check your AI settings and try again.',
         'attachments.transcriptionFailed': 'Transcription failed. Please try again.',
 
-        // Bulk Actions
+
         'bulk.select': 'Select',
         'bulk.exitSelect': 'Done',
         'bulk.selected': 'selected',
@@ -1818,7 +2018,7 @@ export const en: Record<string, string> = {
         'bulk.moveFailed': 'Failed to move selected tasks',
         'bulk.updateFailed': 'Failed to update selected tasks',
 
-        // Sorting
+
         'sort.label': 'Sort',
         'sort.default': 'Default',
         'sort.due': 'Due date',
@@ -1830,7 +2030,7 @@ export const en: Record<string, string> = {
         'sort.created-desc': 'Newest',
         'sort.completed': 'Completion date',
 
-        // Agenda
+
         'agenda.title': 'Focus',
         'agenda.active': 'active items',
         'agenda.collapseOtherSections': 'Focus only',
@@ -1858,6 +2058,13 @@ export const en: Record<string, string> = {
         'agenda.reviewDue': 'Review Due',
         'agenda.reviewDueProjects': 'Projects to review',
         'agenda.upcoming': 'Upcoming',
+        'widget.upcomingStarts': 'Starts',
+        'widget.upcomingReturns': 'Returns',
+        'widget.background': 'Background',
+        'widget.backgroundLightText': 'Transparent, light text',
+        'widget.backgroundDarkText': 'Transparent, dark text',
+        'widget.availableActions': 'Available actions',
+        'widget.includeAvailableActions': 'Add Next Actions whose start date has arrived',
         'agenda.laterToday': 'Later today',
         'agenda.allClear': 'All Clear!',
         'agenda.noTasks': 'Nothing to focus on right now. Star a task or give it a due date and it will show up here.',
@@ -1874,7 +2081,7 @@ export const en: Record<string, string> = {
         'focus.group.noEnergy': 'No energy',
         'focus.group.noPriority': 'No priority',
 
-        // Task Age
+
         'taskAge.day': 'day old',
         'taskAge.days': 'days old',
         'taskAge.week': 'week old',
@@ -1882,13 +2089,13 @@ export const en: Record<string, string> = {
         'taskAge.month': 'month old',
         'taskAge.months': 'months old',
 
-        // Energy Contexts
+
         'context.energy.focused': 'Focused',
         'context.energy.lowenergy': 'Low Energy',
         'context.energy.creative': 'Creative',
         'context.energy.routine': 'Routine',
 
-        // Waiting (Mobile)
+
         'waiting.title': 'Waiting For',
         'waiting.subtitle': 'Tasks waiting on someone else or external events',
         'waiting.count': 'Waiting',
@@ -1898,7 +2105,7 @@ export const en: Record<string, string> = {
         'waiting.empty': 'Nothing you\'re waiting on',
         'waiting.emptyHint': 'Park tasks here when the next move is someone else\'s — you\'ll see them until they clear.',
 
-        // Someday (Mobile)
+
         'someday.title': 'Someday/Maybe',
         'someday.subtitle': 'Ideas and goals you might want to pursue in the future',
         'someday.ideas': 'Ideas',
@@ -1918,7 +2125,7 @@ export const en: Record<string, string> = {
         'viewSections.updateFailed': 'Could not update Someday sections.',
         'done.emptyHint': 'Completed tasks land here — a running log of what you finished.',
 
-        // Search
+
         'search.title': 'Search',
         'search.placeholder': 'Search tasks and projects...',
         'search.scopeHint': 'Tasks, projects, people',
@@ -1935,6 +2142,7 @@ export const en: Record<string, string> = {
         'search.saveSearchPrompt': 'Name this search',
         'search.savedSearches': 'Saved Searches',
         'search.noSavedSearches': 'No saved searches yet.',
+        'search.sortUseGlobal': 'Use global setting ({sort})',
         'search.deleteConfirm': 'Delete this saved search?',
         'search.helpOperators': 'Use operators like status:, context:, tag:, project:, due:<=7d.',
         'search.hiddenCompletedMatches': '{{count}} more in Done and Archived',
@@ -1957,7 +2165,7 @@ export const en: Record<string, string> = {
         'search.due.nextWeek': 'Next week',
         'search.due.none': 'No due date',
 
-        // Archived
+
         'archived.tasksSegment': 'Tasks',
         'archived.title': 'Archived',
         'archived.searchPlaceholder': 'Search archived tasks...',
@@ -2195,7 +2403,7 @@ export const en: Record<string, string> = {
         'settings.sync.incompleteAfterSwitch': 'The new sync settings are active, but this sync did not finish. Mindwtr will retry on its own.',
         'settings.sync.remoteWriteDeferred': 'Your changes are saved on this device. Another device is writing to the sync location right now; Mindwtr will upload them on its own shortly.',
         'settings.selectSyncFolderTitle': 'Select sync folder',
-        // Mobile-only copy migrated from keyed helpers.
+
         'calendar.mobile.1Day': '1 day',
         'calendar.mobile.day': 'Day',
         'calendar.mobile.dayDetailsPanelHandle': 'Day details panel handle',
@@ -2268,6 +2476,10 @@ export const en: Record<string, string> = {
         'settings.backupMobile.recoverySnapshotSaved': 'Recovery snapshot saved as {{snapshotName}}.',
         'settings.backupMobile.restoreBackup': 'Restore backup?',
         'settings.backupMobile.restoreComplete': 'Restore complete',
+        'settings.backupMobile.undoUnavailableTitle': 'Undo may not be available',
+        'settings.backupMobile.undoUnavailableConfirm': 'This library may be too large to undo this change. A recovery snapshot is still saved first. Continue?',
+        'settings.backupMobile.undoUnavailableContinue': 'Continue',
+        'settings.backupMobile.undoUnavailableResult': 'Undo is not available for this change: the library is too large.',
         'settings.backupMobile.restoreFailed': 'Restore failed',
         'settings.backupMobile.restoreRecoverySnapshot': 'Restore recovery snapshot?',
         'settings.backupMobile.restoreSnapshotReplaceLocalData': 'Restore {{snapshotName}}? This will replace current local data.',
@@ -2495,7 +2707,7 @@ export const en: Record<string, string> = {
         'captureNotification.text': 'Tap to capture to your Inbox',
         'captureNotification.channelName': 'Quick capture',
 
-        // Mind sweep (guided capture)
+
         'mindSweep.launchButton': 'Mind Sweep',
         'mindSweep.title': 'Mind Sweep',
         'mindSweep.intro': "Walk through a few cue lists and write down whatever surfaces. Don't filter or organize — every item lands in your Inbox to sort out later.",
@@ -2580,7 +2792,7 @@ export const en: Record<string, string> = {
         'obsidian.filesUpdated': 'Updated {{count}} Obsidian file(s).',
         'obsidian.sourceAttachmentTitle': 'Obsidian source',
 
-        // First-run onboarding modal (both platforms).
+
         'onboarding.title': 'Welcome to Mindwtr',
         'onboarding.subtitle': 'Capture what’s on your mind, sort it out later, and focus on a few things at a time. Bring your existing data, or start with a small guided project.',
         'onboarding.skip': 'Skip onboarding',
@@ -2608,7 +2820,7 @@ export const en: Record<string, string> = {
         'onboarding.toastReady': 'Getting Started is ready in Projects.',
         'onboarding.toastFailed': 'Failed to create Getting Started onboarding.',
 
-        // Seeded Getting Started content (first-run tutorial data).
+
         'starter.projectTitle': 'Getting Started',
         'starter.projectNotes': 'These getting-started tasks are optional. Delete this project anytime when Mindwtr feels set up.',
         'starter.processInbox.title': 'Start here: process your first inbox item',
@@ -2649,7 +2861,7 @@ export const en: Record<string, string> = {
         'starter.sampleBuyMilk': 'Buy milk',
         'starter.sampleReplySam': 'Reply to Sam',
 
-        // Settings — moved from apps/desktop settings/labels.ts (settings-i18n-20260724-01)
+
         'settings.integrations': 'Integrations',
         'settings.searchPlaceholder': 'Search settings…',
         'settings.lookAndFeel': 'Look & Feel',
@@ -2761,6 +2973,8 @@ export const en: Record<string, string> = {
         'settings.networkProxyInvalid': 'Enter a valid http(s) proxy URL.',
         'settings.networkProxySave': 'Save proxy',
         'settings.syncPreferenceSavedFilters': 'Saved filters',
+        'savedFilters.saveTitle': "Save filter",
+        'savedFilters.namePlaceholder': "Filter name",
         'settings.backgroundSync': 'Background sync',
         'settings.backgroundSyncDesc': 'Desktop sync runs on startup, when the app regains focus, every 15 minutes while Mindwtr is running, and shortly after task/project changes. Close-to-tray keeps it active; launch-at-startup can start it after sign-in. Quitting the app stops desktop background sync.',
         'settings.attachmentsCleanupPendingDeletes': 'Pending remote deletes',
@@ -2872,6 +3086,11 @@ export const en: Record<string, string> = {
         'settings.importDiagnostics.missingParent': "{{count}} record(s) had no matching parent and were imported at the nearest safe level.",
         'settings.importDiagnostics.skippedArchiveEntries': "{{count}} unsupported archive entry/entries were skipped.",
         'settings.importDiagnostics.skippedExistingRecords': "{{count}} previously imported or deleted record(s) were skipped.",
+        'settings.importDiagnostics.unknownColumns': "{{count}} unknown column(s) were ignored.",
+        'settings.importDiagnostics.csvLocation': "row {{row}}, column {{column}}",
+        'settings.importDiagnostics.csvArchiveLocation': "CSV entry {{entry}}, row {{row}}, column {{column}}",
+        'settings.importDiagnostics.csvLocations': "Locations (CSV records; header = row 1): {{locations}}.",
+        'settings.importDiagnostics.csvLocationsMore': "{{count}} more location(s) not shown.",
         'settings.importDiagnostics.unmappedDate': "{{count}} date value(s) could not be mapped and were omitted.",
         'settings.importDiagnostics.unmappedStatus': "{{count}} status value(s) could not be mapped and used a safe default.",
         'settings.importDiagnostics.unsupportedRecurrence': "{{count}} unsupported repeat rule(s) were kept as notes.",
@@ -2910,4 +3129,32 @@ export const en: Record<string, string> = {
         'shareCard.reviewTitle': 'Weekly review',
         'shareCard.reviewBody': "This week, I made space to think.",
         'shareCard.qrLabel': "Get Mindwtr",
+        "taskEdit.reminders": "Start/due reminders",
+        "taskEdit.reminderPolicyInherit": "Use default ({value})",
+        "taskEdit.reminderPolicySend": "Send",
+        "taskEdit.reminderPolicySkip": "Skip",
+        "taskEdit.reminderPolicyStart": "Start only",
+        "taskEdit.reminderPolicyDue": "Due only",
+        "taskEdit.reminderPolicySingleHint": "Requires an explicit time. Sends one reminder at the selected time, or its advance time instead. Repeat reminders are ignored. Focus and review reminders are unchanged.",
+        "taskEdit.reminderPolicyHint": "Start and due reminders need an explicit time. Focus and review reminders are unchanged.",
+        "taskEdit.remindersDisabledHint": "Task reminders are turned off in Notifications settings on this device.",
+        "settings.taskReminderDefault": "Default task reminders",
+        "settings.taskReminderDefaultDesc": "Applies to new tasks and tasks using the default. Sending requires task reminders to be enabled.",
+        "settings.taskReminderDefaultSend": "Send",
+        "settings.taskReminderDefaultSkip": "Skip",
+        "settings.dateOnlyStartReminders": "Date-only start reminders",
+        "settings.dateOnlyDueReminders": "Date-only due reminders",
+        "settings.dateOnlyRemindersDesc": "For dates without a time. Task dates stay unchanged.",
+        "settings.dateOnlyReminderOff": "Off",
+        "settings.dateOnlyReminderChooseTime": "Choose time",
+        "taskEdit.reminderPolicyDateOnlyHint": "Start and due reminders use the task time or the date-only default. Focus and review reminders are unchanged.",
+        "taskEdit.reminderPolicySingleDateOnlyHint": "Sends one reminder at the task time or date-only default, or its advance time instead. Repeat reminders are ignored. Focus and review reminders are unchanged.",
+        "taskEdit.dateOnlyStartReminder": "Start reminder: {time} · date-only default",
+        "taskEdit.dateOnlyDueReminder": "Due reminder: {time} · date-only default",
+        "taskEdit.advanceReminderNeedsReminderTime": "Add a due time or choose a date-only due reminder time in Notifications settings.",
+        "taskEdit.keepForLater": "Keep for later",
+        "taskEdit.finishDraft": "Finish this draft?",
+        "taskEdit.finishDraftSaveDesc": "Save this draft, discard it, or keep it on this device for later.",
+        "taskEdit.finishDraftDesc": "Discard this draft or keep it on this device for later. Recovery must finish before editing can continue.",
+        "taskEdit.resumeDraft": "Resume draft",
 };

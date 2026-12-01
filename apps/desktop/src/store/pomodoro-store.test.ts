@@ -1,210 +1,255 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useTaskStore, type Task } from '@mindwtr/core';
-
-import {
-    DESKTOP_POMODORO_COLLAPSED_STORAGE_KEY,
-    DESKTOP_POMODORO_SESSION_STORAGE_KEY,
-    reconcilePomodoroSnapshot,
-    usePomodoroStore,
-} from './pomodoro-store';
+import { resetPomodoroState, useTaskStore, type Task } from '@mindwtr/core';
+import { DESKTOP_POMODORO_SESSION_STORAGE_KEY, DESKTOP_POMODORO_COLLAPSED_STORAGE_KEY, usePomodoroStore } from './pomodoro-store';
 import { armPomodoroCompletionSound } from '../lib/pomodoro-alert';
 
-vi.mock('../lib/pomodoro-alert', () => ({
-    armPomodoroCompletionSound: vi.fn(),
+const persistence = vi.hoisted(() => ({
+    apply: vi.fn(), acknowledge: vi.fn(), flush: vi.fn(async () => undefined),
 }));
+vi.mock('@mindwtr/core', async (load) => ({
+    ...await load<typeof import('@mindwtr/core')>(),
+    applyPomodoroCredit: (...args: unknown[]) => persistence.apply(...args),
+    acknowledgePomodoroCredits: (...args: unknown[]) => persistence.acknowledge(...args),
+    flushPendingSave: () => persistence.flush(),
+}));
+vi.mock('../lib/pomodoro-alert', () => ({ armPomodoroCompletionSound: vi.fn() }));
 
-const NOW_ISO = new Date().toISOString();
-
-const task = (updates: Partial<Task> = {}): Task => ({
-    id: 'task-1',
-    title: 'Write report',
-    status: 'next',
-    tags: [],
-    contexts: [],
-    createdAt: NOW_ISO,
-    updatedAt: NOW_ISO,
-    ...updates,
+let now = Date.parse('2026-11-16T10:00:00Z');
+const task = (id = 'a', changes: Partial<Task> = {}): Task => ({
+    id, title: id, status: 'next', tags: [], contexts: [],
+    createdAt: new Date(now).toISOString(), updatedAt: new Date(now).toISOString(), ...changes,
 });
+const replaceTasks = (tasks: Task[]) => useTaskStore.setState({ tasks, _allTasks: tasks, _tasksById: new Map(tasks.map((item) => [item.id, item])) });
+const timeSpent = (id = 'a') => useTaskStore.getState().tasks.find((item) => item.id === id)?.timeSpentMinutes ?? 0;
+const store = () => usePomodoroStore.getState();
+const snapshot = () => store().snapshot;
+const commit = (update: Parameters<ReturnType<typeof store>['commitPomodoro']>[0]) => store().commitPomodoro(update);
+const advance = (seconds: number) => { now += seconds * 1000; };
+const pause = () => commit((previous) => ({ ...previous, timerState: { ...previous.timerState, isRunning: false } }));
+const resume = () => commit((previous) => ({ ...previous, timerState: { ...previous.timerState, isRunning: true } }));
+const start = (id = 'a') => store().startPomodoroFocusForTask(id, {});
+const drained = async () => vi.waitFor(() => expect(snapshot().pendingCredits ?? []).toHaveLength(0));
+const receipts = new Map<string, { taskId: string; minutes: number }>();
 
-const seedRunningSession = (options: {
-    selectedTaskId?: string;
-    focusMinutes?: number;
-    remainingSeconds?: number;
-    updatedAtMs?: number;
-}) => {
-    const focusMinutes = options.focusMinutes ?? 25;
-    window.localStorage.setItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY, JSON.stringify({
-        durations: { focusMinutes, breakMinutes: 5 },
-        timerState: {
-            phase: 'focus',
-            remainingSeconds: options.remainingSeconds ?? 5,
-            isRunning: true,
-            completedFocusSessions: 0,
-        },
-        selectedTaskId: options.selectedTaskId,
-        updatedAtMs: options.updatedAtMs ?? Date.now() - 10_000,
-        sessionHistory: { totalCompletedFocusSessions: 0, completedFocusSessionsByTaskId: {} },
-    }));
-};
+beforeEach(() => {
+    now = Date.parse('2026-11-16T10:00:00Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    window.localStorage.clear();
+    receipts.clear();
+    usePomodoroStore.setState({ hasHydrated: false });
+    replaceTasks([task('a'), task('b')]);
+    useTaskStore.setState({ isLoading: false, settings: {}, persistenceFailure: null });
+    persistence.apply.mockReset().mockImplementation(async (credit: { id: string; taskId: string; minutes: number }) => {
+        if (receipts.has(credit.id)) return 'already-applied';
+        receipts.set(credit.id, credit);
+        replaceTasks(useTaskStore.getState().tasks.map((item) => item.id === credit.taskId
+            ? { ...item, timeSpentMinutes: (item.timeSpentMinutes ?? 0) + credit.minutes } : item));
+        return 'applied';
+    });
+    persistence.acknowledge.mockReset().mockImplementation(async (ids: string[]) => { ids.forEach((id) => receipts.delete(id)); });
+    persistence.flush.mockReset().mockResolvedValue(undefined);
+    store().hydratePomodoro({});
+});
+afterEach(() => vi.restoreAllMocks());
 
-let writeCount = 0;
-
-describe('pomodoro store', () => {
-    beforeEach(() => {
-        window.localStorage.clear();
-        writeCount = 0;
-        const originalSetItem = window.localStorage.setItem.bind(window.localStorage);
-        vi.spyOn(window.localStorage, 'setItem').mockImplementation((key: string, value: string) => {
-            if (key === DESKTOP_POMODORO_SESSION_STORAGE_KEY) writeCount += 1;
-            originalSetItem(key, value);
-        });
-        useTaskStore.setState({ tasks: [task()], _allTasks: [task()] } as never);
-        usePomodoroStore.setState({ hasHydrated: false, collapsed: false });
+describe('partial Pomodoro work', () => {
+    it('records 8 + 4 + 13 active minutes once and one completed Pomodoro', async () => {
+        start(); advance(8 * 60); pause(); await drained();
+        expect(timeSpent()).toBe(8);
+        advance(10 * 60); resume(); advance(4 * 60); pause(); await drained();
+        expect(timeSpent()).toBe(12);
+        resume(); advance(13 * 60); commit((previous) => previous); await drained();
+        expect(timeSpent()).toBe(25);
+        expect(snapshot().sessionHistory.totalCompletedFocusSessions).toBe(1);
+        expect(snapshot().timerState.phase).toBe('break');
     });
 
-    afterEach(() => {
-        vi.restoreAllMocks();
+    it('carries three 20-second intervals across pauses and restart', async () => {
+        start(); advance(20); pause(); await drained();
+        expect(timeSpent()).toBe(0);
+        store().hydratePomodoro({});
+        resume(); advance(20); pause(); await drained();
+        resume(); advance(20); pause(); await drained();
+        expect(timeSpent()).toBe(1);
+        expect(snapshot().sessionHistory.totalCompletedFocusSessions).toBe(0);
     });
 
-    it('credits a focus session completed while the app was closed to the linked task', () => {
-        const updates: Array<{ id: string; patch: Partial<Task> }> = [];
-        useTaskStore.setState({
-            updateTask: async (id: string, patch: Partial<Task>) => {
-                updates.push({ id, patch });
-            },
-        } as never);
-        seedRunningSession({ selectedTaskId: 'task-1', focusMinutes: 25 });
-
-        usePomodoroStore.getState().hydratePomodoro({});
-
-        expect(updates).toEqual([{ id: 'task-1', patch: { timeSpentMinutes: 25 } }]);
-        const history = usePomodoroStore.getState().snapshot.sessionHistory;
-        expect(history.completedFocusSessionsByTaskId['task-1']).toBe(1);
+    it('settles the old owner before task switch and carries its own remainder', async () => {
+        start(); advance(80); commit((previous) => ({ ...previous, selectedTaskId: 'b' })); await drained();
+        expect(timeSpent('a')).toBe(1);
+        advance(100); pause(); await drained();
+        expect(timeSpent('b')).toBe(1);
+        start('a'); advance(40); pause(); await drained();
+        expect(timeSpent('a')).toBe(2);
+        expect(timeSpent('b')).toBe(1);
     });
 
-    it('adds to an existing time-spent total instead of replacing it', () => {
-        const updates: Array<{ id: string; patch: Partial<Task> }> = [];
-        useTaskStore.setState({
-            tasks: [task({ timeSpentMinutes: 50 })],
-            _allTasks: [task({ timeSpentMinutes: 50 })],
-            updateTask: async (id: string, patch: Partial<Task>) => {
-                updates.push({ id, patch });
-            },
-        } as never);
-        seedRunningSession({ selectedTaskId: 'task-1', focusMinutes: 25 });
-
-        usePomodoroStore.getState().hydratePomodoro({});
-
-        expect(updates).toEqual([{ id: 'task-1', patch: { timeSpentMinutes: 75 } }]);
+    it('preserves work on reset, preset change and switching to a break', async () => {
+        start(); advance(120);
+        commit((previous) => ({ ...previous, timerState: resetPomodoroState(previous.timerState, previous.durations) }));
+        await drained(); expect(timeSpent()).toBe(2);
+        resume(); advance(180);
+        commit((previous) => ({ ...previous, durations: { focusMinutes: 15, breakMinutes: 3 },
+            timerState: resetPomodoroState(previous.timerState, { focusMinutes: 15, breakMinutes: 3 }) }));
+        await drained(); expect(timeSpent()).toBe(5);
+        resume(); advance(120);
+        commit((previous) => ({ ...previous, timerState: resetPomodoroState(previous.timerState, previous.durations, 'break') }));
+        await drained(); expect(timeSpent()).toBe(7);
+        resume(); advance(180); commit((previous) => previous); await drained();
+        expect(timeSpent()).toBe(7);
+        expect(snapshot().sessionHistory.totalCompletedFocusSessions).toBe(0);
     });
 
-    it('does not touch tasks when the completed session has no linked task', () => {
-        const updates: Array<{ id: string; patch: Partial<Task> }> = [];
-        useTaskStore.setState({
-            updateTask: async (id: string, patch: Partial<Task>) => {
-                updates.push({ id, patch });
-            },
-        } as never);
-        seedRunningSession({ focusMinutes: 25 });
-
-        usePomodoroStore.getState().hydratePomodoro({});
-
-        expect(updates).toEqual([]);
-        expect(usePomodoroStore.getState().snapshot.sessionHistory.totalCompletedFocusSessions).toBe(1);
+    it('pauses and records a task completed outside the timer, with no credit to its recurring successor', async () => {
+        start(); advance(12 * 60);
+        replaceTasks([task('a', { status: 'done', completedAt: new Date(now).toISOString(), recurrence: 'daily' }), task('successor')]);
+        await drained();
+        expect(timeSpent()).toBe(12);
+        expect(timeSpent('successor')).toBe(0);
+        expect(snapshot().selectedTaskId).toBeUndefined();
+        expect(snapshot().timerState.isRunning).toBe(false);
+        expect(snapshot().sessionHistory.totalCompletedFocusSessions).toBe(0);
+        replaceTasks([task('a', { timeSpentMinutes: 12 }), task('successor')]);
+        advance(60); commit((previous) => previous); await drained();
+        expect(timeSpent()).toBe(12);
     });
 
-    // The Start click is the only moment WebKit lets an audible AudioContext be
-    // created, so every stopped→running commit must arm the chime (#528).
-    it('arms the completion chime on the stopped-to-running transition only', () => {
-        vi.mocked(armPomodoroCompletionSound).mockClear();
-        usePomodoroStore.getState().hydratePomodoro({});
-        usePomodoroStore.getState().commitPomodoro((prev) => ({
-            ...prev,
-            timerState: { ...prev.timerState, isRunning: true },
-            updatedAtMs: Date.now(),
-        }));
-        expect(armPomodoroCompletionSound).toHaveBeenCalledTimes(1);
-
-        // A running-to-running tick is not a gesture; no re-arm.
-        usePomodoroStore.getState().commitPomodoro((prev) => ({
-            ...prev,
-            timerState: { ...prev.timerState, remainingSeconds: prev.timerState.remainingSeconds - 1 },
-            updatedAtMs: Date.now(),
-        }));
-        expect(armPomodoroCompletionSound).toHaveBeenCalledTimes(1);
+    it('caps delayed completion at its timestamp despite newer countdown ticks', async () => {
+        start(); advance(95);
+        const completedAt = new Date(now).toISOString();
+        advance(50); commit((previous) => previous);
+        replaceTasks([task('a', { status: 'done', completedAt })]);
+        await drained();
+        expect(timeSpent()).toBe(1);
+        expect(snapshot().workSecondsByTaskId?.a).toBe(35);
+        expect(snapshot().timerState.isRunning).toBe(false);
     });
 
-    it('starts a linked focus session from a task via quick start', () => {
-        usePomodoroStore.getState().hydratePomodoro({});
-        usePomodoroStore.getState().startPomodoroFocusForTask('task-1', {});
-
-        const snapshot = usePomodoroStore.getState().snapshot;
-        expect(snapshot.selectedTaskId).toBe('task-1');
-        expect(snapshot.timerState.phase).toBe('focus');
-        expect(snapshot.timerState.isRunning).toBe(true);
-
-        const stored = JSON.parse(window.localStorage.getItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY) ?? '{}');
-        expect(stored.selectedTaskId).toBe('task-1');
-        expect(stored.timerState.isRunning).toBe(true);
+    it('preserves previously settled work when completion is backdated', async () => {
+        start(); advance(120); pause(); await drained();
+        const completedAt = new Date(now - 60_000).toISOString();
+        resume(); advance(60); commit((previous) => previous);
+        replaceTasks([task('a', { status: 'done', completedAt, timeSpentMinutes: 2 })]);
+        await drained();
+        expect(timeSpent()).toBe(3);
     });
 
-    it('hydrates lazily when quick start is the first pomodoro interaction', () => {
-        seedRunningSession({ selectedTaskId: undefined, focusMinutes: 25, remainingSeconds: 120 });
-
-        usePomodoroStore.getState().startPomodoroFocusForTask('task-1', {});
-
-        const snapshot = usePomodoroStore.getState().snapshot;
-        expect(snapshot.selectedTaskId).toBe('task-1');
-        expect(snapshot.timerState.isRunning).toBe(true);
-        expect(snapshot.durations.focusMinutes).toBe(25);
-    });
-
-    it('skips the storage write for a plain countdown tick but restores the same clock', () => {
-        seedRunningSession({ selectedTaskId: 'task-1', focusMinutes: 25, remainingSeconds: 300, updatedAtMs: Date.now() });
-        usePomodoroStore.getState().hydratePomodoro({});
-        const writesAfterHydrate = writeCount;
-        const hydratedAtMs = usePomodoroStore.getState().snapshot.updatedAtMs;
-
-        // Ten seconds of ticking, once per second.
-        for (let second = 1; second <= 10; second += 1) {
-            usePomodoroStore.getState().commitPomodoro((prev) => reconcilePomodoroSnapshot(prev, hydratedAtMs + second * 1000, {}));
-        }
-        expect(usePomodoroStore.getState().snapshot.timerState.remainingSeconds).toBe(290);
-        expect(writeCount).toBe(writesAfterHydrate);
-
-        // The stale stored pair still reconstructs the live clock exactly.
+    it('caps recovered work at the linked task completion time', async () => {
+        start(); advance(12 * 60);
         usePomodoroStore.setState({ hasHydrated: false });
-        const stored = JSON.parse(window.localStorage.getItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY) ?? '{}');
-        const elapsed = Math.floor((hydratedAtMs + 10_000 - stored.updatedAtMs) / 1000);
-        expect(stored.timerState.remainingSeconds - elapsed).toBe(290);
+        replaceTasks([task('a', { status: 'done', completedAt: new Date(now).toISOString() })]);
+        advance(60 * 60); store().hydratePomodoro({}); await drained();
+        expect(timeSpent()).toBe(12);
+        expect(snapshot().timerState.isRunning).toBe(false);
+    });
 
-        // Pausing is a state transition, so it persists immediately.
-        usePomodoroStore.getState().commitPomodoro((prev) => ({
-            ...prev,
-            timerState: { ...prev.timerState, isRunning: false },
+    it('does not double-credit when expiry coincides with completion', async () => {
+        start(); advance(25 * 60); commit((previous) => previous);
+        replaceTasks([task('a', { status: 'done', completedAt: new Date(now).toISOString(), timeSpentMinutes: timeSpent() })]);
+        await drained();
+        expect(timeSpent()).toBe(25);
+        expect(snapshot().sessionHistory.totalCompletedFocusSessions).toBe(1);
+    });
+
+    it('retains the same credit identity after a failed save and restart', async () => {
+        persistence.apply.mockRejectedValueOnce(new Error('disk full'));
+        start(); advance(120); pause();
+        await vi.waitFor(() => expect(persistence.apply).toHaveBeenCalledTimes(1));
+        const pending = snapshot().pendingCredits![0];
+        expect(timeSpent()).toBe(0);
+        store().hydratePomodoro({}); await drained();
+        expect(persistence.apply.mock.calls[1][0]).toEqual(pending);
+        expect(timeSpent()).toBe(2);
+    });
+
+    it('replays a durable receipt after a crash without overriding a later manual time edit', async () => {
+        const apply = persistence.apply.getMockImplementation()!;
+        persistence.apply.mockImplementationOnce(async (...args: unknown[]) => {
+            await apply(...args); throw new Error('quit after durable write');
+        });
+        start(); advance(120); pause();
+        await vi.waitFor(() => expect(timeSpent()).toBe(2));
+        await vi.waitFor(() => expect(snapshot().pendingCredits).toHaveLength(1));
+        replaceTasks([task('a', { timeSpentMinutes: 40 })]);
+        store().hydratePomodoro({}); await drained();
+        expect(timeSpent()).toBe(40);
+    });
+
+    it('does not apply a credit until the pending timer checkpoint is durable', async () => {
+        start(); advance(120);
+        vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+        pause(); await Promise.resolve();
+        expect(persistence.apply).not.toHaveBeenCalled();
+        vi.mocked(window.localStorage.setItem).mockRestore();
+        store().hydratePomodoro({}); pause(); await drained();
+        expect(timeSpent()).toBe(2);
+    });
+
+    it('does not acknowledge a receipt if removing its queued credit fails', async () => {
+        start(); advance(120);
+        const apply = persistence.apply.getMockImplementation()!;
+        persistence.apply.mockImplementationOnce(async (...args: unknown[]) => {
+            const result = await apply(...args);
+            vi.spyOn(window.localStorage, 'setItem').mockImplementation(() => { throw new Error('quota'); });
+            return result;
+        });
+        pause(); await drained();
+        expect(persistence.acknowledge).not.toHaveBeenCalled();
+        expect(timeSpent()).toBe(2);
+        vi.mocked(window.localStorage.setItem).mockRestore();
+        store().hydratePomodoro({}); await drained();
+        expect(timeSpent()).toBe(2);
+    });
+
+    it('keeps unlinked work out of task totals and does not persist countdown ticks', async () => {
+        start(); commit((previous) => ({ ...previous, selectedTaskId: undefined }));
+        const saved = window.localStorage.getItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY);
+        for (let index = 0; index < 5; index += 1) { advance(20); commit((previous) => previous); }
+        expect(window.localStorage.getItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY)).toBe(saved);
+        pause(); await drained();
+        expect(timeSpent()).toBe(0);
+        expect(persistence.apply).not.toHaveBeenCalled();
+    });
+
+    it('migrates the current legacy partial session without re-crediting past blocks', async () => {
+        window.localStorage.setItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY, JSON.stringify({
+            durations: { focusMinutes: 25, breakMinutes: 5 },
+            timerState: { phase: 'focus', remainingSeconds: 780, isRunning: false, completedFocusSessions: 2 },
+            selectedTaskId: 'a', updatedAtMs: now,
+            sessionHistory: { totalCompletedFocusSessions: 2, completedFocusSessionsByTaskId: { a: 2 } },
         }));
-        expect(writeCount).toBe(writesAfterHydrate + 1);
+        replaceTasks([task('a', { timeSpentMinutes: 50 })]);
+        store().hydratePomodoro({}); await drained();
+        expect(timeSpent()).toBe(62);
+        store().hydratePomodoro({}); await drained();
+        expect(timeSpent()).toBe(62);
     });
 
-    it('persists the collapsed preference to its own local-storage key', () => {
-        usePomodoroStore.getState().setPomodoroCollapsed(true);
+    it('keeps legacy credits pending if task persistence fails', async () => {
+        window.localStorage.setItem(DESKTOP_POMODORO_SESSION_STORAGE_KEY, JSON.stringify({
+            durations: { focusMinutes: 25, breakMinutes: 5 },
+            timerState: { phase: 'break', remainingSeconds: 300, isRunning: false, completedFocusSessions: 1 },
+            updatedAtMs: now, workSecondsByTaskId: {},
+            pendingCredits: [{ taskId: 'a', to: 25 }],
+        }));
+        useTaskStore.setState({ updateTask: vi.fn(async (id, patch) => {
+            replaceTasks([task(id, patch)]); return { success: true };
+        }) });
+        persistence.flush.mockRejectedValue(new Error('disk full'));
+        store().hydratePomodoro({});
+        await vi.waitFor(() => expect(persistence.flush).toHaveBeenCalled());
+        expect(snapshot().pendingCredits).toHaveLength(1);
+        persistence.flush.mockResolvedValue(undefined);
+        commit((previous) => previous); await drained();
+        expect(timeSpent()).toBe(25);
+    });
 
-        expect(usePomodoroStore.getState().collapsed).toBe(true);
+    it('retains collapsed preference and arms audio only when starting', () => {
+        vi.mocked(armPomodoroCompletionSound).mockClear();
+        store().setPomodoroCollapsed(true);
         expect(window.localStorage.getItem(DESKTOP_POMODORO_COLLAPSED_STORAGE_KEY)).toBe('true');
-
-        usePomodoroStore.getState().setPomodoroCollapsed(false);
-
-        expect(usePomodoroStore.getState().collapsed).toBe(false);
-        expect(window.localStorage.getItem(DESKTOP_POMODORO_COLLAPSED_STORAGE_KEY)).toBe('false');
-    });
-
-    it('un-collapses the panel when a task quick-starts its timer', () => {
-        usePomodoroStore.getState().setPomodoroCollapsed(true);
-        expect(usePomodoroStore.getState().collapsed).toBe(true);
-
-        usePomodoroStore.getState().startPomodoroFocusForTask('task-1', {});
-
-        expect(usePomodoroStore.getState().collapsed).toBe(false);
-        expect(window.localStorage.getItem(DESKTOP_POMODORO_COLLAPSED_STORAGE_KEY)).toBe('false');
+        start(); expect(store().collapsed).toBe(false);
+        advance(1); commit((previous) => previous);
+        expect(armPomodoroCompletionSound).toHaveBeenCalledTimes(1);
     });
 });

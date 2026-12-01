@@ -1,5 +1,97 @@
 # Performance and stability handoff
 
+## Desktop idle SQLite watcher, November 12
+
+[Evidence](idle-sqlite-watcher-2026-11-12.md): ignore access-only filesystem events before local storage refresh and File Sync reconciliation. Registered-callback regression reproduces redundant reads; real Linux SQLite reads emit access events. Full Linux Mint idle-write reduction remains unconfirmed; preserve WAL/content changes and obtain reporter confirmation.
+
+## Mobile editor Preview completion, November 10
+
+[Evidence and validation](preview-completion-render-stability-2026-11-10.md): the
+project picker previously added two redundant Preview tab renders because its
+completion callback changed identity. A stable callback restores the unchanged
+render-count gate; all six mobile performance tests pass. The same correction
+preserves ordinary Save draft edits while keeping completion and retry guards,
+and makes the real SQLite completion fixture use a portable temp root. All 102
+focused editor tests, mobile typecheck and lint pass. This is React work-count
+evidence, not native latency evidence. Next: validate the integrated commit in CI.
+
+## Native iOS interactions vs RN, November 11
+
+[Evidence](native-ios-interactions-2026-11-11.md): iPhone 12, optimized marker build of `0d26937f6`, 5k library.
+
+- **Cold start:** Inbox content now takes **853 ms**, down from 1141 ms, and RN takes 1300 ms (native/RN = 0.66).
+- **Interactions are still slower than RN:** tab switches take 115 to 232 ms vs RN's 82 to 113 ms. Editor open takes 178 ms vs
+  99 ms, and capture open takes 153 ms vs 82 ms.
+- **Cause found by a device trace:** each tab switch makes SwiftUI rebuild the new tab's list from scratch, using 40 to 56 ms in the
+  first pass plus per-cell sizing. The JavaScriptCore host uses only about 11 ms.
+- **Next:** keep visited bottom tabs mounted, as RN does, then remeasure. Per-property observation needs a minimum of iOS 17,
+  which is dd's decision. The 1k batch is still to run.
+
+## Native iOS (SwiftUI + JavaScriptCore host), November 8
+
+Full evidence: [native iOS cold start, 2026-11-08](native-ios-startup-2026-11-08.md). iPhone 12, optimized marker build of `8d0b42aad`, and the
+`mixed-v1` 5k and 1k libraries.
+
+- **Baseline:** cold first frame takes 158 ms (5k) and 160 ms (1k). Inbox first content takes 1656 ms (5k) and 854 ms (1k), median of n = 8.
+  Nearly all of the growth comes before the first screen read.
+- **Fix:** the App lock option reads used to load the whole library twice on every cold start and every tab tap. They now use the light
+  saved-settings read. In the Bun/JavaScriptCore replay at 5k, the time to the first screen read drops from 1109 to 761 ms.
+- **Open:**
+  - Measure the fix on the phone.
+  - Run warm start, tab switch, editor, capture and scroll; an iOS update alert stopped them.
+  - Run the RN head-to-head, which needs dd's approval for the Mindwtr Dev data swap.
+  - `boot`'s row JSON is 72% NULL; a column-and-array format is the next lead.
+
+## Native Android (Kotlin + QuickJS host), October 26-27
+
+Full evidence: [native Android startup and interactions, 2026-10-26](native-android-startup-2026-10-26.md). Galaxy S23, Benchmark builds,
+large-5000 and 1k fixtures, interleaved A/B on archived APKs in quiet windows.
+
+- **Result:** cold first content at 5k went from 1012 to 823 ms. That is −19%, below the 10-01 budget run (874 ms), and 37% under RN
+  (1312 ms). The fixes: Focus builds derived summaries only for review projects (−52 ms); the load normalizer builds each task once
+  (−139 ms; shared core, so RN and desktop load faster too); the widget build no longer runs twice and waits for a quiet core (first tap
+  right after first content: 348 → 121 ms); after a command, the screen on show is read first (save's row about 40 ms sooner).
+- **Head to head with RN:** native leads on cold and warm start, tab switch, editor open, capture open (keyboard shown), and scroll frame
+  time. The 10-27 first-save warm cut `core:captureSubmit` at 5k from about 245 to 52–88 ms.
+- **Save (S2, [2026-11-01 report](native-android-save-2026-11-01.md)):** native shows the saved row sooner than RN: 124 vs 189 ms
+  (medians, 5k, n = 18 each). Native's "settled" (338 ms) is the system keyboard's hide animation, which the app follows frame by
+  frame; RN's keyboard vanishes in two frames at about 170 ms. No save change can move it. So save, like capture open, compares the
+  row, not settled. The exact incremental save was not built: the full-snapshot walk it would remove is about 12.5 ms.
+  The next tap after a save is not held up either: tapping the new row about 0.3 s after Save opens its editor in 80 ms on
+  native vs 159 ms on RN (n = 18 each); native's core is done with the save's reads by about 209 ms.
+- **Limits:** one phone; n = 8–20 per cell; the save and tab metrics end on animation frames. The H2H RN build carried a local scheme patch,
+  now committed as `eb1782e1f`. RN's row time is inferred from its Fabric mount frame.
+- **Next, if save matters again:** the store update and its listeners (7–17 ms), the parse options rebuild inside the save (about
+  7 ms), `addTasks`' full-list copies (about 5 ms), and `core:menuRead` (22–35 ms) before the row's frame. None is persistence.
+  Whether native should snap the keyboard away like RN is a UI decision for dd, not a performance fix.
+- **Rejected or withdrawn:** skipping hidden-list reads after a write (a stale tap target); merging Pomodoro reads (stale presentation);
+  "rawReadRow bypasses #766" (wrong: raw rows exist only for `getData({ rawTasks: true })`, and the recheck is pinned).
+- **Reminder plan (H3c follow-up, 10-29):** [evidence](native-android-reminder-plan-2026-10-29.md). Lazy lookup maps (T1) and skipping
+  undated tasks (T2a) cut `core:remindersCycle` on a hot return from 34.3 to 5.2 ms with no dated task and from 67.1 to 43.2 ms with 20%
+  dated (S23, n = 6 per cell). Shared core, so RN and iOS plan faster too; a frozen corpus proves byte-identical output. First frame and
+  settled do not move: the cycle runs 365–447 ms after the return, after the screen settles. A plan cache stays closed.
+- **Empty cold start, fixed by the QuickJS upgrade (11-11):** [evidence](native-android-quickjs-2026-11-11.md). The app now builds
+  upstream QuickJS 2026-06-04 from source (`android/third_party/quickjs-wrapper`, wrapper 3.2.0 JNI, patches in its `PATCHES.md`).
+  Interleaved A/B of archived Benchmark APKs, n = 20 each: empty cold first content 360 → **221 ms** (p90 379 → 233), under the
+  360 ms budget; large-5000 796 → 578 ms (p90 812 → 605). `js:bundleInit` 138 → 15 ms and `core:evaluate` 203 → 70 ms: the old
+  engine searched the IIFE frame's captured variables in a list (`get_var_ref`); upstream reads them by index. PSS costs 3–5 MiB.
+  The bytecode cache is keyed on the engine `VERSION`; Android also deletes `code_cache` on every APK install. Function source is
+  stripped (`JS_STRIP_SOURCE`); without it the cache is 32 MB. A rope-string tag the wrapper did not know sent large replies to
+  Kotlin as `null` (5k boot failed with `NOT_READY`); fixed and pinned by a boot gate. Still rejected from the earlier attempts:
+  building the host table inside a function (no gain at 110 methods), and lazy-requiring the importer parsers (370 → 406 ms).
+- **`core:boot` at 5k, the SQL reply (11-16):** [evidence](native-android-boot-5k-2026-11-16.md). Split of `core:boot` (323 ms): the
+  5,000-row read 147 ms (98.5 ms Kotlin `sql:all`, 42.8 ms `JSON.parse`), the load normalizer 88.9 ms, row decode 29.3 ms,
+  `verifyActivation` 21 ms. `SqliteBridge.all` now writes each reply's JSON straight from the row instead of building an `org.json`
+  object per row, and reads each column's type once. The reply text is byte-identical (on-device check of every reply at startup, 0
+  mismatches; `SqliteBridgeRowsTest`). Interleaved A/B, n = 20 each: 5k cold first content **578 → 518 ms** (p90 587 → 529),
+  `core:boot` 324 → 258 ms; empty median unchanged (229 vs 229, n = 40), but the first sample of each round was slower on `fix`
+  (255 vs 235 ms, n = 8, cause not found). Cache-miss start (first start after a fresh install and seed, `fix` build, n = 6): empty
+  **869 ms**, 5k **1535 ms**, vs 233 and 520 ms from the cache on the same installs. About 600 ms of it is the bundle parse
+  (`core:evaluate` 680–711 ms); the 5k number also holds a one-time migration save that only a never-opened fixture pays. Trace sections kept:
+  `sqlite:readRows`, `sqlite:decodeTasks`, `store:normalize`.
+  **Next bounded hypothesis:** the load normalizer (88.6 ms at 5k) copies every task a second time right after `mapSqliteTaskRow`;
+  shared core, so it needs a frozen-output corpus for RN, desktop and iOS before any change. After that, `JSON.parse` of the read (43 ms).
+
 September 15 shared-core update: [archive reactivation candidate validation](archive-reactivation-2026-09-15.md) removes repeated full-section projections. This is synthetic core work-count evidence; native desktop and mobile latency remain unmeasured for this change.
 
 Updated September 13, 2026. Engineering handoff for future desktop and mobile
