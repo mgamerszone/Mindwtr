@@ -145,7 +145,7 @@ Quick options:
 
 - Windows: Microsoft Store, Winget, Chocolatey, Scoop, or GitHub Releases.
 - macOS: Mac App Store, Homebrew, TestFlight beta, or GitHub Releases.
-- Linux: Flathub, Snap, AUR, APT/RPM repos, or GitHub Releases.
+- Linux: Flathub, Snap, AUR, APT/RPM repos, GitHub Releases, or the [community-maintained Nix flake](https://github.com/TheRealGramdalf/mindwtr-flake).
 - Android: Google Play, F-Droid, IzzyOnDroid, or GitHub Releases APK.
 - iOS: App Store or TestFlight beta.
 - Web / self-hosted: [Cloud Deployment](https://docs.mindwtr.app/data-sync/cloud-deployment) or the [Docker guide](docker/README.md).
@@ -237,9 +237,6 @@ Thanks to these monthly sponsors for supporting Mindwtr. Companies interested in
   <a href="https://github.com/PLPeeters" title="@PLPeeters">
     <img src="docs/assets/sponsors/plpeeters-avatar.png" width="60" height="60" alt="@PLPeeters" />
   </a>
-  <a href="https://github.com/danhs" title="@danhs">
-    <img src="docs/assets/sponsors/danhs.png" width="60" height="60" alt="@danhs" />
-  </a>
   <a href="https://github.com/NikoScotch" title="@NikoScotch">
     <img src="docs/assets/sponsors/nikoscotch.png" width="60" height="60" alt="@NikoScotch" />
   </a>
@@ -261,7 +258,7 @@ Thanks to these monthly sponsors for supporting Mindwtr. Companies interested in
 </p>
 
 <p align="center">
-  <sub><a href="https://github.com/jarrydstan">@jarrydstan</a> · <a href="https://github.com/ronmolenda">@ronmolenda</a> · <a href="https://github.com/karl1990">@karl1990</a> · <a href="https://github.com/srijan">@srijan</a> · <a href="https://github.com/davibicudo">@davibicudo</a> · <a href="https://github.com/PLPeeters">@PLPeeters</a> · <a href="https://github.com/danhs">@danhs</a> · <a href="https://github.com/NikoScotch">@NikoScotch</a> · <a href="https://github.com/nicopico-dev">@nicopico-dev</a> · <a href="https://github.com/Hillside502">@Hillside502</a> · <a href="https://github.com/alxgda">@alxgda</a> · <a href="https://github.com/TomLisankie">@TomLisankie</a> · <a href="https://github.com/MrSirMangoo">@MrSirMangoo</a></sub>
+  <sub><a href="https://github.com/jarrydstan">@jarrydstan</a> · <a href="https://github.com/ronmolenda">@ronmolenda</a> · <a href="https://github.com/karl1990">@karl1990</a> · <a href="https://github.com/srijan">@srijan</a> · <a href="https://github.com/davibicudo">@davibicudo</a> · <a href="https://github.com/PLPeeters">@PLPeeters</a> · <a href="https://github.com/NikoScotch">@NikoScotch</a> · <a href="https://github.com/nicopico-dev">@nicopico-dev</a> · <a href="https://github.com/Hillside502">@Hillside502</a> · <a href="https://github.com/alxgda">@alxgda</a> · <a href="https://github.com/TomLisankie">@TomLisankie</a> · <a href="https://github.com/MrSirMangoo">@MrSirMangoo</a></sub>
 </p>
 
 ---

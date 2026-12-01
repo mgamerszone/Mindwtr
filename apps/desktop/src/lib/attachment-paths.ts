@@ -1,5 +1,6 @@
 import { ATTACHMENTS_DIR_NAME } from '@mindwtr/core';
 import { stripFileScheme } from './sync-service-utils';
+import { logWarn } from './app-log';
 
 const URI_SCHEME_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:[\\/]/;
@@ -8,29 +9,42 @@ const WINDOWS_UNC_PATTERN = /^\\\\[^\\]/;
 export function isLocalAttachmentPath(uri: string): boolean {
     const trimmed = uri.trim();
     if (!trimmed) return false;
-    if (/^file:\/\//i.test(trimmed)) return true;
+    if (/^file:/i.test(trimmed)) return true;
     if (WINDOWS_DRIVE_PATTERN.test(trimmed)) return true;
     if (WINDOWS_UNC_PATTERN.test(trimmed)) return true;
     if (trimmed.startsWith('/')) return true;
     return !URI_SCHEME_PATTERN.test(trimmed);
 }
 
-// #1245 moved an installed Windows/macOS profile's managed folders from
-// `<root>/` down into `<root>/data/`. Only these two hold files whose absolute
-// path was recorded in an attachment `uri`; `quick-add-images` did not move, so
-// old pasted-image paths must keep resolving exactly where they are.
+export function isUnsafeLocalAttachmentPath(uri: string): boolean {
+    const trimmed = uri.trim();
+    let path = trimmed;
+    if (/^file:/i.test(trimmed)) {
+        try {
+            const parsed = new URL(trimmed);
+            if (!/^file:\/\//i.test(trimmed) || parsed.hostname) return true;
+            decodeURIComponent(parsed.pathname);
+            path = stripFileScheme(trimmed);
+        } catch {
+            return true;
+        }
+    }
+    const normalized = path.replace(/\\/g, '/');
+    if (normalized.startsWith('//') || path.startsWith('\\') || [...path].some((character) => (
+        character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127
+    ))) return true;
+    if (!WINDOWS_DRIVE_PATTERN.test(path)) return false;
+    return normalized.slice(3).split('/').some((part) => (
+        part.includes(':')
+        || (part !== '.' && part !== '..' && /[. ]$/.test(part))
+        || /^(con|prn|aux|nul|clock\$|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(part)
+    ));
+}
+
+
 const RELOCATED_MANAGED_DIR_NAMES = [ATTACHMENTS_DIR_NAME, 'audio-captures'];
 
-/**
- * Map a path recorded at the flat profile root onto the same file under the
- * current managed data dir, or null when the shape does not match. Unlike the
- * relocated portable profile of #1038 this stale path sits inside the OS data
- * dir and its file name need not be the attachment id (audio captures are named
- * after their timestamp), so the id-based fallback never reaches it.
- *
- * The result always stays inside the managed data dir: the rest of the path may
- * not contain `.` or `..`, so this opens no location the app did not already own.
- */
+
 export function rehomeManagedSubfolderPath(path: string, managedDataDir: string): string | null {
     const normalized = normalizeAttachmentPathForUrl(path.trim());
     const managed = normalizeAttachmentPathForUrl(managedDataDir.trim()).replace(/\/+$/, '');
@@ -53,19 +67,22 @@ export function resolveAttachmentOpenTarget(uri: string): string {
     const trimmed = uri.trim();
     if (!trimmed) return trimmed;
     if (!isLocalAttachmentPath(trimmed)) return trimmed;
+    if (isUnsafeLocalAttachmentPath(trimmed)) {
+        void logWarn('Attachment path refused', {
+            scope: 'attachment',
+            extra: { releaseCheck: 'v1.3.9/attachment-open-policy', outcome: 'refused-path' },
+        });
+        throw new Error('Only local file paths can be opened.');
+    }
     return stripFileScheme(trimmed);
 }
 
-// A portable profile travels with the install, so an attachment URI recorded at
-// the previous location is stale even though the file moved along inside the
-// profile's attachments dir. The recorded path always wins while it resolves;
-// only once it is gone do we retry the same file name in the current managed
-// attachments dir, so the stored URI format never changes (#1038).
+
 export async function resolveAttachmentReadPath(uri: string, attachmentId: string): Promise<string> {
     const target = resolveAttachmentOpenTarget(uri);
     if (!target || !isLocalAttachmentPath(target)) return target;
     const { exists } = await import('@tauri-apps/plugin-fs');
-    // A path outside the webview's fs scope throws instead of returning false.
+
     const readable = async (path: string): Promise<boolean> => {
         try {
             return await exists(path);

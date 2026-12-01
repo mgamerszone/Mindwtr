@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+    batchUpdateTasksFromLatest,
+    buildBulkOrganizeTaskUpdate,
     buildBulkOrganizeTaskUpdates,
     buildBulkTaskTokenUpdates,
     buildTaskMovePatch,
@@ -14,6 +16,7 @@ import {
 import { reportError } from '../../../lib/report-error';
 import { registerUndoableAction } from '../../../lib/undo-registry';
 import { useSelectedTasksCsvExport } from './useSelectedTasksCsvExport';
+import { useInboxCompletion } from '../../../contexts/inbox-session-context';
 
 type TaskUpdate = { id: string; updates: Partial<Task> };
 type TaskLookup = Map<string, Task> | Record<string, Task | undefined>;
@@ -81,6 +84,7 @@ export function useTaskSelection(
     visibleIds: string[],
     actions: TaskSelectionActions = {},
 ) {
+    const trackInboxCompletion = useInboxCompletion();
     const {
         batchDeleteTasks,
         batchMoveTasks,
@@ -99,9 +103,8 @@ export function useTaskSelection(
     const activeActionRef = useRef<TaskSelectionAction | null>(null);
 
     const visibleIdSet = useMemo(() => new Set(visibleIds), [visibleIds]);
-    // Derive action inputs from the current selectable collection immediately.
-    // The effect below also prunes state, but it runs after render; intersecting
-    // here closes the window where a newly read-only row could reach a bulk write.
+
+
     const selectedIdsArray = useMemo(
         () => Array.from(multiSelectedIds).filter((id) => visibleIdSet.has(id)),
         [multiSelectedIds, visibleIdSet],
@@ -139,15 +142,16 @@ export function useTaskSelection(
 
     const toggleMultiSelect = useCallback((taskId: string, options: RangeSelectionOptions = {}) => {
         if (!visibleIdSet.has(taskId)) return;
+        const anchorId = anchorIdRef.current;
+        anchorIdRef.current = taskId;
         setMultiSelectedIds((previous) => {
             const result = updateRangeSelection({
-                anchorId: anchorIdRef.current,
+                anchorId,
                 range: options.range,
                 selectedIds: previous,
                 targetId: taskId,
                 visibleIds,
             });
-            anchorIdRef.current = result.anchorId;
             setSelectionMode(result.selectedIds.size > 0);
             return result.selectedIds;
         });
@@ -213,10 +217,12 @@ export function useTaskSelection(
         if (!batchMoveTasks) return Promise.resolve(false);
         return runSelectedTaskAction(
             'move',
-            (taskIds) => batchMoveTasks(taskIds, newStatus),
+            (taskIds) => newStatus === 'done'
+                ? trackInboxCompletion(taskIds, () => batchMoveTasks(taskIds, newStatus))
+                : batchMoveTasks(taskIds, newStatus),
             options,
         );
-    }, [batchMoveTasks, runSelectedTaskAction]);
+    }, [batchMoveTasks, runSelectedTaskAction, trackInboxCompletion]);
 
     const deleteSelectedTasks = useCallback((options?: RunActionOptions) => {
         if (!batchDeleteTasks) return Promise.resolve(false);
@@ -263,12 +269,16 @@ export function useTaskSelection(
         if (!batchUpdateTasks) return Promise.resolve(false);
         return runSelectedTaskAction(
             'update',
-            (taskIds) => batchUpdateTasks(
-                typeof updates === 'function' ? updates(taskIds) : updates,
-            ),
+            (taskIds) => {
+                const changes = typeof updates === 'function' ? updates(taskIds) : updates;
+                const completedIds = changes.filter((change) => change.updates.status === 'done').map((change) => change.id);
+                return completedIds.length > 0
+                    ? trackInboxCompletion(completedIds, () => batchUpdateTasks(changes))
+                    : batchUpdateTasks(changes);
+            },
             options,
         );
-    }, [batchUpdateTasks, runSelectedTaskAction]);
+    }, [batchUpdateTasks, runSelectedTaskAction, trackInboxCompletion]);
 
     const moveSelectedTasksToDestination = useCallback((destination: TaskMoveDestination) => {
         if (!tasksById) return Promise.resolve(false);
@@ -301,12 +311,19 @@ export function useTaskSelection(
         }
         const updates = buildBulkOrganizeTaskUpdates(selectedIdsArray, tasksById, input);
         if (updates.length === 0) return Promise.resolve(false);
+
         return runSelectedTaskAction(
             'organize',
-            () => batchUpdateTasks(updates),
+            (taskIds) => {
+                const write = () => batchUpdateTasksFromLatest(taskIds, (task) => {
+                    const latest = buildBulkOrganizeTaskUpdate(task, input);
+                    return Object.keys(latest).length > 0 ? latest : null;
+                });
+                return input.status === 'done' ? trackInboxCompletion(taskIds, write) : write();
+            },
             options,
         );
-    }, [batchUpdateTasks, runSelectedTaskAction, selectedIdsArray, tasksById]);
+    }, [batchUpdateTasks, runSelectedTaskAction, selectedIdsArray, tasksById, trackInboxCompletion]);
 
     const updateSelectedTaskTokens = useCallback((
         field: 'tags' | 'contexts',
@@ -326,8 +343,16 @@ export function useTaskSelection(
             options?.afterNoop?.();
             return Promise.resolve(false);
         }
-        return updateSelectedTasks(updates, options);
-    }, [selectedIdsArray, tasksById, updateSelectedTasks]);
+        if (!batchUpdateTasks) return Promise.resolve(false);
+
+        return runSelectedTaskAction(
+            'update',
+            (taskIds) => batchUpdateTasksFromLatest(taskIds, (task) => (
+                buildBulkTaskTokenUpdates([task.id], new Map([[task.id, task]]), field, value, action)[0]?.updates ?? null
+            )),
+            options,
+        );
+    }, [batchUpdateTasks, runSelectedTaskAction, selectedIdsArray, tasksById]);
 
     return {
         activeAction,

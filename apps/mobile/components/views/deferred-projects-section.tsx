@@ -1,11 +1,11 @@
+import { getProjectAccentColor, tFallback, type Area, type Project } from '@mindwtr/core';
 import React, { useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { ChevronDown, ChevronRight, Folder } from 'lucide-react-native';
 import { Swipeable } from 'react-native-gesture-handler';
-import { tFallback } from '@mindwtr/core';
-import type { Area, Project } from '@mindwtr/core';
 
 import type { ThemeColors } from '@/hooks/use-theme-colors';
+import { useThemePreset } from '@/hooks/use-eink-safe-color';
 
 export interface DeferredProjectsSectionProps {
   projects: Project[];
@@ -16,7 +16,7 @@ export interface DeferredProjectsSectionProps {
   onOpenProject: (projectId: string) => void;
 }
 
-/** Renders nothing when there is nothing deferred, so callers can pass it straight to a list header. */
+
 export function DeferredProjectsSection({
   projects,
   areaById,
@@ -64,11 +64,11 @@ export interface DeferredProjectRowProps {
   t: (key: string) => string;
   onActivateProject: (projectId: string) => void;
   onOpenProject: (projectId: string) => void;
-  /** Long press (and the accessibility action) offers "Move to section…" when given. */
+
   onMoveToSection?: (project: Project) => void;
 }
 
-/** One parked project: tap opens it, swipe right reactivates it. */
+
 export function DeferredProjectRow({
   project,
   areaById,
@@ -80,6 +80,7 @@ export function DeferredProjectRow({
 }: DeferredProjectRowProps) {
   const projectArea = project.areaId ? areaById.get(project.areaId) : undefined;
   const moveLabel = tFallback(t, 'viewSections.moveToSection', 'Move to section…');
+  const themePreset = useThemePreset();
   return (
     <Swipeable
       renderLeftActions={() => (
@@ -98,7 +99,7 @@ export function DeferredProjectRow({
           ? (event) => { if (event.nativeEvent.actionName === 'moveToSection') onMoveToSection(project); }
           : undefined}
       >
-        <Folder size={18} color={project.color || tc.secondaryText} />
+        <Folder size={18} color={getProjectAccentColor(project, areaById, themePreset) || tc.secondaryText} />
         <View style={styles.projectText}>
           <Text style={[styles.projectTitle, { color: tc.text }]} numberOfLines={1}>
             {project.title}

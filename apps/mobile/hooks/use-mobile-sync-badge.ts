@@ -1,21 +1,28 @@
 import { usePathname } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { useTaskStore } from '@mindwtr/core';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { getSettingsSyncBadge, useTaskStore } from '@mindwtr/core';
 
 import { useLanguage } from '../contexts/language-context';
+import { useThemePreset } from './use-eink-safe-color';
 import {
     getMobileSyncActivityState,
     getMobileSyncConfigurationStatus,
     subscribeMobileSyncActivityState,
 } from '../lib/sync-service';
-import { MOBILE_SYNC_BADGE_COLORS, resolveMobileSyncBadgeState } from '../lib/sync-badge';
+import {
+    getMobileLocalChangePending,
+    resolveMobileSyncBadgeState,
+    subscribeMobileLocalChangePending,
+} from '../lib/sync-badge';
 
 export function useMobileSyncBadge() {
     const pathname = usePathname();
     const { t } = useLanguage();
+    const themePreset = useThemePreset();
     const settings = useTaskStore((state) => state.settings);
     const [syncConfigured, setSyncConfigured] = useState(false);
     const [syncActivityState, setSyncActivityState] = useState(() => getMobileSyncActivityState());
+    const localChangePending = useSyncExternalStore(subscribeMobileLocalChangePending, getMobileLocalChangePending);
 
     const refreshSyncBadgeConfig = useCallback(async () => {
         try {
@@ -45,9 +52,11 @@ export function useMobileSyncBadge() {
         configured: syncConfigured,
         activityState: syncActivityState,
         pendingRemoteWriteAt: settings.pendingRemoteWriteAt,
+        localChangePending,
         lastSyncStatus: settings.lastSyncStatus,
         lastSyncAt: settings.lastSyncAt,
     }), [
+        localChangePending,
         settings.lastSyncAt,
         settings.lastSyncStatus,
         settings.pendingRemoteWriteAt,
@@ -55,23 +64,13 @@ export function useMobileSyncBadge() {
         syncConfigured,
     ]);
 
-    const syncBadgeColor = syncBadgeState === 'hidden' ? undefined : MOBILE_SYNC_BADGE_COLORS[syncBadgeState];
-
-    const syncBadgeAccessibilityLabel = useMemo(() => {
-        if (syncBadgeState === 'hidden') return undefined;
-        if (syncBadgeState === 'syncing') {
-            return t('settings.syncBadgeSyncing');
-        }
-        if (syncBadgeState === 'healthy') {
-            return t('settings.syncBadgeHealthy');
-        }
-        return t('settings.syncBadgeWarning');
-    }, [syncBadgeState, t]);
+    const syncBadge = useMemo(() => getSettingsSyncBadge(syncBadgeState, t, themePreset), [syncBadgeState, t, themePreset]);
 
     return {
         refreshSyncBadgeConfig,
-        syncBadgeAccessibilityLabel,
-        syncBadgeColor,
+        syncBadgeAccessibilityLabel: syncBadge?.accessibilityLabel,
+        syncBadgeColor: syncBadge?.color,
+        syncBadgeIcon: syncBadge?.icon,
         syncBadgeState,
     };
 }

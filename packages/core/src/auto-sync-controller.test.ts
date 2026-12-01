@@ -65,9 +65,7 @@ const waitForAssertion = async (assertion: () => void, maxAttempts = 200): Promi
     throw lastError ?? new Error('Timed out waiting for expectation');
 };
 
-// Timers alone do not finish a cycle: a request runs several awaits before it
-// reaches performSync, so drain the microtask queue before asserting a count.
-// A "not called" assertion made too early passes for the wrong reason.
+
 const settle = async (times = 40) => {
     for (let index = 0; index < times; index += 1) {
         await Promise.resolve();
@@ -209,9 +207,8 @@ describe('createAutoSyncController', () => {
 
     it('waits exactly as long as CloudKit asked before retrying (#948)', async () => {
         const scheduler = createManualScheduler();
-        // CloudKit answers a throttle with the delay it wants. Retrying on the
-        // fixed 60s cooldown either hammers a limit that wanted longer, or sits
-        // idle when it only wanted a few seconds.
+
+
         const performSync = vi.fn(async () => ({
             success: false,
             error: 'CloudKit error: Request Rate Limited [retryAfter=180]',
@@ -236,8 +233,7 @@ describe('createAutoSyncController', () => {
             expect(performSync).toHaveBeenCalledTimes(1);
         });
 
-        // The failed cycle itself arms the retry; no later edit or lifecycle
-        // event is required.
+
         await scheduler.advanceBy(179_999);
         expect(performSync).toHaveBeenCalledTimes(1);
 
@@ -279,7 +275,7 @@ describe('createAutoSyncController', () => {
             expect(performSync).toHaveBeenCalledTimes(2);
         });
 
-        // The second failure doubles the requested 10s delay to 20s.
+
         await scheduler.advanceBy(19_999);
         expect(performSync).toHaveBeenCalledTimes(2);
 
@@ -525,9 +521,100 @@ describe('createAutoSyncController', () => {
         controller.dispose();
     });
 
+    it('reports periodic lateness and gate decisions without changing timer or editor reads', async () => {
+        const intervalMs = 15 * 60 * 1000;
+        const scheduler = createManualScheduler();
+        let active = true;
+        let editing = false;
+        const logInfo = vi.fn();
+        const editorGate = vi.fn(() => editing);
+        const performSync = vi.fn(async () => ({ success: true }));
+        const controller = createAutoSyncController({
+            performSync,
+            flushPendingSave: async () => undefined,
+            reportError: vi.fn(),
+            isRuntimeActive: () => active,
+            shouldPauseWindowSync: editorGate,
+            now: scheduler.now,
+            setTimer: scheduler.setTimer,
+            clearTimer: scheduler.clearTimer,
+            logInfo,
+        });
+        expect(logInfo).toHaveBeenCalledExactlyOnceWith('Auto sync periodic scheduled', { delayMs: String(intervalMs) });
+        expect(scheduler.getTimerCount()).toBe(1);
+
+        await scheduler.advanceBy(intervalMs + 25_000);
+        await settle();
+        expect(logInfo).toHaveBeenCalledWith('Auto sync periodic fired', {
+            delayMs: String(intervalMs), latenessMs: '25000', runtimeActive: 'true', editorPause: 'false', outcome: 'requested',
+        });
+        expect(performSync).toHaveBeenCalledTimes(1);
+        expect(editorGate).toHaveBeenCalledTimes(1);
+        expect(scheduler.getTimerCount()).toBe(1);
+
+        editing = true;
+        editorGate.mockClear();
+        await scheduler.advanceBy(intervalMs);
+        await settle();
+        expect(logInfo).toHaveBeenCalledWith('Auto sync periodic fired', {
+            delayMs: String(intervalMs), latenessMs: '0', runtimeActive: 'true', editorPause: 'true', outcome: 'editor-paused',
+        });
+        expect(editorGate).toHaveBeenCalledTimes(1);
+        expect(performSync).toHaveBeenCalledTimes(1);
+
+        active = false;
+        editorGate.mockClear();
+        await scheduler.advanceBy(intervalMs);
+        await settle();
+        expect(logInfo).toHaveBeenCalledWith('Auto sync periodic fired', {
+            delayMs: String(intervalMs), latenessMs: '0', runtimeActive: 'false', editorPause: 'not-checked', outcome: 'inactive',
+        });
+        expect(editorGate).not.toHaveBeenCalled();
+        expect(performSync).toHaveBeenCalledTimes(1);
+
+        controller.dispose();
+        const receiptCount = logInfo.mock.calls.length;
+        expect(scheduler.getTimerCount()).toBe(0);
+        await scheduler.advanceBy(intervalMs);
+        await settle();
+        expect(logInfo).toHaveBeenCalledTimes(receiptCount);
+        expect(performSync).toHaveBeenCalledTimes(1);
+    });
+
+    it('distinguishes a fired heartbeat rejected by the backend gate from a completed cycle', async () => {
+        const scheduler = createManualScheduler();
+        let backendAvailable = false;
+        const logInfo = vi.fn();
+        const performSync = vi.fn(async () => ({ success: true }));
+        const controller = createAutoSyncController({
+            performSync,
+            canSync: async () => backendAvailable,
+            flushPendingSave: async () => undefined,
+            reportError: vi.fn(),
+            isRuntimeActive: () => true,
+            now: scheduler.now,
+            setTimer: scheduler.setTimer,
+            clearTimer: scheduler.clearTimer,
+            logInfo,
+        });
+        await scheduler.advanceBy(15 * 60 * 1000);
+        await settle();
+        expect(logInfo).toHaveBeenCalledWith('Auto sync run skipped', { source: 'periodic', reason: 'backend-unavailable' });
+        expect(logInfo.mock.calls.some(([message]) => message === 'Auto sync run start')).toBe(false);
+        expect(performSync).not.toHaveBeenCalled();
+
+        backendAvailable = true;
+        await scheduler.advanceBy(15 * 60 * 1000);
+        await settle();
+        expect(logInfo).toHaveBeenCalledWith('Auto sync run start', { source: 'periodic', minIntervalMs: '5000' });
+        expect(logInfo).toHaveBeenCalledWith('Auto sync run complete', { source: 'periodic', success: 'true', error: '' });
+        expect(performSync).toHaveBeenCalledTimes(1);
+        controller.dispose();
+    });
+
     it('names the encryption state that suppressed an automatic run', async () => {
-        // The Dropbox device test logged "the remote is encrypted and unreadable" for a
-        // device that was itself the encrypted side of a remote that had gone plaintext.
+
+
         const cases = [
             ['remote-plaintext', 'Auto sync suppressed while this device is encrypted and the remote is not'],
             ['remote-encrypted-no-key', 'Auto sync suppressed while the remote is encrypted and unreadable'],
@@ -554,7 +641,7 @@ describe('createAutoSyncController', () => {
             });
             expect(performSync).not.toHaveBeenCalled();
 
-            // A manual run still goes through: it is how the user finds out.
+
             await controller.requestSync();
             await waitForAssertion(() => {
                 expect(performSync).toHaveBeenCalledTimes(1);
@@ -588,8 +675,7 @@ describe('createAutoSyncController', () => {
     });
 });
 
-// The switches below exist only because mobile needs them. Desktop leaves every
-// one of them unset and keeps the behaviour asserted in the suite above.
+
 describe('createAutoSyncController platform policy switches', () => {
     afterEach(() => {
         vi.useRealTimers();
@@ -625,8 +711,7 @@ describe('createAutoSyncController platform policy switches', () => {
         void controller.requestAutoSync(undefined, 'test');
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(1));
 
-        // The 20s cycle ends at t=30_000 and re-anchors pacing there, so the next
-        // interval is min(20s * 9, 5 min) = 180s measured from 30_000.
+
         await scheduler.advanceBy(20_000);
         await waitForAssertion(() => expect(controller.getLastAutoSyncAt()).toBe(30_000));
 
@@ -661,7 +746,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await controller.requestAutoSync(0, 'test');
         expect(performSync).toHaveBeenCalledTimes(1);
         expect(onSyncFailure).not.toHaveBeenCalled();
-        // No retry was armed, so nothing holds the next automatic request off.
+
         expect(scheduler.getTimerCount()).toBe(0);
 
         await Promise.resolve();
@@ -700,6 +785,54 @@ describe('createAutoSyncController platform policy switches', () => {
         controller.dispose();
     });
 
+    it('reports the exact wait an undeferred platform must sleep before an automatic request can run', async () => {
+        const scheduler = createManualScheduler(100_000);
+        let outcome: { success: boolean; error?: string } = { success: true };
+        const performSync = vi.fn(async () => {
+            await new Promise<void>((resolve) => { scheduler.setTimer(() => resolve(), 1_000); });
+            return outcome;
+        });
+        let pending = false;
+        const controller = createAutoSyncController({
+            ...noopPorts,
+            allowDeferredWork: false,
+            performSync,
+            hasPendingLocalChanges: () => pending,
+            minIntervalMs: 5_000,
+            autoFailureCooldownMs: 60_000,
+            adaptivePacing: { durationMultiplier: 9, maxIntervalMs: 300_000 },
+            now: scheduler.now,
+            setTimer: scheduler.setTimer,
+            clearTimer: scheduler.clearTimer,
+        });
+        expect(controller.getAutoSyncWaitMs()).toBe(0);
+
+        const first = controller.requestAutoSync(0, 'startup');
+        await settle();
+        await scheduler.advanceBy(1_000);
+        await first;
+        expect(controller.getAutoSyncWaitMs()).toBe(9_000);
+        pending = true;
+        expect(controller.getAutoSyncWaitMs()).toBe(5_000);
+
+        await scheduler.advanceBy(2_000);
+        await controller.requestAutoSync(undefined, 'data-change');
+        expect(performSync).toHaveBeenCalledTimes(1);
+        await scheduler.advanceBy(controller.getAutoSyncWaitMs());
+        outcome = { success: false, error: 'boom' };
+        const second = controller.requestAutoSync(undefined, 'data-change');
+        await settle();
+        await scheduler.advanceBy(1_000);
+        await second;
+        expect(performSync).toHaveBeenCalledTimes(2);
+        expect(controller.getAutoSyncWaitMs()).toBe(60_000);
+        await scheduler.advanceBy(60_000);
+        expect(controller.getAutoSyncWaitMs()).toBe(0);
+        expect(scheduler.getTimerCount()).toBe(0);
+
+        controller.dispose();
+    });
+
     it('reads the pacing cadence on every use so a platform can switch it at runtime', async () => {
         const scheduler = createManualScheduler(0);
         let cadence = { minIntervalMs: 0, debounceFirstChangeMs: 2_000, debounceContinuousChangeMs: 5_000 };
@@ -718,7 +851,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await scheduler.advanceBy(2_000);
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(1));
 
-        // The File Sync cadence debounces for 8s, not 2s.
+
         cadence = { minIntervalMs: 0, debounceFirstChangeMs: 8_000, debounceContinuousChangeMs: 15_000 };
         controller.handleDataChange();
         await scheduler.advanceBy(2_000);
@@ -728,7 +861,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await scheduler.advanceBy(6_000);
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
 
-        // The continuous-change delay comes from the same live read: 15s, not 5s.
+
         controller.handleDataChange();
         await scheduler.advanceBy(1_000);
         controller.handleDataChange();
@@ -759,7 +892,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await controller.requestAutoSync(undefined, 'test');
         expect(performSync).toHaveBeenCalledTimes(1);
 
-        // File Sync paces at 30s, so the 5s interval this cycle ran under no longer applies.
+
         cadence = { minIntervalMs: 30_000, debounceFirstChangeMs: 8_000, debounceContinuousChangeMs: 15_000 };
         await scheduler.advanceBy(29_999);
         void controller.requestAutoSync(undefined, 'test');
@@ -794,7 +927,7 @@ describe('createAutoSyncController platform policy switches', () => {
         void controller.requestAutoSync(undefined, 'test');
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(1));
 
-        // 60s * 9 is 9 minutes; the cap holds the next interval at 5 minutes.
+
         await scheduler.advanceBy(60_000);
         await waitForAssertion(() => expect(controller.getLastAutoSyncAt()).toBe(70_000));
 
@@ -829,7 +962,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await scheduler.advanceBy(2_000);
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(1));
 
-        // A later isolated edit is still a continuous change: 5s, not the 2s first-change delay.
+
         controller.handleDataChange();
         await scheduler.advanceBy(2_000);
         await settle();
@@ -838,7 +971,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await scheduler.advanceBy(3_000);
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
 
-        // Suspending ends the session, so the next edit is a first change again.
+
         controller.handleSuspend();
         controller.handleDataChange();
         await scheduler.advanceBy(2_000);
@@ -869,13 +1002,13 @@ describe('createAutoSyncController platform policy switches', () => {
         finishSync({ success: true });
         await settle();
 
-        // An edit one second later is throttled, arming a retry for t=15_000.
+
         await scheduler.advanceBy(1_000);
         void controller.requestAutoSync(undefined, 'data-change');
         await settle();
         expect(performSync).toHaveBeenCalledTimes(1);
 
-        // A CloudKit notification starts a newer cycle that is still running then.
+
         await scheduler.advanceBy(1_000);
         void controller.requestAutoSync(0, 'cloudkit');
         await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
@@ -884,7 +1017,7 @@ describe('createAutoSyncController platform policy switches', () => {
         await settle();
         expect(performSync).toHaveBeenCalledTimes(2);
 
-        // The running cycle satisfied the retry, so nothing follows it.
+
         finishSync({ success: true });
         await settle();
         expect(performSync).toHaveBeenCalledTimes(2);
@@ -943,8 +1076,8 @@ describe('createAutoSyncController platform policy switches', () => {
         controller.handleDataChange();
         await scheduler.advanceBy(2_000);
         await settle();
-        // The debounce has fired, but the cadence this run should be paced by is
-        // still being read.
+
+
         expect(releaseRefresh).toBeTypeOf('function');
         expect(performSync).not.toHaveBeenCalled();
 
@@ -995,6 +1128,105 @@ describe('createAutoSyncController platform policy switches', () => {
 });
 
 
+describe('createAutoSyncController local change after a cycle that carried none (#1431)', () => {
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+    });
+
+    const setup = (options: { durations?: number[]; results?: Array<{ success: boolean; error?: string }> } = {}) => {
+        vi.useFakeTimers();
+        const base = Date.now();
+        const runs: number[] = [];
+        let changeSeq = 0;
+        let coveredSeq = 0;
+        const performSync = vi.fn(async () => {
+            runs.push(Date.now() - base);
+            const startSeq = changeSeq;
+            const duration = options.durations?.shift() ?? 0;
+            if (duration > 0) await new Promise((resolve) => setTimeout(resolve, duration));
+            const result = options.results?.shift() ?? { success: true };
+            if (result.success) coveredSeq = Math.max(coveredSeq, startSeq);
+            return result;
+        });
+        const controller = createAutoSyncController({
+            performSync,
+            flushPendingSave: async () => undefined,
+            reportError: vi.fn(),
+            isRuntimeActive: () => true,
+            periodicSyncIntervalMs: null,
+            minIntervalMs: 5_000,
+            debounceFirstChangeMs: 2_000,
+            debounceContinuousChangeMs: 5_000,
+            adaptivePacing: { durationMultiplier: 9, maxIntervalMs: 300_000 },
+            hasPendingLocalChanges: () => changeSeq > coveredSeq,
+        });
+        const edit = () => {
+            changeSeq += 1;
+            controller.handleDataChange();
+        };
+        const advanceTo = (offsetMs: number) => vi.advanceTimersByTimeAsync(Math.max(0, base + offsetMs - Date.now()));
+        return { runs, controller, edit, advanceTo };
+    };
+
+    it('still stretches a request that carries no local change', async () => {
+        const { runs, controller, advanceTo } = setup({ durations: [1_919] });
+        void controller.requestAutoSync(0, 'initial');
+        await advanceTo(9_000);
+        void controller.requestAutoSync(undefined, 'external');
+        await advanceTo(19_189);
+        expect(runs).toEqual([0]);
+        await advanceTo(19_190);
+        expect(runs).toEqual([0, 19_190]);
+        controller.dispose();
+    });
+
+    it('coalesces rapid edits into one upload', async () => {
+        const { runs, controller, edit, advanceTo } = setup({ durations: [1_919] });
+        void controller.requestAutoSync(0, 'initial');
+        await advanceTo(9_000);
+        edit();
+        await advanceTo(9_300);
+        edit();
+        await advanceTo(9_600);
+        edit();
+        await advanceTo(40_000);
+
+        expect(runs).toEqual([0, 14_600]);
+        controller.dispose();
+    });
+
+    it('runs exactly one prompt follow-up for an edit made while a cycle runs', async () => {
+        const { runs, controller, edit, advanceTo } = setup({ durations: [5_000] });
+        void controller.requestAutoSync(0, 'initial');
+        await advanceTo(500);
+        edit();
+
+
+        await advanceTo(10_000);
+        expect(runs).toEqual([0, 10_000]);
+        await advanceTo(130_000);
+        expect(runs).toEqual([0, 10_000]);
+        controller.dispose();
+    });
+
+    it('keeps the failure cooldown in front of a fresh local change', async () => {
+        const { runs, controller, edit, advanceTo } = setup({
+            durations: [1_919],
+            results: [{ success: false, error: 'HTTP 503' }],
+        });
+        void controller.requestAutoSync(0, 'initial');
+        await advanceTo(9_000);
+        edit();
+        await advanceTo(61_918);
+        expect(runs).toEqual([0]);
+
+        await advanceTo(61_919);
+        expect(runs).toEqual([0, 61_919]);
+        controller.dispose();
+    });
+});
+
 describe('createAutoSyncController invocation-owned mode', () => {
     afterEach(() => {
         vi.useRealTimers();
@@ -1019,7 +1251,7 @@ describe('createAutoSyncController invocation-owned mode', () => {
         const refreshCadence = vi.fn(async () => undefined);
         const controller = createAutoSyncController({
             ...ports,
-            periodicSyncIntervalMs: undefined, // Exercise the constructor's default heartbeat.
+            periodicSyncIntervalMs: undefined,
             performSync, flushPendingSave, refreshCadence,
             now: scheduler.now, setTimer, clearTimer: scheduler.clearTimer,
             minIntervalMs: 0, initialSyncDelayMs: 0,
@@ -1229,5 +1461,180 @@ describe('createAutoSyncController invocation-owned mode', () => {
         expect(logInfo.mock.calls.some(([message]) => ['Auto sync run complete', 'Auto sync cooldown'].includes(message))).toBe(false);
         expect(setTimer).not.toHaveBeenCalled();
         controller.dispose();
+    });
+});
+
+describe('createAutoSyncController deferred remote write retry', () => {
+    const START_MS = Date.parse('2026-11-16T12:00:00.000Z');
+    const iso = (ms: number) => new Date(ms).toISOString();
+
+    const createDeferringHarness = (options: { isRuntimeActive?: () => boolean; canSync?: () => Promise<boolean> } = {}) => {
+        const scheduler = createManualScheduler(START_MS);
+        const store: { retryAt: string | undefined } = { retryAt: undefined };
+        const outcomes: Array<{ success: boolean; error?: string; retryInMs?: number }> = [];
+        const performSync = vi.fn(async () => {
+            const next = outcomes.shift() ?? { success: true };
+            store.retryAt = next.retryInMs === undefined ? undefined : iso(scheduler.now() + next.retryInMs);
+            return { success: next.success, error: next.error };
+        });
+        const logInfo = vi.fn();
+        const timerDelays: number[] = [];
+        const setTimer = ((callback: () => void, delay?: number) => {
+            timerDelays.push(Number(delay ?? 0));
+            return scheduler.setTimer(callback, delay);
+        }) as unknown as typeof setTimeout;
+        const controller = createAutoSyncController({
+            canSync: options.canSync ?? (async () => true),
+            performSync,
+            flushPendingSave: async () => undefined,
+            reportError: vi.fn(),
+            isRuntimeActive: options.isRuntimeActive ?? (() => true),
+            getPendingRemoteWriteRetryAt: () => store.retryAt,
+            logInfo,
+            now: scheduler.now,
+            setTimer,
+            clearTimer: scheduler.clearTimer,
+            minIntervalMs: 0,
+            periodicSyncIntervalMs: null,
+        });
+        return { scheduler, store, outcomes, performSync, controller, logInfo, timerDelays };
+    };
+
+    it('starts a sync by itself once the deferred upload may retry', async () => {
+        const { scheduler, outcomes, performSync, controller, logInfo } = createDeferringHarness();
+        outcomes.push({ success: true, retryInMs: 10_000 });
+
+        await controller.requestSync();
+        expect(performSync).toHaveBeenCalledTimes(1);
+
+        await scheduler.advanceBy(10_000);
+        expect(performSync).toHaveBeenCalledTimes(1);
+
+        await scheduler.advanceBy(1_000);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
+        expect(logInfo).toHaveBeenCalledWith(
+            'Auto sync retried a deferred remote write',
+            expect.objectContaining({ releaseCheck: 'v1.3.9/deferred-write-retry', outcome: 'requested' }),
+            true,
+        );
+    });
+
+    it('replaces the retry when a newer deferral moves the retry time', async () => {
+        const { scheduler, store, outcomes, performSync, controller } = createDeferringHarness();
+        outcomes.push({ success: true, retryInMs: 10_000 });
+        await controller.requestSync();
+
+        store.retryAt = iso(scheduler.now() + 60_000);
+        controller.refreshRemoteWriteRetry();
+
+        await scheduler.advanceBy(30_000);
+        expect(performSync).toHaveBeenCalledTimes(1);
+
+        await scheduler.advanceBy(31_000);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
+        await scheduler.advanceBy(120_000);
+        expect(performSync).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops the retry after a sync uploads the deferred changes', async () => {
+        const { scheduler, store, outcomes, performSync, controller } = createDeferringHarness();
+        outcomes.push({ success: true, retryInMs: 10_000 });
+        await controller.requestSync();
+
+        await controller.requestSync();
+        expect(performSync).toHaveBeenCalledTimes(2);
+        expect(store.retryAt).toBeUndefined();
+
+        await scheduler.advanceBy(60_000);
+        expect(performSync).toHaveBeenCalledTimes(2);
+    });
+
+    it('drops the retry when another sync clears the deferral', async () => {
+        const { scheduler, store, outcomes, performSync, controller } = createDeferringHarness();
+        outcomes.push({ success: true, retryInMs: 10_000 });
+        await controller.requestSync();
+
+        store.retryAt = undefined;
+        controller.refreshRemoteWriteRetry();
+
+        await scheduler.advanceBy(60_000);
+        expect(performSync).toHaveBeenCalledTimes(1);
+        expect(scheduler.getTimerCount()).toBe(0);
+    });
+
+    it('waits at most an hour per timer for a retry time far ahead and syncs only once it arrives', async () => {
+        const { scheduler, outcomes, performSync, controller, timerDelays } = createDeferringHarness();
+        const thirtyDaysMs = 30 * 24 * 60 * 60_000;
+        outcomes.push({ success: true, retryInMs: thirtyDaysMs });
+        await controller.requestSync();
+        expect(timerDelays).toEqual([60 * 60_000]);
+
+        await scheduler.advanceBy(1);
+        await settle();
+        expect(performSync).toHaveBeenCalledTimes(1);
+        await scheduler.advanceBy(60 * 60_000);
+        await settle();
+        expect(performSync).toHaveBeenCalledTimes(1);
+        expect(timerDelays).toEqual([60 * 60_000, 60 * 60_000]);
+
+        await scheduler.advanceBy(thirtyDaysMs);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
+        expect(timerDelays.every((delay) => delay <= 60 * 60_000)).toBe(true);
+    });
+
+    it('drops the retry when sync stops', async () => {
+        const { scheduler, outcomes, performSync, controller } = createDeferringHarness();
+        outcomes.push({ success: true, retryInMs: 10_000 });
+        await controller.requestSync();
+
+        controller.dispose();
+        expect(scheduler.getTimerCount()).toBe(0);
+
+        await scheduler.advanceBy(60_000);
+        expect(performSync).toHaveBeenCalledTimes(1);
+        expect(scheduler.getTimerCount()).toBe(0);
+    });
+
+    it('runs nothing and does not re-arm when the retry fires while sync is unavailable', async () => {
+        let available = true;
+        const { scheduler, outcomes, performSync, controller } = createDeferringHarness({ canSync: async () => available });
+        outcomes.push({ success: true, retryInMs: 10_000 });
+        await controller.requestSync();
+
+        available = false;
+        await scheduler.advanceBy(11_000);
+        await settle();
+        expect(performSync).toHaveBeenCalledTimes(1);
+        expect(scheduler.getTimerCount()).toBe(0);
+    });
+
+    it('follows the growing write backoff and the failure cooldown when deferrals repeat', async () => {
+        const { scheduler, outcomes, performSync, controller } = createDeferringHarness();
+        outcomes.push(
+            { success: true, retryInMs: 5_000 },
+            { success: true, retryInMs: 10_000 },
+            { success: false, error: 'Remote write failed', retryInMs: 20_000 },
+            { success: true },
+        );
+        await controller.requestSync();
+
+        await scheduler.advanceBy(5_999);
+        expect(performSync).toHaveBeenCalledTimes(1);
+        await scheduler.advanceBy(1);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(2));
+
+        await scheduler.advanceBy(10_999);
+        expect(performSync).toHaveBeenCalledTimes(2);
+        await scheduler.advanceBy(1);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(3));
+
+        await scheduler.advanceBy(21_000);
+        await settle();
+        expect(performSync).toHaveBeenCalledTimes(3);
+        await scheduler.advanceBy(39_000);
+        await waitForAssertion(() => expect(performSync).toHaveBeenCalledTimes(4));
+
+        await scheduler.advanceBy(600_000);
+        expect(performSync).toHaveBeenCalledTimes(4);
     });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { resolveDateLocaleTag } from './date';
-import { buildNotificationSettingsModel, notificationSettingWitness, readNotificationSettingWitness } from './notification-settings-model';
+import { buildNotificationSettingsModel, isNotificationSettingEdit, notificationSettingWitness, readNotificationSettingWitness } from './notification-settings-model';
 import type { AppSettings } from './types';
 
 const model = (settings: AppSettings = {}, language = 'en', systemLocale = 'en-US') =>
@@ -112,5 +112,45 @@ describe('raw notification witness', () => {
         expect(readNotificationSettingWitness({ present: true, value: Array(256).fill(0) })).toBeNull();
         expect(readNotificationSettingWitness({ present: true, value: 'x'.repeat(1022) })).not.toBeNull();
         expect(readNotificationSettingWitness({ present: true, value: 'x'.repeat(1023) })).toBeNull();
+    });
+});
+
+
+describe('default task reminder setting', () => {
+    it('offers Send and Skip independently of the device master', () => {
+        const value = model({ notificationsEnabled: false, taskReminderDefault: 'skip' });
+        expect(value.task.default.value).toBe('skip');
+        expect(value.task.default.disabled).toBe(false);
+        expect(value.task.default.options.map((option) => [option.value, option.selected, option.edit]))
+            .toEqual([['send', false, { type: 'taskReminderDefault', value: 'send' }],
+                ['skip', true, { type: 'taskReminderDefault', value: 'skip' }]]);
+        expect(model().task.default.value).toBe('send');
+    });
+    it.each(['inherit', true, false, '', null, undefined])('rejects invalid default %s at the transport boundary', (value) => {
+        expect(isNotificationSettingEdit({ type: 'taskReminderDefault', value })).toBe(false);
+    });
+});
+
+
+describe('date-only reminder preferences', () => {
+    it('projects Off without storing defaults and keeps the two times independent', () => {
+        const settings = {};
+        expect(model(settings).task.dateOnlyStartTime).toMatchObject({ value: '', disabled: false });
+        expect(model(settings).task.dateOnlyDueTime).toMatchObject({ value: '', disabled: false });
+        expect(settings).toEqual({});
+        const value = model({ dateOnlyStartReminderTime: '07:15', dateOnlyDueReminderTime: '18:30', dueDateNotificationsEnabled: false });
+        expect(value.task.dateOnlyStartTime).toMatchObject({ value: '07:15', disabled: false });
+        expect(value.task.dateOnlyDueTime).toMatchObject({ value: '18:30', disabled: true });
+        expect(model({ notificationsEnabled: false }).task.dateOnlyStartTime.disabled).toBe(true);
+    });
+    it.each(['dateOnlyStartReminderTime', 'dateOnlyDueReminderTime'])('validates Off or a strict clock for %s', (type) => {
+        for (const value of ['', '00:00', '09:05', '23:59']) expect(isNotificationSettingEdit({ type, value })).toBe(true);
+        for (const value of ['9:05', '24:00', '12:60', ' 09:00', '09:00 ', null, true, 900]) {
+            expect(isNotificationSettingEdit({ type, value })).toBe(false);
+            const settings = { [type]: value };
+            const projected = model(settings);
+            expect(type === 'dateOnlyStartReminderTime' ? projected.task.dateOnlyStartTime.value : projected.task.dateOnlyDueTime.value).toBe('');
+            expect(settings).toEqual({ [type]: value });
+        }
     });
 });

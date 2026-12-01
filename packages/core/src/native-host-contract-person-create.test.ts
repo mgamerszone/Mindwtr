@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createPersonCreateMethods, type NativePersonCreateRequest } from './native-host-contract-person-create';
 import { flushPendingSave, resetForTests, setStorageAdapter, useTaskStore } from './store';
 import type { AppData, Person } from './types';
@@ -42,6 +42,7 @@ const freeze = (methods: ReturnType<typeof createPersonCreateMethods>, input = r
     if (!plan.ok || plan.value.kind !== 'prepared') throw new Error(JSON.stringify(plan));
     return structuredClone({ request: input, prepared: plan.value.prepared });
 };
+beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-01T12:00:00.000Z')); });
 afterEach(async () => { await flushPendingSave(); resetForTests(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('prepared native Person create', () => {
@@ -208,7 +209,7 @@ describe('prepared native Person create', () => {
         failSave = false;
         expect(await writer.methods.commitPreparedPersonCreate(frozen)).toMatchObject({ ok: true });
         expect(writer.data().people?.[0]).toEqual(frozen.prepared.effect.person.after);
-        // A recreated host discards the writer's in-memory target and retries the retained journal.
+
         const cold = await open(beforeWrite);
         expect(await cold.methods.commitPreparedPersonCreate(frozen)).toMatchObject({ ok: true });
         const saved = structuredClone(cold.data());

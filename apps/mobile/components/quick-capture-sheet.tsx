@@ -13,6 +13,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 
 import {
+  updateSettingsFromLatest,
   CaptureSessionCoordinator,
   prepareCaptureTask,
   filterCaptureAreas,
@@ -24,14 +25,19 @@ import {
   applyQuickCaptureEdit,
   buildQuickAddParseOptions,
   buildQuickCapturePreview,
+  buildQuickCaptureView,
+  resolveQuickCaptureDestination,
+  isCaptureDestinationAvailable,
+  readCaptureDestination,
+  type CaptureDestination,
   buildQuickCaptureRequest,
   createQuickCaptureOptions,
   getQuickCaptureBulkConfirm,
   getQuickCaptureBulkFailedNotice,
   getQuickCaptureContextChoices,
+  getSavedTaxonomyTokens,
   getQuickCaptureContextPicker,
   getQuickCaptureLabels,
-  isSelectableProjectForTaskAssignment,
   isSandboxMode,
   parseQuickCaptureContextQuery,
   planQuickCaptureSave,
@@ -69,6 +75,7 @@ import { openTaskScreen } from '@/lib/task-meta-navigation';
 import { buildCaptureExtra } from './quick-capture-sheet.utils';
 import { styles } from './quick-capture-sheet/quick-capture-sheet.styles';
 import { QuickAddPreview } from './QuickAddPreview';
+import { TaskEditDestinationPicker } from './task-edit/TaskEditDestinationPicker';
 import { QuickCaptureSheetBody } from './quick-capture-sheet/QuickCaptureSheetBody';
 import { QuickCaptureSheetPickers } from './quick-capture-sheet/QuickCaptureSheetPickers';
 import { useQuickCaptureAudio } from './use-quick-capture-audio';
@@ -89,6 +96,7 @@ type QuickCaptureActivityState = {
   startTime: string | null;
   contextTags: string[];
   projectId: string | null;
+  destination?: CaptureDestination;
   selectedAreaId: string | null;
   priority: TaskPriority | null;
   optionsExpanded: boolean;
@@ -150,11 +158,7 @@ const hasFailedActivitySubmission = (ownerId: string) => {
   ));
 };
 
-/**
- * Watches for a durable capture failure that settled after the Activity which
- * submitted it was destroyed. The replacement opens an editor, then the sheet
- * consumes the failed draft without replaying the write.
- */
+
 export const subscribeQuickCaptureSubmissionFailure = (
   ownerId: string,
   listener: () => void,
@@ -265,6 +269,7 @@ const isQuickCaptureActivityState = (value: unknown): value is QuickCaptureActiv
     && isNullableString(candidate.startTime)
     && Array.isArray(candidate.contextTags)
     && candidate.contextTags.every((item) => typeof item === 'string')
+    && (candidate.destination === undefined || readCaptureDestination(candidate.destination) !== null)
     && isNullableString(candidate.projectId)
     && isNullableString(candidate.selectedAreaId)
     && (candidate.priority === null || QUICK_CAPTURE_PRIORITY_OPTIONS.includes(candidate.priority as TaskPriority))
@@ -288,22 +293,19 @@ const logCaptureError = (message: string, error?: unknown) => {
   void logError(err, { scope: 'capture', extra: buildCaptureExtra(message, error) });
 };
 
-// Settings come off the store too, so refreshing takes no component state and
-// cannot re-identify the callbacks that call it.
+
 const readQuickAddParseOptions = () => {
   const state = useTaskStore.getState();
   return buildQuickAddParseOptions(state.settings, state);
 };
 
 const toInstant = (value: string | null) => (value ? safeParseDate(value)?.toISOString() ?? null : null);
-// A native picker's pick as core's due date edits take it: the local day, or the local time of day.
+
 const pad = (value: number) => String(value).padStart(2, '0');
 const toLocalDay = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 const toLocalTime = (date: Date) => `${pad(date.getHours())}:${pad(date.getMinutes())}`;
 
-// Rendered in the sheet's own overlay layer, alongside the pickers, so the
-// confirm is plain React inside the already-presented modal rather than a
-// second native presentation stacked on top of it (#940).
+
 function BulkQuickAddConfirm({
   cancelLabel,
   confirmLabel,
@@ -370,13 +372,14 @@ export function QuickCaptureSheet({
   onSubmissionStart?: () => void;
   onSubmissionSettled?: () => void;
 }) {
-  const { addTask, addTasks, addProject, addArea, updateSettings, projects, settings, areas, getFocusedCount, setHighlightTask } = useTaskStore((state) => ({
+  const { addTask, addTasks, addProject, addArea, updateSettings, projects, sections, settings, areas, getFocusedCount, setHighlightTask } = useTaskStore((state) => ({
     addTask: state.addTask,
     addTasks: state.addTasks,
     addProject: state.addProject,
     addArea: state.addArea,
     updateSettings: state.updateSettings,
     projects: state.projects,
+    sections: state.sections,
     settings: state.settings,
     areas: state.areas,
     getFocusedCount: state.getFocusedCount,
@@ -385,9 +388,8 @@ export function QuickCaptureSheet({
   const { t } = useLanguage();
   const tc = useThemeColors();
   const tokens = useThemeTokens();
-  // Two-tier M3 emphasis: the capture FAB owns the high-emphasis `primary` role
-  // (see tab _layout.tsx); secondary primary actions like Save sit one step below
-  // it on the canonical `primaryContainer`, preserving the action hierarchy.
+
+
   const saveButtonBackgroundColor = tokens.isMaterial && tokens.roles
     ? tokens.roles.primaryContainer
     : tc.tint;
@@ -408,31 +410,27 @@ export function QuickCaptureSheet({
 
   const updateSpeechSettings = useCallback(
     (next: Partial<NonNullable<NonNullable<typeof settings.ai>['speechToText']>>) => {
-      updateSettings({
+
+      updateSettingsFromLatest((latest) => ({
         ai: {
-          ...(settings.ai ?? {}),
+          ...(latest.ai ?? {}),
           speechToText: {
-            ...(settings.ai?.speechToText ?? {}),
+            ...(latest.ai?.speechToText ?? {}),
             ...next,
           },
         },
-      }).catch((error) => logCaptureWarn('Failed to update speech settings', error));
+      }), { write: updateSettings, read: () => useTaskStore.getState().settings }).catch((error) => logCaptureWarn('Failed to update speech settings', error));
     },
     [settings, updateSettings]
   );
 
   const [value, setValue] = useState('');
   const [saving, setSaving] = useState(false);
-  // Refreshed by resetDraftState — which runs on open AND after each capture in
-  // an "Add another" burst, so a context/tag/person created by one capture is
-  // known to the next one's parse. Not subscribed and not rebuilt per render:
-  // the bag is an O(tasks) scan and this sheet stays mounted for the whole
-  // session (see loadContextOptions). The preview and the save read this one
-  // object, so they cannot disagree. A background sync landing mid-draft leaves
-  // it one capture stale — accepted, to keep the scan off the keystroke path.
+
+
   const [quickAddParseOptions, setQuickAddParseOptions] = useState(readQuickAddParseOptions);
-  // Every chosen option (core's QuickCaptureOptions), including the More
-  // panel's note (#1118). Changes go through editOptions below.
+
+
   const [options, setOptions] = useState<QuickCaptureOptions>(() => createQuickCaptureOptions({ projects: [], defaultAreaId: null }));
   const {
     note: noteValue,
@@ -456,6 +454,7 @@ export function QuickCaptureSheet({
   const [showContextPicker, setShowContextPicker] = useState(false);
   const contextSourceRevision = useTaskStore((state) => showContextPicker ? state._allTasks : null);
   const [contextQuery, setContextQuery] = useState('');
+  const [showDestinationPicker, setShowDestinationPicker] = useState(false);
   const [showProjectPicker, setShowProjectPicker] = useState(false);
   const [projectQuery, setProjectQuery] = useState('');
   const [showAreaPicker, setShowAreaPicker] = useState(false);
@@ -463,25 +462,30 @@ export function QuickCaptureSheet({
   const [showPriorityPicker, setShowPriorityPicker] = useState(false);
   const [optionsExpanded, setOptionsExpanded] = useState(false);
   const [androidKeyboardAvoidingEnabled, setAndroidKeyboardAvoidingEnabled] = useState(true);
-  const androidKeyboardInset = useAndroidKeyboardInset(visible);
+  const androidKeyboardInset = useAndroidKeyboardInset(visible, inputRef);
   const { onModalShow, onAutoFocusRequest, onInputFocus, onInputBlur } = useQuickCaptureKeyboardDiagnostics({
     visible, openRequestId, inputRef,
     appliedInset: androidKeyboardAvoidingEnabled ? androidKeyboardInset : 0,
     avoidanceEnabled: androidKeyboardAvoidingEnabled, expanded: optionsExpanded, autoRecord: Boolean(autoRecord),
   });
-  // The picker overlays render outside the KeyboardAvoidingView, so iOS needs
-  // the measured inset too — only the sheet body is keyboard-avoided (#891).
-  const overlayKeyboardInset = useKeyboardInset(visible);
+
+
+  const iosOverlayKeyboardInset = useKeyboardInset(visible && Platform.OS !== 'android');
+  const overlayKeyboardInset = Platform.OS === 'android' ? androidKeyboardInset : iosOverlayKeyboardInset;
   const projectsRef = useRef(projects);
   const restoredActivitySessionRef = useRef(false);
   const contextOptionsLoadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const contextOptionsRequestRef = useRef(0);
+  const modalShownRef = useRef(false);
+  const initialFocusPendingRef = useRef(false);
+  const focusSessionRef = useRef({ visible, openRequestId });
+  focusSessionRef.current = { visible, openRequestId };
   const initialFocusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const focusedCount = getFocusedCount();
   const labels = getQuickCaptureLabels(options, { projects, areas, settings, focusedCount, t, formatDate: safeFormatDate });
   const { prioritiesEnabled, canFocus: canFocusNewTask, focusDisabledReason: focusNewTaskDisabledReason } = labels;
-  // Every option change is core's edit. A refused edit (focus at the limit)
-  // shows its notice, decided on the options this render shows.
+
+
   const editOptions = useCallback((edit: QuickCaptureEdit) => {
     const context = { settings, focusedCount, defaultAreaId, contextChoices: contextOptions, t, now: new Date() };
     const checked = applyQuickCaptureEdit(options, edit, context);
@@ -515,6 +519,11 @@ export function QuickCaptureSheet({
     startTime: options.startTime,
     contextTags,
     projectId,
+    destination: options.destination ?? (() => {
+      const resolved = resolveQuickCaptureDestination(value, options, { projects, areas, sections,
+        initialProps: captureInitialProps, parseOptions: quickAddParseOptions, now: new Date() });
+      return resolved.projectToCreate ? undefined : resolved.destination;
+    })(),
     selectedAreaId,
     priority,
     optionsExpanded,
@@ -534,7 +543,12 @@ export function QuickCaptureSheet({
     projectId,
     recoveryAttachments,
     recoveryOwnedAttachmentUris,
-    options.startTime,
+    options,
+    areas,
+    projects,
+    sections,
+    captureInitialProps,
+    quickAddParseOptions,
     selectedAreaId,
     value,
   ]);
@@ -542,17 +556,15 @@ export function QuickCaptureSheet({
     restoredActivitySessionRef.current = true;
     setQuickAddParseOptions(readQuickAddParseOptions());
     setValue(recovered.value);
-    const restoredProjectId = recovered.projectId && projectsRef.current.some((project) => (
-      project.id === recovered.projectId && isSelectableProjectForTaskAssignment(project)
-    )) ? recovered.projectId : null;
     setOptions({
       note: recovered.noteValue,
       dueDate: toInstant(recovered.dueDate),
       dueDateHasTime: recovered.dueDateHasTime,
       startTime: toInstant(recovered.startTime),
       contexts: recovered.contextTags,
-      projectId: restoredProjectId,
-      areaId: restoredProjectId ? null : recovered.selectedAreaId,
+      projectId: recovered.projectId,
+      areaId: recovered.projectId ? null : recovered.selectedAreaId,
+      destination: recovered.destination,
       priority: recovered.priority,
       focus: recovered.focusNewTask,
       addAnother: recovered.addAnother,
@@ -641,8 +653,8 @@ export function QuickCaptureSheet({
     );
     if (options.sessionCurrent && options.keepEditing) {
       if (options.durableSucceeded) {
-        // Add-another has already committed the previous draft. Wait until the
-        // reset state renders so the hook cannot retain the stale saved value.
+
+
         rearmAfterDraftResetRef.current = true;
       } else {
         if (!value.trim() && settled?.draft.value) {
@@ -685,10 +697,28 @@ export function QuickCaptureSheet({
   }, []);
 
   const clearInitialFocusTimer = useCallback(() => {
+    initialFocusPendingRef.current = false;
     if (!initialFocusTimerRef.current) return;
     clearTimeout(initialFocusTimerRef.current);
     initialFocusTimerRef.current = null;
   }, []);
+
+  const scheduleInitialFocus = useCallback(() => {
+    clearInitialFocusTimer();
+    initialFocusTimerRef.current = setTimeout(() => {
+      initialFocusTimerRef.current = null;
+      if (!focusSessionRef.current.visible || focusSessionRef.current.openRequestId !== openRequestId) return;
+      onAutoFocusRequest(Platform.OS === 'android');
+      inputRef.current?.focus();
+    }, 120);
+  }, [clearInitialFocusTimer, onAutoFocusRequest, openRequestId]);
+
+  const handleModalShow = useCallback(() => {
+    if (!visible || !focusSessionRef.current.visible || focusSessionRef.current.openRequestId !== openRequestId) return;
+    onModalShow();
+    modalShownRef.current = true;
+    if (Platform.OS === 'android' && initialFocusPendingRef.current) scheduleInitialFocus();
+  }, [onModalShow, openRequestId, scheduleInitialFocus, visible]);
 
   const {
     clearAndroidOptionsExpand,
@@ -711,8 +741,9 @@ export function QuickCaptureSheet({
       contextOptionsLoadTimerRef.current = null;
       try {
         const state = useTaskStore.getState();
-        const nextOptions = getQuickCaptureContextChoices(state.tasks, initialProps?.contexts);
-        const nextHistory = getQuickCaptureContextChoices(state._allTasks);
+        const savedContexts = getSavedTaxonomyTokens(state.settings, 'context');
+        const nextOptions = Array.from(new Set([...getQuickCaptureContextChoices(state.tasks, initialProps?.contexts), ...savedContexts]));
+        const nextHistory = Array.from(new Set([...getQuickCaptureContextChoices(state._allTasks), ...savedContexts]));
         if (contextOptionsRequestRef.current === requestId) {
           setContextOptions(nextOptions);
           setContextHistory(nextHistory);
@@ -818,6 +849,7 @@ export function QuickCaptureSheet({
     setShowContextPicker(false);
     setProjectQuery('');
     setShowProjectPicker(false);
+    setShowDestinationPicker(false);
     setShowAreaPicker(false);
     setAreaQuery('');
     setShowPriorityPicker(false);
@@ -851,28 +883,32 @@ export function QuickCaptureSheet({
     setSaving(false);
   }, [openRequestId, visible]);
 
+  const initializedDraftRequestRef = useRef<{ id: number | undefined } | null>(null);
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      initializedDraftRequestRef.current = null;
+      modalShownRef.current = false;
+      return;
+    }
+    if (initializedDraftRequestRef.current?.id === openRequestId && initializedDraftRequestRef.current !== null) return;
+    initializedDraftRequestRef.current = { id: openRequestId };
     if (restoredActivitySessionRef.current) {
       restoredActivitySessionRef.current = false;
     } else {
       resetDraftState();
     }
-    // The "Add another" switch is a sticky device preference: capture bursts
-    // (Enter chains into the next task) should survive closing the sheet
-    // instead of resetting to one-shot mode every open (#819).
+
+
     void readQuickCaptureAddAnother().then((stored) => {
       if (stored) setOptions((current) => (current.addAnother ? current : { ...current, addAnother: true }));
     });
     if (autoRecord) return;
     clearInitialFocusTimer();
-    initialFocusTimerRef.current = setTimeout(() => {
-      initialFocusTimerRef.current = null;
-      onAutoFocusRequest();
-      inputRef.current?.focus();
-    }, 120);
+
+    initialFocusPendingRef.current = true;
+    if (Platform.OS !== 'android' || modalShownRef.current) scheduleInitialFocus();
     return clearInitialFocusTimer;
-  }, [autoRecord, onAutoFocusRequest, clearInitialFocusTimer, openRequestId, resetDraftState, visible]);
+  }, [autoRecord, scheduleInitialFocus, clearInitialFocusTimer, openRequestId, resetDraftState, visible]);
 
   useEffect(() => {
     if (prioritiesEnabled) return;
@@ -880,16 +916,15 @@ export function QuickCaptureSheet({
     setShowPriorityPicker(false);
   }, [prioritiesEnabled]);
 
-  // The options the preview reads: only what the popup's own controls force
-  // onto the saved task, so typing a note does not re-parse the title.
+
   const previewOptions = useMemo(() => ({
     projectId,
     dueDate: options.dueDate,
     dueDateHasTime,
     startTime: options.startTime,
   }), [dueDateHasTime, options.dueDate, options.startTime, projectId]);
-  // The preview and the save read the same parse-options bag, so the strip
-  // cannot promise what the save would not write.
+
+
   const previewEntries = useMemo(() => buildQuickCapturePreview(value, previewOptions, {
     projects,
     areas,
@@ -903,6 +938,7 @@ export function QuickCaptureSheet({
     settings,
     projects,
     areas,
+    sections,
     parseOptions: quickAddParseOptions,
     focusedCount,
     defaultAreaId,
@@ -910,7 +946,11 @@ export function QuickCaptureSheet({
     t,
     formatDate: safeFormatDate,
     now: new Date(),
-  }), [areas, captureInitialProps, defaultAreaId, focusedCount, projects, quickAddParseOptions, settings, t]);
+  }), [areas, captureInitialProps, defaultAreaId, focusedCount, projects, sections, quickAddParseOptions, settings, t]);
+
+  const destinationView = buildQuickCaptureView(value, options, captureContext()).destination;
+  const destinationLabel = destinationView.value.kind === 'none' && !destinationView.pendingProjectTitle
+    ? t('common.none') : destinationView.label;
 
   const buildCaptureRequestForInput = useCallback((
     inputValue: string,
@@ -924,8 +964,16 @@ export function QuickCaptureSheet({
 
   const buildTaskPropsForInput = useCallback(async (inputValue: string, fallbackTitle: string, extraProps?: Partial<Task>) => {
     const request = buildCaptureRequestForInput(inputValue, fallbackTitle, extraProps);
-    const prepared = await prepareCaptureTask(request.input, { addProject }, request.options);
+    const current = useTaskStore.getState();
+    const resolved = resolveQuickCaptureDestination(inputValue, options, captureContext());
+    const prepared = await prepareCaptureTask({ ...request.input,
+      destination: request.input.destination ?? (isCaptureDestinationAvailable(resolved.destination, current) ? undefined : resolved.destination),
+      projects: current.projects,
+      areas: current.areas, sections: current.sections }, { addProject }, request.options);
     if (!prepared.success) {
+      if (prepared.reason === 'destination-unavailable') {
+        showToast({ tone: 'error', title: t('task.destination'), message: tFallback(t, 'quickAdd.destinationUnavailable', 'Destination unavailable. Choose another destination.') });
+      }
       return {
         title: '',
         props: { status: 'inbox' as const, ...captureInitialProps, ...extraProps },
@@ -939,7 +987,7 @@ export function QuickCaptureSheet({
       props: prepared.props,
       invalidDateCommands: prepared.invalidDateCommands,
     };
-  }, [addProject, buildCaptureRequestForInput, captureInitialProps]);
+  }, [addProject, buildCaptureRequestForInput, captureContext, captureInitialProps, options, showToast, t]);
 
   const buildTaskProps = useCallback((fallbackTitle: string, extraProps?: Partial<Task>) => (
     buildTaskPropsForInput(value, fallbackTitle, extraProps)
@@ -950,7 +998,7 @@ export function QuickCaptureSheet({
     clearContextOptionsLoad();
     contextOptionsRequestRef.current += 1;
     setValue('');
-    // No preset: empty options in the default area.
+
     setOptions(createQuickCaptureOptions({ projects: projectsRef.current, defaultAreaId }));
     setContextOptions([]);
     setContextOptionsLoading(false);
@@ -958,6 +1006,7 @@ export function QuickCaptureSheet({
     setShowContextPicker(false);
     setProjectQuery('');
     setShowProjectPicker(false);
+    setShowDestinationPicker(false);
     setShowAreaPicker(false);
     setAreaQuery('');
     setShowPriorityPicker(false);
@@ -1069,12 +1118,7 @@ export function QuickCaptureSheet({
     }
   }, [addProject, addTasks, beginActivitySubmission, captureContext, finalizeClose, options, settleActivitySubmission, showToast, t]);
 
-  // Confirm inside this sheet rather than through Alert. The sheet is a native
-  // Modal, and an alert raised while it is presented is a second native
-  // presentation stacked on the first — on iOS the confirm never became
-  // visible, so a .txt import looked like it silently did nothing (#940).
-  // Rendering it in the sheet's own overlay layer, next to the pickers, removes
-  // the second presentation entirely instead of trying to time around it.
+
   const confirmBulkQuickAdd = useCallback((lines: string[]) => {
     setPendingBulkLines(lines);
   }, []);
@@ -1110,8 +1154,8 @@ export function QuickCaptureSheet({
         actions: { addProject, addTask },
         openAfterSave,
       });
-      // The sheet has no error banner, so a refused capture says why in a toast
-      // (capture-modal already says so on its own screen).
+
+
       if (outcome.kind === 'refused') showToast(outcome.notice);
       durableSucceeded = outcome.kind === 'saved';
       if (!submissionCoordinatorRef.current.isCurrent(session) || outcome.kind !== 'saved') return;
@@ -1131,9 +1175,7 @@ export function QuickCaptureSheet({
         return;
       }
 
-      // Project/section-preset capture (opened from ProjectDetailModal's add
-      // button): flash + scroll the new row in the project list once the sheet
-      // closes (#916); core decides when (saveQuickCapture's highlightTaskId).
+
       if (outcome.highlightTaskId) {
         setHighlightTask(outcome.highlightTaskId);
       }
@@ -1386,6 +1428,13 @@ export function QuickCaptureSheet({
     <>
       <QuickCaptureSheetBody
         addAnother={addAnother}
+        destinationLabel={destinationLabel}
+        destinationAvailable={destinationView.available}
+        onOpenDestinationPicker={() => setShowDestinationPicker(true)}
+        autocompleteProjects={projects}
+        autocompleteContexts={quickAddParseOptions.knownContexts ?? []}
+        autocompleteTags={quickAddParseOptions.knownTags ?? []}
+        onAutocompleteProject={(id) => editOptions({ type: 'selectDestination', destination: { kind: 'project', id } })}
         areaLabel={labels.area}
         contextLabel={labels.contexts}
         dueDate={dueDate}
@@ -1406,7 +1455,7 @@ export function QuickCaptureSheet({
         }}
         insetsBottom={insets.bottom}
         inputRef={inputRef}
-        onModalShow={onModalShow}
+        onModalShow={handleModalShow}
         onInputFocus={onInputFocus}
         onInputBlur={onInputBlur}
         keyboardAvoidingEnabled={androidKeyboardAvoidingEnabled}
@@ -1431,7 +1480,7 @@ export function QuickCaptureSheet({
           editOptions({ type: 'setAddAnother', value: next });
           void writeQuickCaptureAddAnother(next);
         }}
-        // At the focus limit core refuses the star and explains why (a toast).
+
         onToggleFocusNewTask={() => editOptions({ type: 'toggleFocus' })}
         onToggleRecording={handleToggleRecording}
         onValueChange={setValue}
@@ -1456,6 +1505,11 @@ export function QuickCaptureSheet({
         value={value}
         visible={visible}
       >
+        {showDestinationPicker ? <TaskEditDestinationPicker visible projects={projects} areas={areas}
+          selectedProjectId={destinationView.value.kind === 'project' ? destinationView.value.id : undefined}
+          selectedAreaId={destinationView.value.kind === 'area' ? destinationView.value.id : undefined}
+          tc={tc} t={t} onClose={() => setShowDestinationPicker(false)}
+          onSelect={(destination) => editOptions({ type: 'selectDestination', destination })} /> : null}
         <QuickCaptureSheetPickers {...pickerProps} pickerLayer="overlay" overlayKeyboardInset={overlayKeyboardInset} />
         {bulkConfirm ? (
           <BulkQuickAddConfirm

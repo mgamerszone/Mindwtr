@@ -16,6 +16,8 @@ Maintainer clarification, 2026-09-26: preserve the RN interface and interaction 
 
 RN regression provenance (2026-10-02): before accepting each native workflow, trace the actual RN caller/controller, shared-core policy, existing tests and relevant fix history. Reuse shared policy and carry previously fixed edge cases into runnable native checks; matching the visible screen alone is insufficient. Record the source/fix references and separate core, simulator and physical-device evidence in the parity ledger. Older migrated workflows remain subject to this audit; do not infer complete regression coverage from a build or a focused happy-path pass.
 
+RN capture presentation invariants: keep the quick-capture title outside the metadata scroll area; UIKit can otherwise scroll a focused title above the keyboard while `KeyboardAvoidingView` also adjusts it. A screen underneath the native capture route waits for dismissal before presenting another sheet: `capture-route-presence.ts` retains the 700 ms settlement measured on an iPhone 12 and a 1,500 ms fallback if capture remains mounted. Android transparent modal windows do not resize with the activity keyboard event; `use-android-keyboard-inset.ts` remeasures the modal inset at 0, 80, 240 and 480 ms, rejecting stale or out-of-order results. Preserve these behaviors in native parity checks; these timings are existing RN calibration, not new device acceptance.
+
 ### Current evidence and limits
 
 - ADR 0029 records an Android pilot with Inbox, editor, and Focus on local branch `experiment/gate2-native-android`, reviewed at `6c74a67e9`. It is not a complete client or a production release. Its injected taps, simplified collation, and partial workflow coverage do not establish hands-on or language readiness.
@@ -109,6 +111,65 @@ A large closed cohort is not required. Maintainer checks come first, then public
 Play permits **one open-testing track**. If it already serves RN beta users, announce and coordinate its transition; it cannot also be an independently selectable second open native track. Do not upload an incomplete replacement and assume the track name provides fresh consent. Until the transition is suitable, keep native testing local or in an explicit closed cohort. Coordinate version codes across RN production, native beta, and emergency releases: the highest eligible compatible version matters. [Play testing and version eligibility](https://support.google.com/googleplay/android-developer/answer/9845334?hl=en).
 
 Use external TestFlight testers and a dedicated group/public link; community testers need no App Store Connect administrative access. Check existing automatic build assignment and public links so the normal RN beta audience is not unexpectedly moved. [Apple external testing](https://developer.apple.com/help/app-store-connect/test-a-beta-version/invite-external-testers/).
+
+### Android: RN stable and native RC run side by side (maintainer decision, 2026-11-14)
+
+Native Android first ships as release candidates, starting with `1.4.0-rc.1`. Until native Android becomes stable, two release lines run in parallel:
+
+- **Stable releases stay on React Native.** The stable release workflow keeps building `apps/mobile` for Play production, the GitHub APK, IzzyOnDroid and F-Droid.
+- **Release candidates are native only.** The RC workflow builds `apps/android-native`:
+  - the Play AAB for the internal and open-testing (beta) tracks;
+  - the GitHub prerelease APK;
+  - the GitHub prerelease `-foss.apk`.
+  There is no React Native RC.
+- **RCs do not go to IzzyOnDroid or F-Droid.** Those channels get native Android only with the first native stable release. IzzyOnDroid ignores GitHub prereleases, so an RC APK never reaches it (confirmed by dd, 2026-11-16).
+- **RC users stay on native.** A user can move from RN stable to the native RC by joining the beta. A native RC user never moves back to RN. A bug found in an RC is fixed in native and shipped as a new native RC, not by an RN release.
+- **When native is stable,** the stable workflow switches to native, and the RN Android release line ends.
+
+**Version codes keep RC users on native.** Play gives each tester the highest version code among the production and beta releases they can see. So every native RC must have a higher code than every RN stable release:
+
+- A native RC's code is the higher of the newest RN code plus 15, and the highest code on any Play track plus 1. So `rc.1` starts 15 codes above RN, and every later RC goes up by at least 1.
+- An RN stable release takes the newest RN code plus 1. It must stay below the current native RC code. If it would reach that code, the stable workflow stops: cut a new native RC first.
+- The 15-code lead leaves room for RN stable releases between two RCs. The same codes apply to the GitHub APKs, so a native RC APK cannot be replaced by a lower-coded RN stable APK either.
+- A tester who leaves the beta stays on their native RC until native stable ships.
+- **An RN stable release goes to Play production only.** It no longer also replaces the beta and internal tracks, because that would remove the native RC from Play. Testers still get production whenever its code is higher, but the code rule above keeps the RC higher.
+- **Each native RC release on Play is named `<version> native testing`.** The version-code check counts a release as native only when it is on a testing track and carries that name. So older RN releases on the beta track never count as native.
+
+**Before `1.4.0-rc.1` goes to the open-testing track,** announce the change to the existing RN beta users (see "Play permits one open-testing track" above). The announcement includes backup instructions and the list of capabilities native does not have yet.
+
+### iOS: native ships on TestFlight first, RN stable continues (maintainer decision, 2026-11-15)
+
+Native iOS first ships as TestFlight release candidates, starting with `1.4.0-rc.1`. The plan has three steps:
+
+1. **Finish building and testing native iOS.** The upgrade, recovery and parity checks in this document come first.
+2. **Release native iOS RCs on TestFlight.** Each RC goes to the external Native Beta TestFlight group (see the Apple column in the table above).
+3. **Release native iOS stable when the TestFlight builds are stable.** The App Store switches to native only then.
+
+Until native iOS becomes stable, two release lines run in parallel:
+
+- **Stable releases stay on React Native.** After `1.4.0-rc.1` ships, the stable workflow can still build `apps/mobile` and release RN iOS to the App Store.
+- **Release candidates are native only.** An iOS RC is a TestFlight build of `apps/ios-native` under the existing app identity, `tech.dongdongbh.mindwtr`. There is no React Native iOS RC.
+- **Users only move from RN to native, never back.** A user on RN stable can move to native by joining the Native Beta TestFlight group, and later by the native stable App Store update. A user on native must never be updated to an RN build.
+- **A bug found in an RC is fixed in native** and ships as a new native RC, not as an RN release.
+- **When native is stable,** the stable workflow switches to native, and the RN iOS release line ends.
+
+**Version numbers keep native users on native.** The App Store version string allows only numbers and dots. So a TestFlight build of `1.4.0-rc.1` shows as version `1.4.0` with its own build number, and the `rc.1` name lives in the release tag and notes. The rules are:
+
+- **RN stable releases keep `1.3.x` versions, on iOS and Android.** RN never ships `1.4.x`; `1.4.0` and later are native only (maintainer decision, 2026-11-15). Every RN version stays below every native version, so iOS never treats an RN release as an update to a native install.
+- **The first native App Store release is `1.4.0` or higher.** It is an update for RN users, and RN users can only move up to it.
+- **No RN build goes to the Native Beta TestFlight group.** A tester there only ever gets native builds.
+- **A new native RC ships before the current one expires.** A TestFlight build stops opening 90 days after upload. A tester whose build expired has only the App Store RN app left, so ship a new RC well inside 90 days.
+- **The release workflow refuses a wrong version.** An RN stable tag at `1.4.0` or higher stops the workflow, and so does a native RC below the newest RN version.
+
+Only a manual step by the tester leads back to RN: the tester installs the App Store version, which replaces the TestFlight build and keeps its data. No release may do this for them. The tester announcement warns against this step, and section 5 covers what RN can read after native has written the data.
+
+**Open work before `1.4.0-rc.1`:**
+
+- `release-ios-appstore.yml` builds `apps/mobile` only, and reads its version from `apps/mobile/app.json`. It needs a native path that archives `apps/ios-native` for an RC tag and uploads it to TestFlight only.
+- The Native Beta TestFlight group must not pick up RN stable builds, and the normal RN beta audience must not get native builds without notice.
+- Prove one install of the RC build over the App Store RN app on a real iPhone. The check covers data, settings and Shortcuts saved under RN. The native Shortcuts actions keep RN's internal names, but only a build under `tech.dongdongbh.mindwtr` can prove saved Shortcuts still work.
+- The version checks above are in the release workflows. `scripts/ci/rn-release-allowed.sh` prints `false` for `1.4.0` and later. `release-rc.yml` skips the React Native iOS TestFlight job for any RC tag at `1.4.0` or higher, so a native Android `1.4.0-rc.1` tag still publishes its prerelease and uploads no React Native iOS build. Until the native TestFlight path exists, such an RC ships no iOS build. `release.yml` stops any stable tag at `1.4.0` or higher, because it builds only the React Native apps. Wire the native stable path (Android and iOS) into `release.yml` before the first native stable tag.
+- Prove on a real iPhone that a TestFlight native `1.4.0` install is not replaced when an RN `1.3.x` release ships on the App Store. Write the result in the tester announcement.
 
 Proposed observation policy: two weekly-review cycles in opt-in beta, then at least seven days on an RC with no unresolved release blocker. These intervals do not replace coverage. Material fixes repeat affected checks and the affected RC observation period; sparse observations remain explicitly uncertain.
 
@@ -379,3 +440,31 @@ Task282 Project file Add (2026-10-06): Project Details now imports one file with
 
 
 Native saved-WebDAV Enable, Unlock, Change passphrase, Disable and bounded interrupted recovery are integrated (2026-10-07, Tasks379–382), reusing RN encryption policy. Twenty-five selected native-host cases and isolated iPhone input, lifecycle, conversion and cold-reopening checks passed. Change and Disable preserve remote plaintext and all 21 local tables; shared Recheck restores document discovery after quarantine. Physical Abandon/Recheck, broader provider and signed replacement acceptance remain open. See the [scope and evidence](native-mobile-parity.md#ios-saved-webdav-change-and-disable-2026-10-07-task382).
+
+
+### Real iPhone reminder completion (Task718, 2026-10-13)
+
+Two fresh isolated libraries passed actual OS due-reminder delivery while the native app was suspended, expansion of the matching notification, and its visible Complete action on iPhone 12 / iOS 17.5.1. Notification permission was granted through the OS prompt. Each original isolated process remained alive through its callback. Each task changed from Next revision 2 to Done revision 3 with one successful matching receipt, an empty active response inbox and its matching terminal tombstone. Unrelated saved tables and earlier receipts stayed unchanged. Explicit same-library cold restarts retained the exact completion revision, receipt and tombstone without duplicate completion.
+
+The stopped-app final capture preserved ordinary storage and all 147 prior isolated libraries byte-for-byte, including the three known pending journals. The first reminder library also stayed unchanged during the second run; 149 libraries are retained. The accepted App714 and runner727 were unchanged. The owned WDA session was deliberately stopped after acceptance; its host exit 75 is that shutdown, not a failed reminder test. Setup, transient UI lookup and pre-admission capture failures remain archived.
+
+This establishes the two background Complete flows only. It does not establish genuine OS cold callbacks, Snooze/Open/Dismiss delivery, permission revocation, protected-data behavior, full foreign notification inventory, legacy RN ownership migration or signed production replacement. Intermediate byte preservation of all 147 old libraries is unclaimed; their final comparison passed.
+
+
+Task730 Board Move (2026-10-13): accessible moves among Inbox, Next, Waiting and Someday reuse the shared RN planner and existing prepared Board journal. One-task admission, inferred-parent authority, exact Retry and cold recovery have focused shared/native evidence. Normal, Retry and cold UI cases passed; a separate largest-text Move body and final saved-data audits passed on iPhone 12. Its original wrapper failure is retained; separate post-run review resolved the four-case checker assumption and attributed the capture rejection to four explicitly requested screenshots. The single largest-text Move case is accepted within that reviewed scope; largest-text search focus remains separately queued. See the [parity ledger](native-mobile-parity.md) for exact limits. Task731 adds Complete/Undo with native and separately reviewed normal UI evidence. Done reactivation, drag/order and broader release gates remain open.
+
+
+Task731 Board Complete/Undo (2026-10-13): cards in Inbox, Next, Waiting and Someday now complete through the existing durable completion/Undo owner. Exact receipts are required before terminal recovery or journal retirement; shared planning matches RN completion and focused-Today public Undo revisions. All 96 affected shared checks and 7 physical iPhone 12 native cases passed, with full CLI/test exit 0 and runner-private fixture cleanup. Core/host typecheck, scoped lint, normal bundles and maintained bridge gates passed. The signed SDK1 App was retained while the corrected SDK2 runner was installed; ordinary data and all 176 namespaces were preserved. The original 5-pass/2-failure native run remains archived; its test counter now requires the exact idempotent schema-migration insert with its row already present, retaining database, journal and diagnostic assertions.
+
+The normal public Undo/same-library cold-read UI case passed on iPhone 12 in 21.102 seconds (XCTest exit 0). Its wrapper exited 1 after capture because the derived library index read an obsolete metadata field. The unchanged 2,041-file archive supports separate post-run acceptance: exact case/spec/capture checks, all 176 prior namespaces, ordinary data, three retained journals, and the new fixture's SQL/FTS audit passed. The fixture ends in Next at revision 3 with two receipts and one completed/undone diagnostic each. The original wrapper failure remains preserved; continuous observation and receipt-envelope reconstruction from SQL are not claimed. Largest-text search focus remains queued; Done reactivation, drag/order, bulk actions, VoiceOver, mixed-client sync and signed production replacement remain open. See the [parity ledger](native-mobile-parity.md#task731--board-completion-and-public-undo-2026-10-13) for the bounded evidence.
+
+
+Task732 Board Done reactivation (2026-10-14): Done cards now use the existing Move menu to return to Inbox, Next, Waiting or Someday through the durable prepared Board writer. Exact receipt and complete saved-row proof precede terminal journal retirement; failed-save Retry preserves unrelated archived-parent changes and clears a matching stale completion notice only after acknowledgement. All 76 affected shared checks, six native iPhone 12 cases and one normal menu/cold-read UI case passed; accepted native/UI runs have full driver/XCTest exit 0. Core/host typecheck, scoped lint, normal bundles and bridge gates passed. The installed SDK1 App was retained with the corrected SDK3 runner.
+
+The final UI archive preserves ordinary data and all 177 prior namespaces, including three known journals, plus one fresh fixture (178 total: 169 prior protected libraries, one fresh library and eight raw-only namespaces). The separate SQL/FTS audit confirms Next revision 2, one reactivation receipt/diagnostic, no pending journal and unchanged unrelated data. Earlier native fixture/JSON-order assertion failures and the lowercase-only UUID audit failure remain preserved; reviewed test/auditor corrections passed without changing production behavior. See the [parity ledger](native-mobile-parity.md#task732--board-done-reactivation-2026-10-14). Done reactivation is accepted within this scope; largest-text search focus remains queued, while same-column ordering/drag, bulk actions, full VoiceOver usability, mixed-client sync and signed production replacement remain open.
+
+
+Task738 Inbox session filters (2026-10-15): on SDK6, both bounded normal/light and largest-text/light cases passed (533.581/940.233 seconds, test0). The original wrapperCLI1 at 1,444>512 attachment files remains recorded; separate reviewed 2,048-file capture revalidation passed CLI0 with the other capture guards unchanged. Original audit99771 remains BLOCK on the SDK6 logger’s incorrect `native-android` attribution. The scope-only SDK7 fix passed signed build17601 and protected install53608 with235/224 preservation; App/UI/owner and UI-test bytes are unchanged. Native5 root86961 passed FULLCLI0/test0 with exact exported `native-ios`,235/224 preservation and private zero; Native4 root44890 remains a pretest failure. Separate explicitly legacy-attributed audit39931 passed FULLCLI0: both roles exact SQL/FTS,27 markers each,12 scratch connections/zero original opens and unchanged archive bytes. Independent result review passed and root accepted the bounded slice, explicitly treating SDK6→SDK7 UI coverage as an equivalence inference. No SDK7 UI run is claimed. Core-provided filters, token search/paging, chips/empty Clear, grouped continuation, warm retention and cold reset are covered, preserving233 prior namespaces/222 preferences and retaining235/224 after two fresh fixtures. Earlier failures remain recorded. See the [evidence and limits](native-mobile-parity.md#task738--inbox-session-filters-2026-10-15). Inbox selection and bulk Trash/public Undo are next; the separate RN/native legacy bare-tag picker issue, VoiceOver, broader physical coverage, mixed-client sync and signed production replacement remain open. Full Inbox and release gates remain open.
+
+
+Task743 Inbox bulk organize (2026-10-20): the frozen SDK11 source passed signed build, protected installation, three native-host cases, normal/largest-text public Cancel/Create/Apply/cold-read flows and exact scratch-copy SQL/FTS comparison. All 286 prior namespaces and 274 preferences remained exact. The preserved first SQL failure exposed an oracle omission of normal cold-start Person hydration; a reviewed production-activation replay corrected the oracle without an app change or device rerun. See the [Task743 parity record](native-mobile-parity.md#task743--inbox-bulk-organize-2026-10-20) for scope and evidence. This closes the bounded slice only; later-main validation, full migration and release readiness remain open.

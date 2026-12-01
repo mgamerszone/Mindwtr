@@ -1,14 +1,6 @@
-// The mobile attachment sync passes, one per remote: WebDAV, the self-hosted cloud, Dropbox and
-// File Sync. Each walks the document's file attachments, uploads local bytes the remote lacks,
-// downloads remote bytes the device lacks and returns the folded document (or `false` when
-// nothing changed). They moved here from React Native's
-// `apps/mobile/lib/attachment-sync-backends/{webdav,cloud,dropbox,file}.ts` so the native apps
-// run the same rules; each host binds them to its file IO, native installer and transports.
-//
-// Data safety: bytes are uploaded before `cloudKey` is recorded, and the metadata is published
-// only after that. A remote 404 is terminal (the attachment is marked unrecoverable), a failed
-// download never deletes local bytes, `pendingContentUpload` survives until the edited bytes
-// are on the remote, and a new WebDAV upload is sent with `If-None-Match: *`.
+
+
+
 import type { AppData, Attachment } from './types';
 import { applyAttachmentContentStat, type LocalFileStat } from './attachment-change-detection';
 import { computeSha256Hex, isSha256Hex } from './attachment-hash';
@@ -25,8 +17,9 @@ import {
   validateAttachmentHash,
   WebdavHostUploadLimitError,
   type AttachmentDownloadExpectation,
+  type AttachmentTransferAdmission,
 } from './attachment-transfer';
-import { markAttachmentUnrecoverable, validateAttachmentForUpload } from './attachment-validation';
+import { handleRemoteAttachmentNotFound, markAttachmentUnrecoverable, validateAttachmentForUpload } from './attachment-validation';
 import { cloudAttachmentExists, cloudGetFile, cloudPutFile, isBlockedAttachmentContentRefusal } from './cloud';
 import {
   createDropboxAttachmentPresenceIndex,
@@ -40,8 +33,9 @@ import {
 } from './dropbox';
 import { isAbortError, isHostResponseTooLargeError, refuseWriteRedirect } from './http-utils';
 import { withRetry } from './retry-utils';
-import { encryptedSyncArtifactByteLength, type SyncKeyMaterial } from './sync-crypto';
+import { encryptedSyncArtifactByteLength, inspectSyncArtifact, type SyncKeyMaterial } from './sync-crypto';
 import { isSyncRemoteMutationFenceError } from './sync-remote-fence';
+import { compareSyncTransitionEntryNames, isSyncEncryptionPartlyEncryptedError, SyncEncryptionPartlyEncryptedError } from './sync-encryption';
 import { getErrorStatus, isWebdavRateLimitedError } from './sync-runtime-utils';
 import {
   isWebdavRemoteWriteConflictError,
@@ -65,7 +59,7 @@ import {
   DROPBOX_ATTACHMENT_MAX_UPLOADS_PER_SYNC,
   FILE_BACKEND_VALIDATION_CONFIG,
   getAttachmentLocalStatus,
-  getSafLeafName,
+  getSafDocumentName,
   isContentAttachmentUri,
   isHttpAttachmentUri,
   toAttachmentArrayBuffer,
@@ -88,8 +82,7 @@ import {
 import type { MobileAttachmentInstaller } from './mobile-attachment-installer';
 import type { MobileCloudSyncConfig, MobileSyncLogPort } from './mobile-sync-service';
 
-/** Core functions called through here so a host's tests can replace them the way they
- *  replace `@mindwtr/core`. A host that passes nothing gets core's own. */
+
 export type MobileAttachmentBackendsCoreFunctions = {
   withRetry: typeof withRetry;
   webdavFileExists: typeof webdavFileExists;
@@ -107,7 +100,7 @@ export type MobileAttachmentBackendsCoreFunctions = {
   uploadDropboxFileVersioned: typeof uploadDropboxFileVersioned;
   isDropboxConflictError(error: unknown): boolean;
   isDropboxFileNotFoundError(error: unknown): boolean;
-  /** The largest File Sync attachment the pass reads into memory to seal. */
+
   maxFileSyncBufferedPlaintextBytes(): number;
 };
 
@@ -132,11 +125,11 @@ const CORE_FUNCTIONS: MobileAttachmentBackendsCoreFunctions = {
 };
 
 export type MobileAttachmentBackendsHost = {
-  /** Only File Sync uses it: scratch stats, stage writes and SAF creates. */
+
   fs: MobileAttachmentFileSystemPort;
   files: MobileAttachmentFiles;
   common: MobileAttachmentCommon;
-  /** File Sync's native hash and its immutable, journaled publication. */
+
   installer: Pick<
     MobileAttachmentInstaller,
     | 'abandonFileSyncAttachmentPublication'
@@ -150,16 +143,21 @@ export type MobileAttachmentBackendsHost = {
     | 'retainFileSyncAttachmentPublicationForInvalidTarget'
   >;
   log: Pick<MobileSyncLogPort, 'sanitize'>;
-  /** Optional wire-byte admission for a host's buffered WebDAV transport.
-   * Each pass reserves encryption-envelope bytes when material is present. */
+
+
   maxWebdavBufferedUploadBytes?: number;
-  /** Optional wire-byte admission for Cloud's plaintext buffered PUT. */
+
   maxCloudBufferedUploadBytes?: number;
+  maxDropboxBufferedUploadBytes?: number;
+  boundedWebdavResponses?: boolean;
+  eagerFileSyncDownloads?: boolean;
   core?: Partial<MobileAttachmentBackendsCoreFunctions>;
 };
 
 export type CloudAttachmentSyncOptions = {
   activationProbe?: boolean;
+
+  transferAdmission?: AttachmentTransferAdmission;
   assertCurrent?: () => void;
   assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
   phase?: 'prepare' | 'post-merge';
@@ -168,28 +166,31 @@ export type CloudAttachmentSyncOptions = {
 
 export type DropboxAttachmentSyncOptions = {
   activationProbe?: boolean;
+
+  transferAdmission?: AttachmentTransferAdmission;
   phase?: 'prepare' | 'post-merge';
   resolveAccessToken?: DropboxAccessTokenResolver;
   signal?: AbortSignal;
   assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
-  /** #1056: seal bytes before upload / open them after download. Null = encryption off. */
+
   material?: SyncKeyMaterial | null;
 };
 
 const CLOUD_REMOTE_MUTATION_REQUEST_HORIZON_MS = 35_000;
 
-// Thrown only for a local file that has become unreadable (e.g. a revoked SAF permission).
-// Caught inside `onUpload`'s own catch below so `markAttachmentUnrecoverable`'s mutation is
-// tracked via onUpload's return value — mutations from `onUploadError` are NOT seen by the
-// shared lifecycle's own `didMutate` tracking, only onUpload/onDownload return values are.
+
+const downloadFilename = (attachment: Attachment): string => (
+  attachment.cloudKey?.split('/').pop() || `${attachment.id}${extractExtension(attachment.title)}`
+);
+
+
 class LocalReadFailure extends Error {
   constructor(public readonly cause: unknown) {
     super('Attachment local file is unreadable');
   }
 }
 
-/** An upload the self-hosted cloud or Dropbox accepted; its metadata is published only after
- *  the loop, so a later throw in the pass records nothing. */
+
 type PendingUploadMutation = {
   attachment: Attachment;
   cloudKey: string;
@@ -222,8 +223,34 @@ const isAbortLikeError = (error: unknown, signal?: AbortSignal): boolean => (
 export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHost) => {
   const core: MobileAttachmentBackendsCoreFunctions = { ...CORE_FUNCTIONS, ...host.core };
   const { fs, files, common, installer } = host;
+
+
+  const adoptVerifiedDownloadTarget = async (attachment: Attachment, targetPath: string): Promise<boolean> => {
+    const expected = attachment.fileHash?.trim().toLowerCase();
+    if (!isSha256Hex(expected) || !targetPath) return false;
+    if (await files.getLocalAttachmentPresence(targetPath).catch(() => 'unreadable' as const) !== 'present') return false;
+    let actual: string | undefined;
+    try {
+      actual = (await installer.hashAttachmentFileGeneration(targetPath)).sha256?.trim().toLowerCase();
+    } catch {
+      return false;
+    }
+    if (actual !== expected) return false;
+    attachment.uri = targetPath;
+    attachment.localStatus = 'available';
+    files.clearWebdavDownloadBackoff(attachment.id);
+    files.logAttachmentInfo('Attachment download reused a verified local file', {
+      attachmentId: attachment.id,
+      kind: 'adopted',
+      releaseCheck: 'v1.3.7/attachment-download-reuse',
+    });
+    return true;
+  };
   const maxWebdavBufferedUploadBytes = host.maxWebdavBufferedUploadBytes;
   const maxCloudBufferedUploadBytes = host.maxCloudBufferedUploadBytes;
+  const maxDropboxBufferedUploadBytes = host.maxDropboxBufferedUploadBytes;
+  if (maxDropboxBufferedUploadBytes !== undefined && (!Number.isSafeInteger(maxDropboxBufferedUploadBytes) || maxDropboxBufferedUploadBytes <= 0))
+    throw new Error('Dropbox buffered upload capability is invalid');
   if (maxWebdavBufferedUploadBytes !== undefined
     && (!Number.isSafeInteger(maxWebdavBufferedUploadBytes) || maxWebdavBufferedUploadBytes <= 0)) {
     throw new Error('WebDAV buffered upload capability is invalid');
@@ -242,21 +269,23 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       activationProbe?: boolean;
       activationContinuation?: boolean;
       phase?: 'prepare' | 'post-merge';
-      /** #1056: seal bytes before upload / open them after download. Null = encryption off. */
+
       material?: SyncKeyMaterial | null;
       assertRemoteMutationFenceHeld?: (minRemainingMs?: number) => Promise<void>;
       onTransferBatchDeferred?: () => void;
+
+      transferAdmission?: AttachmentTransferAdmission;
     } = {}
   ): Promise<AppData | false> => {
     assertAttachmentSyncNotAborted(signal);
     const material = options.material ?? null;
+    await common.assertEncryptionPosture(material);
     const maxBufferedPlaintextBytes = maxWebdavBufferedUploadBytes === undefined
       ? undefined
       : Math.max(0, maxWebdavBufferedUploadBytes - (material ? encryptedSyncArtifactByteLength(0) : 0));
     const assertUploadStat = maxBufferedPlaintextBytes === undefined ? undefined : (stat: LocalFileStat | null) => {
-      // Validate the source size before computing its encrypted length. Clamping the
-      // plaintext cap to zero keeps existing validators valid even when the wire cap
-      // cannot hold an empty envelope; the second check refuses that case on demand.
+
+
       assertBufferedAttachmentUploadSize(stat?.size ?? NaN, maxBufferedPlaintextBytes);
       if (material) {
         assertBufferedAttachmentUploadSize(encryptedSyncArtifactByteLength(stat!.size), maxWebdavBufferedUploadBytes!);
@@ -285,13 +314,11 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     };
 
     const attachmentsDirUrl = `${baseSyncUrl}/${ATTACHMENTS_DIR_NAME}`;
-    // Stays unconditional and outside the try below: it makes no request, and a refused
-    // connection is not a "directory already exists" failure to shrug off — swallowing it
-    // let the whole insecure pass continue (SEC-10a).
+
+
     assertMobileWebdavConnection(attachmentsDirUrl, webDavConfig.allowInsecureHttp);
-    // Only a PUT needs the collection to exist; HEAD and GET do not. This used to run on
-    // every pass, which cost one MKCOL per idle cycle for anyone with a synced attachment
-    // (audit F3), so it is now deferred to just before the first upload of a pass.
+
+
     let attachmentsDirEnsured = false;
     const ensureRemoteAttachmentsDir = async (): Promise<void> => {
       if (attachmentsDirEnsured) return;
@@ -309,8 +336,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         if (isSyncRemoteMutationFenceError(error)) throw error;
         files.logAttachmentWarn('Failed to ensure WebDAV attachments directory', error);
       }
-      // Set only once the call did not throw a fatal error, so a fence loss that aborts
-      // this upload does not silently skip the MKCOL for a later retry.
+
+
       attachmentsDirEnsured = true;
     };
 
@@ -318,13 +345,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     if (!attachmentsDir) return false;
     const attachmentsById = collectAttachmentsById(appData);
 
-    files.pruneWebdavDownloadBackoff();
-    // See `isAttachmentPresenceReconciliationDue`: an uploaded attachment's key is derived
-    // from its id and its bytes never change, so the presence pass below can only ever
-    // discover a server-side deletion — worth proving daily, not hourly (audit F3). An
-    // activation probe is different: it has to prove the candidate backend holds every object
-    // right now. Later batches in that same guarded trial retain the earlier proof,
-    // avoiding repeated HEADs. A separate activation always reconciles and never stamps.
+    if (!options.activationProbe) files.pruneWebdavDownloadBackoff();
     const reconcilePresence = options.activationProbe
       ? options.activationContinuation !== true
       : await files.isAttachmentPresenceReconciliationDue();
@@ -333,9 +354,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       presence: reconcilePresence ? 'reconcile' : 'skipped',
     });
 
-    // Every pass writes only to per-attachment copies and records them here; the patches are
-    // folded into a fresh document at the end. `attachmentsById` is updated alongside so a
-    // later pass reads the earlier pass's values.
+
     const allPatches = await common.migrateAttachmentsLocallyBeforeSync(
       attachmentsById, signal, maxBufferedPlaintextBytes, assertUploadStat,
     );
@@ -343,10 +362,9 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     let abortedByRateLimit = false;
     const presenceCandidates: Attachment[] = [];
 
-    // Preserve mobile's existing gated local prepass, then pass only readable, eligible
-    // attachments to the shared tri-state remote proof below.
+
     for (const attachment of attachmentsById.values()) {
-      if (!reconcilePresence) break;
+      if (!reconcilePresence && !files.getWebdavDownloadBackoff(attachment.id)) continue;
       assertAttachmentSyncNotAborted(signal);
       if (attachment.kind !== 'file' || attachment.deletedAt) continue;
 
@@ -369,11 +387,13 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         exists: existsLocally ? 'true' : 'false',
       });
 
-      if (existsLocally) {
-        files.clearWebdavDownloadBackoff(attachment.id);
+      if (existsLocally && !options.activationProbe && attachment.fileHash && files.getWebdavDownloadBackoff(attachment.id)) {
+        const localHash = await files.computeAttachmentFileHash(uri);
+        assertAttachmentSyncNotAborted(signal);
+        if (localHash === attachment.fileHash.trim().toLowerCase()) files.clearWebdavDownloadBackoff(attachment.id);
       }
 
-      if (hasLocalPath && existsLocally && !isHttp && isAttachmentPresenceRepairCandidate(attachment)) {
+      if (reconcilePresence && hasLocalPath && existsLocally && !isHttp && isAttachmentPresenceRepairCandidate(attachment)) {
         presenceCandidates.push(attachment);
       }
     }
@@ -410,7 +430,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           const patched: Attachment = { ...attachment, cloudKey: undefined };
           allPatches.set(patched.id, patched);
           attachmentsById.set(patched.id, patched);
-          files.clearWebdavDownloadBackoff(attachment.id);
+          if (!options.activationProbe) files.clearWebdavDownloadBackoff(attachment.id);
         },
       });
       files.logAttachmentInfo('WebDAV attachment presence proof finished', {
@@ -424,12 +444,47 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       }
     }
 
-    // Throttle policy: per-run upload/download caps, plus the same rate-limit abort the pre-pass
-    // above already tripped. Passed to the shared lifecycle as optional `policy` hooks.
+
     let uploadCount = 0;
     let uploadLimitLogged = false;
     let downloadCount = 0;
     let downloadLimitLogged = false;
+    const unversionedRemote = { adopted: 0, refused: 0 };
+
+
+    const remoteHoldsLocalBytes = async (
+      uploadUrl: string, cloudKey: string, localPath: string, statedLength: string | null,
+    ): Promise<boolean> => {
+      if (!host.boundedWebdavResponses) return false;
+
+      const size = (await files.statAttachmentFile(localPath))?.size;
+      if (size === undefined) return false;
+      const wireBytes = material ? encryptedSyncArtifactByteLength(size) : size;
+      const stated = statedLength?.trim();
+      if (stated && Number(stated) !== wireBytes) return false;
+      let remote: Uint8Array;
+      try {
+        const body = await core.withRetry(async () => {
+          await waitForSlot();
+          return await core.webdavGetFile(uploadUrl, {
+            ...getMobileWebDavRequestOptions(webDavConfig.allowInsecureHttp),
+            username: webDavConfig.username,
+            password: webDavConfig.password,
+            signal,
+            maxBytes: wireBytes,
+          });
+        }, WEBDAV_ATTACHMENT_RETRY_OPTIONS);
+        remote = new Uint8Array(body);
+        if (remote.byteLength !== wireBytes) return false;
+        if (material && inspectSyncArtifact(remote).kind !== 'encrypted') return false;
+        remote = await common.openAttachmentBytesFromDownload(remote, material, cloudKey);
+      } catch (error) {
+        if (isAttachmentSyncAbortError(error, signal) || isWebdavRateLimitedError(error)) throw error;
+        return false;
+      }
+      const localHash = await files.computeAttachmentFileHash(localPath);
+      return localHash !== null && localHash === await computeSha256Hex(remote);
+    };
 
     const shouldUpload = (): boolean => {
       if (uploadCount >= WEBDAV_ATTACHMENT_MAX_UPLOADS_PER_SYNC) {
@@ -447,11 +502,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     };
 
     const shouldDownload = (attachment: Attachment): boolean => {
-      // The backoff is keyed by attachment id, not by destination, so it is stale
-      // for the candidate backend an activation probe has to prove right now. A
-      // deferred download would leave the attachment `unproven` and fail activation
-      // (core sync-run `classifyActivationAttachmentProof` allows `deferred` only
-      // for the file backend).
+
+
       if (!options.activationProbe && files.getWebdavDownloadBackoff(attachment.id)) return false;
       if (downloadCount >= WEBDAV_ATTACHMENT_MAX_DOWNLOADS_PER_SYNC) {
         if (!downloadLimitLogged) {
@@ -471,6 +523,10 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       attachmentsById,
       getLocalFilePresence: files.getLocalAttachmentPresence,
       deferUploads: options.phase === 'prepare',
+      admission: options.activationProbe ? undefined : options.transferAdmission,
+      adoptExistingDownload: options.activationProbe ? undefined : (attachment) => (
+        adoptVerifiedDownloadTarget(attachment, `${attachmentsDir}${downloadFilename(attachment)}`)
+      ),
       getLocalFileStat: (path) => files.statAttachmentFile(path),
       computeLocalFileHash: (path) => files.computeAttachmentFileHash(path),
       contentChangePhase: options.phase,
@@ -522,16 +578,23 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             ? normalizeStrongWebdavEtag(remoteVersion.etag)
             : null;
           if (remoteVersion.exists && !expectedEtag) {
-            throw new Error('WebDAV attachment version is unavailable; refusing an unconditional overwrite');
+            if (!await remoteHoldsLocalBytes(uploadUrl, cloudKey, localPath, remoteVersion.contentLength)) {
+              unversionedRemote.refused += 1;
+              throw new Error('WebDAV attachment version is unavailable; refusing an unconditional overwrite');
+            }
+            unversionedRemote.adopted += 1;
+            attachment.cloudKey = cloudKey;
+            if (!Number.isFinite(attachment.size ?? NaN)) attachment.size = uploadBytes;
+            reportProgress(attachment.id, 'upload', uploadBytes, uploadBytes, 'completed');
+            return true;
           }
           files.logAttachmentInfo('WebDAV attachment upload start', {
             id: attachment.id,
             bytes: String(uploadBytes),
             cloudKey,
           });
-          // The FileSystem uploader streams the LOCAL file straight to the server, so it
-          // can only ever send plaintext. With encryption on we must go through the
-          // read-seal-PUT path below instead.
+
+
           const uploadedWithFileSystem = material ? false : await core.withRetry(
             async () => {
               await waitForSlot();
@@ -561,10 +624,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
               },
             }
           );
-          // The native uploader follows a redirect by itself: a 307 or 308 stores the file at
-          // another URL and a 303 stores nothing, yet the task answers 2xx. Record the cloud
-          // key only once a HEAD at this URL, not after a redirect, finds the file (with the
-          // uploaded size when it states one).
+
+
           const findUploadAtUrl = async () => {
             const sentBytes = (await files.statAttachmentFile(localPath))?.size ?? uploadBytes;
             return core.withRetry(async () => {
@@ -581,9 +642,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           if (uploadedWithFileSystem) {
             const landed = await findUploadAtUrl();
             if (landed.redirected) {
-              // A redirected HEAD (a download CDN, or a write redirect) proves nothing about this
-              // URL, so the bytes go once more through the buffered PUT, whose redirect core
-              // refuses. An attachment is never left unsynced for good by an unprovable stream.
+
+
               storedByStream = false;
               files.logAttachmentInfo('WebDAV streamed upload unproven after a redirected HEAD; sending it through the checked PUT', {
                 id: attachment.id,
@@ -626,10 +686,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
                 }
               );
             } catch (error) {
-              // After a stream this PUT is create-only, and the HEAD before the stream found no
-              // file here. A 412 now says some file exists, not that it holds these bytes (another
-              // writer may have created it), so it is recorded only when the same HEAD proof finds
-              // it; otherwise it stays unsynced and the next sync sends it as an overwrite.
+
+
               if (isHostResponseTooLargeError(error)) throw error;
               if (!(uploadedWithFileSystem && getErrorStatus(error) === 412)) throw error;
               const stored = await findUploadAtUrl();
@@ -643,8 +701,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           if (!Number.isFinite(attachment.size ?? NaN) && Number.isFinite(size ?? NaN)) {
             attachment.size = Number(size);
           }
-          // localStatus is already 'available' here: onUpload only runs when the lifecycle's own
-          // existsLocally check just passed, which is what set it.
+
+
           reportProgress(attachment.id, 'upload', uploadBytes, uploadBytes, 'completed');
           files.logAttachmentInfo('Attachment uploaded', {
             id: attachment.id,
@@ -681,10 +739,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
       },
       onUploadError: () => {
-        // Every recoverable case (rate limit, unreadable local file, generic failure) is already
-        // handled inside onUpload's own catch above and reports its mutation via the return value,
-        // so `didMutate` stays accurate. Fatal (abort) errors are rethrown there and never reach
-        // here. This only exists because the shared lifecycle's contract requires the callback.
+
+
       },
       onDownload: async (attachment, expectation) => {
         if (!attachment.cloudKey) return false;
@@ -710,26 +766,27 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           }
           const status = getErrorStatus(error);
           if (status === 404) {
-            files.clearWebdavDownloadBackoff(attachment.id);
-            const mutated = markAttachmentUnrecoverable(attachment);
-            files.logAttachmentInfo('Cleared missing WebDAV cloud key after 404', { id: attachment.id });
-            return mutated;
+
+            if (!options.activationProbe) files.setWebdavDownloadBackoff(attachment.id, error);
+            files.logAttachmentInfo('WebDAV attachment not found (404); row kept', {
+              id: attachment.id,
+              releaseCheck: 'v1.3.8/attachment-not-found-kept',
+            });
+            return handleRemoteAttachmentNotFound(attachment, options.activationProbe === true);
           }
           throw error;
         }
-        // Decrypt BEFORE hashing and before writing: `fileHash` is plaintext-domain (it
-        // lives in the synced document and must stay stable across re-encryptions), and
-        // local attachment files are always stored plaintext.
+
+
         const bytes = await common.openAttachmentBytesFromDownload(
           fileData instanceof ArrayBuffer ? new Uint8Array(fileData) : new Uint8Array(fileData as ArrayBuffer),
           material,
           cloudKey,
         );
         await validateAttachmentHash(attachment, bytes);
-        const filename = cloudKey.split('/').pop() || `${attachment.id}${extractExtension(attachment.title)}`;
         const targetUri = resolveAttachmentDownloadTargetPath(
           attachment,
-          `${attachmentsDir}${filename}`,
+          `${attachmentsDir}${downloadFilename(attachment)}`,
           expectation,
         );
         const installed = await common.installAttachmentDownloadBytes(
@@ -746,15 +803,14 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         if (statusChanged) {
           attachment.localStatus = 'available';
         }
-        files.clearWebdavDownloadBackoff(attachment.id);
+        if (!options.activationProbe) files.clearWebdavDownloadBackoff(attachment.id);
         reportProgress(attachment.id, 'download', bytes.length, bytes.length, 'completed');
         return statusChanged;
       },
       onDownloadError: (attachment, error) => {
-        // Rate-limit and 404 are handled inside onDownload's own try/catch above, since only
-        // onDownload's return value can signal a mutation back to the lifecycle. Only "other"
-        // (retry-exhausted / hash-validation / write) errors reach here.
-        files.setWebdavDownloadBackoff(attachment.id, error);
+
+
+        if (!options.activationProbe) files.setWebdavDownloadBackoff(attachment.id, error);
         reportProgress(
           attachment.id,
           'download',
@@ -774,6 +830,13 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     if (abortedByRateLimit) {
       files.logAttachmentWarn('WebDAV attachment sync aborted due to rate limiting');
     }
+    if (unversionedRemote.adopted || unversionedRemote.refused) {
+      files.logAttachmentInfo('WebDAV attachments without a strong ETag compared by content', {
+        releaseCheck: 'v1.3.7/webdav-weak-etag-adopt',
+        adopted: String(unversionedRemote.adopted),
+        refused: String(unversionedRemote.refused),
+      });
+    }
     files.logAttachmentInfo('WebDAV attachment sync done', {
       mutated: didMutate ? 'true' : 'false',
     });
@@ -792,7 +855,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             releaseCheck: 'v1.3.5/webdav-host-download-limit', operation: 'download', outcome: 'refused',
           });
         } catch {
-          // Diagnostics must not replace the original fatal transport refusal.
+
         }
         throw error;
       }
@@ -802,7 +865,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             releaseCheck: 'v1.3.5/webdav-host-upload-limit', operation: 'upload', outcome: 'refused',
           });
         } catch {
-          // Diagnostics must not replace the fatal admission refusal.
+
         }
         throw new WebdavHostUploadLimitError();
       }
@@ -816,12 +879,12 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     baseSyncUrl: string,
     options: CloudAttachmentSyncOptions = {}
   ): Promise<AppData | false> => {
+    await common.assertEncryptionPosture(null);
     const attachmentsDir = await files.getAttachmentsDir();
 
     const attachmentsById = collectAttachmentsById(appData);
-    // This backend runs its own loop rather than the shared lifecycle, so it does the same
-    // bookkeeping by hand: write to a per-attachment working copy, record it here, and put it
-    // back into `attachmentsById`. The patches are folded into a fresh document at the end.
+
+
     const allPatches = await common.migrateAttachmentsLocallyBeforeSync(attachmentsById, options.signal, maxCloudBufferedUploadBytes);
     const recordPatch = (attachment: Attachment): void => {
       allPatches.set(attachment.id, attachment);
@@ -831,12 +894,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     const pendingUploadMutations: PendingUploadMutation[] = [];
     const cloudRequestOptions = getMobileCloudRequestOptions(cloudConfig.allowInsecureHttp);
 
-    // #1119 follow-up: prove the server still holds every blob this device has a cloudKey for,
-    // at most once a day, before the loop below decides what to upload. This backend has no
-    // folder listing to lean on (the self-hosted server exposes none), so it is one bounded
-    // probe per attachment — see `cloudAttachmentExists` for why that probe is a capped GET
-    // and not a HEAD. Anything cleared here falls into the ordinary upload branch in the same
-    // pass. (Mirrors desktop's pre-pass in apps/desktop/src/lib/sync-attachment-backends.ts.)
+
     const reconcilePresence = options.activationProbe || await files.isAttachmentPresenceReconciliationDue();
     const presenceProven = !reconcilePresence || await common.reconcileRemoteAttachmentPresence({
       label: 'Cloud',
@@ -850,9 +908,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           ...cloudRequestOptions,
           token: cloudConfig.token,
           ...(options.signal ? { signal: options.signal } : {}),
-          // React Native's transport buffers the whole reply before resolving, so the GET
-          // fallback would download every attachment instead of probing it. Without a HEAD
-          // route on the server this phone simply cannot tell, and tells nobody otherwise.
+
+
           partialBodyReads: false,
           onHeadUnsupported: () => files.logAttachmentInfo('Sync server is too old for attachment presence checks', {
             reason: 'no-head-route',
@@ -875,9 +932,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         : 'confirmed-not-found';
       if (localPresence === 'unreadable') continue;
       const existsLocally = localPresence === 'present';
-      // This provider cannot bind its recovery GET and replacement PUT to one
-      // remote generation. Preserve the pending identity until local bytes return
-      // (or a later merge supersedes it) instead of risking a stale overwrite.
+
+
       if (
         options.phase !== 'prepare'
         && attachment.pendingContentUpload === true
@@ -941,9 +997,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           await validateAttachmentHash(attachment, bytes);
           const fileHash = await computeSha256Hex(bytes);
           if (!fileHash) throw new Error('Attachment download hash is unavailable');
-          const filename = attachment.cloudKey.split('/').pop()
-            || `${attachment.id}${extractExtension(attachment.title)}`;
-          const targetUri = `${attachmentsDir}${filename}`;
+          const targetUri = `${attachmentsDir}${downloadFilename(attachment)}`;
           assertCloudNotAborted(options.signal);
           const installed = await common.installAttachmentDownloadBytes(
             attachment,
@@ -986,10 +1040,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         continue;
       }
 
-      // Self-hosted Cloud deliberately keeps missing remote attachments on-demand.
-      // A stale file that is already present is different: merged metadata selected
-      // the remote generation, so converge it through the same native present-CAS
-      // installer used by the shared lifecycle rather than uploading stale bytes.
+
       if (remoteWinnerExpectation && attachmentsDir && attachment.cloudKey) {
         try {
           assertCloudNotAborted(options.signal);
@@ -1035,13 +1086,17 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         continue;
       }
 
-      // SEC-07: same containment the shared lifecycle applies via `canUploadFrom`.
+
       if (
         options.phase !== 'prepare'
         && (!attachment.cloudKey || attachment.pendingContentUpload === true)
         && mayUploadLocalFile
       ) {
         if (!files.shouldAttemptAttachmentUpload(attachment)) continue;
+        if (!options.activationProbe && options.transferAdmission) {
+          if (options.transferAdmission.has(attachment, 'upload')) continue;
+          options.transferAdmission.record(attachment, 'upload');
+        }
         let shouldPropagateError = false;
         let snapshot: Awaited<ReturnType<typeof common.createMobileAttachmentUploadSnapshot>> = null;
         try {
@@ -1077,10 +1132,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             shouldPropagateError = true;
             throw error;
           }
-          // Always the buffered PUT (bounded by the attachment size cap), never the native
-          // streamed uploader: that one follows a redirect by itself (a 303 to /health answers
-          // the same {"ok":true}), and servers before 1.2.7 have no HEAD to prove where the file
-          // landed. Core refuses a redirected buffered PUT.
+
+
           assertCloudNotAborted(options.signal);
           const readResult = await files.readAttachmentBytesForUpload(snapshot.sourcePath);
           if (readResult.readFailed) throw readResult.error;
@@ -1094,6 +1147,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             shouldPropagateError = true;
             throw error;
           }
+          await common.assertEncryptionPosture(null);
           await core.cloudPutFile(
             uploadUrl,
             buffer,
@@ -1120,20 +1174,13 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           if (isHostResponseTooLargeError(error)) throw error;
           if (maxCloudBufferedUploadBytes !== undefined && isAttachmentUploadAdmissionError(error)) throw error;
           if (shouldPropagateError || isAbortLikeError(error, options.signal)) {
-            // The deterministic target may have existed before this attempt. Leaving
-            // an unreferenced successful PUT for orphan cleanup is safe; deleting it
-            // here could erase another device's winning blob.
+
+
             throw error;
           }
           const status = Number((error as { status?: unknown } | null)?.status);
-          // Only what the server said about THESE BYTES may be treated as final: a body over
-          // its limit (413), or content it refuses by name (400 `Blocked …`). Every other 400
-          // is about the server, not the file — `Invalid attachment path` answers a storage
-          // folder that became a symbolic link or moved, and it hits every upload at once — so
-          // it stays an ordinary retryable failure. Core's cloudPutFile carries the body as
-          // `refusalText`.
-          // Bounded like desktop's client-side refusals: a first upload becomes terminal;
-          // a replacement stays pending but this content identity is no longer retried.
+
+
           const refusesTheseBytes = status === 413
             || (status === 400 && isBlockedAttachmentContentRefusal(error));
           if (refusesTheseBytes && !options.activationProbe) {
@@ -1190,10 +1237,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       reportProgress(pending.attachment.id, 'upload', pending.totalBytes, pending.totalBytes, 'completed');
     }
 
-    // Same rule as WebDAV: only a pass whose presence proof ran to the end may advance the
-    // stamp, so a probe the server could not answer retries next cycle instead of parking the
-    // repair for a day. Never stamped for an activation probe, whose subject is the candidate
-    // configuration rather than the committed one the stamp names.
+
     if (reconcilePresence && presenceProven && !options.activationProbe) {
       await files.markAttachmentPresenceReconciled();
     }
@@ -1214,7 +1258,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             releaseCheck: 'v1.3.5/cloud-host-response-limit', operation: 'response', outcome: 'refused',
           });
         } catch {
-          // Diagnostics must not replace the original transport refusal.
+
         }
         throw error;
       }
@@ -1224,7 +1268,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             releaseCheck: 'v1.3.5/cloud-host-upload-limit', operation: 'upload', outcome: 'refused',
           });
         } catch {
-          // Diagnostics must not replace the fatal admission refusal.
+
         }
         throw new CloudHostUploadLimitError();
       }
@@ -1232,19 +1276,19 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     }
   };
 
-  const syncDropboxAttachments = async (
+  const runDropboxAttachmentPass = async (
     appData: AppData,
     dropboxClientId: string,
     fetcher: typeof fetch,
     options: DropboxAttachmentSyncOptions = {}
   ): Promise<AppData | false> => {
+    await common.assertEncryptionPosture(options.material);
     if (!dropboxClientId) return false;
+    const plaintextLimit = maxDropboxBufferedUploadBytes === undefined ? undefined
+      : Math.max(0, maxDropboxBufferedUploadBytes - (options.material ? encryptedSyncArtifactByteLength(0) : 0));
     const attachmentsDir = await files.getAttachmentsDir();
     const attachmentsById = collectAttachmentsById(appData);
-    // This backend runs its own loops rather than the shared lifecycle, so it does the same
-    // bookkeeping by hand: write to a per-attachment working copy, record it here, and put it
-    // back into `attachmentsById`. The patches are folded into a fresh document at the end.
-    const allPatches = await common.migrateAttachmentsLocallyBeforeSync(attachmentsById, options.signal);
+    const allPatches = await common.migrateAttachmentsLocallyBeforeSync(attachmentsById, options.signal, plaintextLimit);
     const recordPatch = (attachment: Attachment): void => {
       allPatches.set(attachment.id, attachment);
       attachmentsById.set(attachment.id, attachment);
@@ -1254,12 +1298,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       return nextData !== appData ? nextData : false;
     };
 
-    // #1119 follow-up: prove Dropbox still holds every blob this device has a cloudKey for,
-    // at most once a day, before the loop below decides what to upload. One `list_folder`
-    // answers the whole pass however many attachments there are; a listing that fails proves
-    // nothing and clears nothing. Anything cleared here falls into the ordinary upload branch
-    // in the same pass, so the repair completes without waiting for another cycle.
-    // (Mirrors desktop's pre-pass in apps/desktop/src/lib/sync-attachment-backends.ts.)
+
     const reconcilePresence = options.activationProbe || await files.isAttachmentPresenceReconciliationDue();
     const presenceProven = !reconcilePresence || await common.reconcileRemoteAttachmentPresence({
       label: 'Dropbox',
@@ -1308,6 +1347,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         : 'confirmed-not-found';
       if (localPresence === 'unreadable') continue;
       const existsLocally = localPresence === 'present';
+      if (existsLocally) files.clearWebdavDownloadBackoff(attachment.id);
       const nextStatus = getAttachmentLocalStatus(uri, localPresence);
       if (attachment.localStatus !== nextStatus) {
         attachment.localStatus = nextStatus;
@@ -1323,7 +1363,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         && (attachment.cloudKey || attachment.pendingContentUpload === true)
         && mayUploadLocalFile
       ) {
-        if (await common.prepareBespokeAttachmentContentCandidate(attachment, uri)) {
+        if (await common.prepareBespokeAttachmentContentCandidate(attachment, uri, plaintextLimit)) {
           recordPatch(attachment);
         }
       }
@@ -1335,7 +1375,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         && mayUploadLocalFile
         && attachment.pendingContentUpload !== true
       ) {
-        const contentCheck = await common.checkBespokeAttachmentRemoteWinner(attachment, uri);
+        const contentCheck = await common.checkBespokeAttachmentRemoteWinner(attachment, uri, plaintextLimit);
         if (contentCheck.metadataChanged) recordPatch(attachment);
         if (contentCheck.kind === 'local-edit-race') {
           files.logAttachmentWarn(`Skipped remote attachment replacement after a local edit race (${attachment.id})`);
@@ -1348,12 +1388,13 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
       }
 
-      // SEC-07: same containment the shared lifecycle applies via `canUploadFrom`.
+
       if (
         options.phase !== 'prepare'
         && (!attachment.cloudKey || attachment.pendingContentUpload === true)
         && mayUploadLocalFile
       ) {
+        if (!options.activationProbe && options.transferAdmission?.has(attachment, 'upload')) continue;
         if (!options.activationProbe && uploadCount >= DROPBOX_ATTACHMENT_MAX_UPLOADS_PER_SYNC) {
           if (!uploadLimitLogged) {
             uploadLimitLogged = true;
@@ -1364,10 +1405,11 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           continue;
         }
         uploadCount += 1;
+        if (!options.activationProbe) options.transferAdmission?.record(attachment, 'upload');
         let snapshot: Awaited<ReturnType<typeof common.createMobileAttachmentUploadSnapshot>> = null;
         try {
           assertDropboxNotAborted(options.signal);
-          snapshot = await common.createMobileAttachmentUploadSnapshot(uri, attachment);
+          snapshot = await common.createMobileAttachmentUploadSnapshotWithLimit(uri, attachment, plaintextLimit);
           if (!snapshot) continue;
           if (
             attachment.pendingContentUpload === true
@@ -1389,7 +1431,9 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           const readResult = await files.readAttachmentBytesForUpload(snapshot.sourcePath);
           if (readResult.readFailed) throw readResult.error;
           const uploadBytes = readResult.data;
+          if (plaintextLimit !== undefined) assertBufferedAttachmentUploadSize(uploadBytes.byteLength, plaintextLimit);
           const wireBytes = await common.sealAttachmentBytesForUpload(uploadBytes, options.material, cloudKey);
+          if (maxDropboxBufferedUploadBytes !== undefined) assertBufferedAttachmentUploadSize(wireBytes.byteLength, maxDropboxBufferedUploadBytes);
           const expectedRev = await files.runDropboxAuthorized(
             dropboxClientId,
             (accessToken) => core.getDropboxFileMetadata(
@@ -1428,7 +1472,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             totalBytes,
           });
         } catch (error) {
-          if (isAbortLikeError(error, options.signal)) {
+          if (isAbortLikeError(error, options.signal) || maxDropboxBufferedUploadBytes !== undefined && isAttachmentUploadAdmissionError(error)) {
             throw error;
           }
           if (isSyncRemoteMutationFenceError(error) || core.isDropboxConflictError(error)) {
@@ -1486,6 +1530,19 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       if (attachment.kind !== 'file') continue;
       if (attachment.deletedAt) continue;
       if (!attachment.cloudKey) continue;
+      if (
+        !options.activationProbe
+        && expectation.kind === 'absent'
+        && !recoverPendingUpload
+        && await adoptVerifiedDownloadTarget(attachment, `${attachmentsDir}${downloadFilename(attachment)}`)
+      ) {
+        await common.refreshBespokeAttachmentDownloadedContentStat(attachment, attachment.uri!);
+        recordPatch(attachment);
+        continue;
+      }
+      if (!options.activationProbe && options.transferAdmission?.has(attachment, 'download')) continue;
+
+      if (!options.activationProbe && files.getWebdavDownloadBackoff(attachment.id)) continue;
       if (!options.activationProbe && downloadCount >= DROPBOX_ATTACHMENT_MAX_DOWNLOADS_PER_SYNC) {
         files.logAttachmentInfo('Dropbox attachment download limit reached', {
           limit: String(DROPBOX_ATTACHMENT_MAX_DOWNLOADS_PER_SYNC),
@@ -1493,6 +1550,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         break;
       }
       downloadCount += 1;
+      if (!options.activationProbe) options.transferAdmission?.record(attachment, 'download');
 
       const cloudKey = attachment.cloudKey;
       try {
@@ -1509,18 +1567,17 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           fetcher,
           options.resolveAccessToken,
         );
-        // Decrypt before hashing/writing: `fileHash` is plaintext-domain and the local
-        // attachments directory always holds plaintext.
+
+
         const bytes = await common.openAttachmentBytesFromDownload(
           data instanceof ArrayBuffer ? new Uint8Array(data) : new Uint8Array(data as ArrayBuffer),
           options.material,
           cloudKey,
         );
         await validateAttachmentHash(attachment, bytes);
-        const filename = cloudKey.split('/').pop() || `${attachment.id}${extractExtension(attachment.title)}`;
         const targetUri = resolveAttachmentDownloadTargetPath(
           attachment,
-          `${attachmentsDir}${filename}`,
+          `${attachmentsDir}${downloadFilename(attachment)}`,
           expectation,
         );
         assertDropboxNotAborted(options.signal);
@@ -1541,6 +1598,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
         attachment.uri = targetUri;
         attachment.localStatus = 'available';
+        if (!options.activationProbe) files.clearWebdavDownloadBackoff(attachment.id);
         await common.refreshBespokeAttachmentDownloadedContentStat(attachment, targetUri);
         recordPatch(attachment);
         reportProgress(attachment.id, 'download', bytes.length, bytes.length, 'completed');
@@ -1550,11 +1608,17 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
         if (
           expectation.kind === 'absent'
-          && !recoverPendingUpload
           && core.isDropboxFileNotFoundError(error)
           && attachment.cloudKey
         ) {
-          if (markAttachmentUnrecoverable(attachment)) {
+          if (!options.activationProbe) {
+            files.setWebdavDownloadBackoff(attachment.id, { status: 404 });
+            files.logAttachmentInfo('Dropbox attachment not found; row kept', {
+              id: attachment.id,
+              releaseCheck: 'v1.3.8/attachment-not-found-kept',
+            });
+          }
+          if (!recoverPendingUpload && handleRemoteAttachmentNotFound(attachment, options.activationProbe === true)) {
             recordPatch(attachment);
           }
         }
@@ -1578,15 +1642,25 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       }
     }
 
-    // Same rule as WebDAV: only a pass whose presence proof ran to the end may advance the
-    // stamp, so a listing the server could not answer retries next cycle instead of parking
-    // the repair for a day. Never stamped for an activation probe, whose subject is the
-    // candidate configuration rather than the committed one the stamp names.
+
     if (reconcilePresence && presenceProven && !options.activationProbe) {
       await files.markAttachmentPresenceReconciled();
     }
 
     return foldPatches();
+  };
+
+  const syncDropboxAttachments = async (...args: Parameters<typeof runDropboxAttachmentPass>): Promise<AppData | false> => {
+    try { return await runDropboxAttachmentPass(...args); }
+    catch (error) {
+      if (maxDropboxBufferedUploadBytes !== undefined && isAttachmentUploadAdmissionError(error)) {
+        try { files.logAttachmentWarn('Dropbox host upload admission refused', undefined, {
+          releaseCheck: 'v1.3.9/ios-dropbox', operation: 'attachment-upload', outcome: 'refused',
+        }); } catch { }
+        throw new Error('Dropbox attachment upload cannot be admitted by this host transport');
+      }
+      throw error;
+    }
   };
 
   const syncFileAttachments = async (
@@ -1596,8 +1670,10 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     options: {
       activationProbe?: boolean;
       phase?: 'prepare' | 'post-merge';
-      /** #1056: seal bytes before they land in the sync folder. Null = encryption off. */
+
       material?: SyncKeyMaterial | null;
+
+      transferAdmission?: AttachmentTransferAdmission;
     } = {}
   ): Promise<AppData | false> => {
     class FileSyncGenerationIntegrityError extends Error {
@@ -1609,12 +1685,11 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
     }
 
     assertAttachmentSyncNotAborted(signal);
+    await common.assertEncryptionPosture(options.material);
     const syncDir = await files.resolveFileSyncDir(syncPath);
     if (!syncDir) return false;
 
-    // The folder lease is already held by the sync cycle. Recover only exact
-    // scratch paths durably reserved by this device; never infer ownership by
-    // scanning the shared attachments directory.
+
     if (syncDir.type === 'file') {
       await installer.recoverFileSyncAttachmentPublications(syncDir.attachmentsDirUri);
     }
@@ -1633,41 +1708,123 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       }
     };
 
-    // Memoized across the whole pass: every attachment that needs a SAF lookup this round shares
-    // one directory listing rather than re-reading it per attachment.
+
     let safEntriesByName: Map<string, string> | null = null;
+
+    let safEntrySizes = new Map<string, number | null>();
+    let safEntryDirectories = new Set<string>();
     const refreshSafEntriesByName = async (): Promise<Map<string, string>> => {
       const inventory = await files.inspectSafDirectoryEntriesByName(syncDir.attachmentsDirUri);
       if (inventory.status === 'unreadable') {
         throw new Error('SAF attachment inventory is unreadable');
       }
       safEntriesByName = inventory.entries;
+      safEntrySizes = inventory.sizes;
+      safEntryDirectories = inventory.directories;
       return inventory.entries;
     };
     const getSafEntriesByName = async (): Promise<Map<string, string>> => (
       safEntriesByName ?? refreshSafEntriesByName()
     );
+
+
+    type ListedEntry = { uri: string; size: () => Promise<number | null>; directory: () => Promise<boolean> };
+    const statPathEntry = (uri: string) => fs.getInfo(uri).catch((): { exists?: boolean; isDirectory?: boolean; size?: number } => ({}));
+    const listFolder = async (dirUri: string, top: boolean): Promise<Map<string, ListedEntry>> => {
+      const listed = new Map<string, ListedEntry>();
+      if (syncDir.type === 'saf') {
+        const inventory = top ? null : await files.inspectSafDirectoryEntriesByName(dirUri);
+        if (inventory?.status === 'unreadable') return listed;
+        const entries = top ? await getSafEntriesByName() : inventory!.status === 'available' ? inventory!.entries : new Map<string, string>();
+        const sizes = top ? safEntrySizes : inventory?.status === 'available' ? inventory.sizes : new Map<string, number | null>();
+        const folders = top ? safEntryDirectories : inventory?.status === 'available' ? inventory.directories : new Set<string>();
+        for (const [name, uri] of entries) {
+          listed.set(name, { uri, size: async () => sizes.get(name) ?? null, directory: async () => folders.has(name) });
+        }
+      } else {
+        const base = dirUri.endsWith('/') ? dirUri : `${dirUri}/`;
+        for (const name of await fs.readDirectory(base)) {
+          const uri = `${base}${name}`;
+          listed.set(name, {
+            uri,
+            size: async () => { const info = await statPathEntry(uri); return info.exists && typeof info.size === 'number' ? info.size : null; },
+            directory: async () => (await statPathEntry(uri)).isDirectory === true,
+          });
+        }
+      }
+      return listed;
+    };
+    const isRecoveryFolderName = (name: string) => (
+      name.startsWith('.mindwtr-encryption-stage-') || name.startsWith('.mindwtr-encryption-quarantine-')
+    );
+    const isTransitionScratch = (name: string) => name.includes('.mindwtr-et-') || name.endsWith('.enctransition');
+
+
+    const isNotAttachment = (name: string) => name === '.mindwtr-attachment-installer.lock' || isTransitionScratch(name) || isRecoveryFolderName(name);
+
+    const isEntryGoneError = (error: unknown): boolean => {
+      const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code.toUpperCase() : '';
+      if (code === 'ENOENT' || code === 'ERR_FILE_NOT_FOUND') return true;
+      return /\bENOENT\b|no such file or directory|FileNotFoundException|missing file/i.test(error instanceof Error ? error.message : String(error ?? ''));
+    };
+    const sortedNames = (listed: Map<string, ListedEntry>) => [...listed.keys()].sort(compareSyncTransitionEntryNames);
+    let folderProvenPlaintext = false;
+    const assertFolderHoldsNoCiphertext = async (): Promise<void> => {
+      if (options.material || folderProvenPlaintext) return;
+      const top = await listFolder(syncDir.attachmentsDirUri, true);
+      const plaintextSizes = new Map<string, number | null>();
+      for (const item of [...appData.tasks, ...appData.projects]) {
+        for (const attachment of item.attachments ?? []) {
+          if (attachment.kind !== 'file' || !attachment.cloudKey) continue;
+          plaintextSizes.set(remoteFilenameFor(attachment.cloudKey, attachment), typeof attachment.size === 'number' ? attachment.size : null);
+        }
+      }
+      const coreOrder = sortedNames(top).filter((name) => !isNotAttachment(name));
+      const judged = new Map<string, ListedEntry>();
+      for (const name of [coreOrder[0], coreOrder[coreOrder.length - 1], ...coreOrder.filter((each) => plaintextSizes.has(each))]) {
+        if (name !== undefined) judged.set(name, top.get(name)!);
+      }
+
+      let folder = top;
+      let prefix = '';
+      for (let depth = 0; depth < 8; depth += 1) {
+        const first = sortedNames(folder).find((name) => !isNotAttachment(name));
+        if (first === undefined) break;
+        const entry = folder.get(first)!;
+        if (!(await entry.directory())) {
+          judged.set(`${prefix}${first}`, entry);
+          break;
+        }
+        folder = await listFolder(entry.uri, false);
+        prefix = `${prefix}${first}/`;
+      }
+      for (const [name, entry] of judged) {
+        assertAttachmentSyncNotAborted(signal);
+        const plaintextSize = plaintextSizes.get(name);
+        if (typeof plaintextSize === 'number' && await entry.size() === plaintextSize) continue;
+
+        if (await entry.directory()) continue;
+
+        const head = await fs.readBytesRange(entry.uri, 0, 64).catch((error: unknown) => {
+          if (isEntryGoneError(error)) return null;
+          throw error;
+        });
+        if (!head || inspectSyncArtifact(head).kind === 'plaintext') continue;
+        files.logAttachmentWarn('File Sync attachment upload refused: the folder holds encrypted attachments', undefined, {
+          releaseCheck: 'v1.3.8/file-partly-encrypted-upload',
+        });
+        throw new SyncEncryptionPartlyEncryptedError();
+      }
+      folderProvenPlaintext = true;
+    };
     const remoteFilenameFor = (cloudKey: string, attachment: { id: string; title: string }): string =>
       cloudKey.split('/').pop() || `${attachment.id}${extractExtension(attachment.title)}`;
 
-    // File-backend-specific pre-pass, interleaving two things per attachment (matching this
-    // backend's pre-lifecycle shape exactly): the shared local-migration step, then a
-    // reconciliation check unique to this backend — unlike the other backends, an already
-    // cloudKey'd attachment isn't assumed to still be on the remote, since this backend syncs to a
-    // plain folder a user could have edited directly. So every local, existing attachment gets its
-    // remote presence checked here regardless of cloudKey state; if missing, clearing cloudKey
-    // lets the lifecycle below re-upload it through its normal hasCloudCopy-false path.
-    // The remote-presence half of the pre-pass below is periodic, not per-cycle: it can only
-    // discover a file removed from the sync folder behind the app's back, and paying two native
-    // stats per attachment on every idle cycle to re-learn that nothing moved is the local
-    // half of audit F3. The local-migration half is NOT gated — an unmigrated attachment is
-    // real pending work that `hasPendingAttachmentSyncWork` reports on every cycle.
-    // An activation probe must prove the candidate folder holds every object right now, so it
-    // always reconciles and never stamps (the stamp names the committed configuration).
+
     const reconcilePresence = options.activationProbe || await files.isAttachmentPresenceReconciliationDue();
     const migrateAttachmentLocally = files.createAttachmentLocalMigrationLimiter();
-    // Both steps write only to a per-attachment working copy, recorded here and put back into
-    // `attachmentsById` so the lifecycle below reads the pre-pass's values.
+
+
     const allPatches = new Map<string, Attachment>();
     for (const original of attachmentsById.values()) {
       assertAttachmentSyncNotAborted(signal);
@@ -1726,6 +1883,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       attachmentsById,
       getLocalFilePresence: files.getLocalAttachmentPresence,
       deferUploads: options.phase === 'prepare',
+      admission: options.activationProbe ? undefined : options.transferAdmission,
       getLocalFileStat: (path) => files.statAttachmentFile(path),
       computeLocalFileHash: (path) => computeManagedAttachmentFileHash(path),
       maxBufferedUploadBytes: core.maxFileSyncBufferedPlaintextBytes(),
@@ -1733,12 +1891,10 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       isFatalError: (error) => (
         isAttachmentSyncAbortError(error, signal)
         || isAttachmentUploadAdmissionError(error)
+        || isSyncEncryptionPartlyEncryptedError(error)
       ),
-      // Normal background sync leaves remote-only files for on-demand fetch. An
-      // activation probe is different: its cloned snapshot must prove that every
-      // referenced object exists before settings commit. Marking the clone
-      // available is only the proof signal consumed by the shared probe; neither
-      // localStatus nor this clone is persisted.
+
+
       onDownload: async (attachment, expectation) => {
         if (!attachment.cloudKey) return false;
         const filename = remoteFilenameFor(attachment.cloudKey, attachment);
@@ -1755,7 +1911,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
         const remoteExists = remotePresence === 'present';
         if (
-          (attachment.pendingContentUpload === true || expectation.kind === 'present')
+          (attachment.pendingContentUpload === true || expectation.kind === 'present'
+            || (host.eagerFileSyncDownloads === true && !options.activationProbe))
           && remoteUri
           && remoteExists
         ) {
@@ -1816,14 +1973,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
         }
         if (!options.activationProbe) return false;
         if (!remoteExists) {
-          // A blob the folder does not hold yet is not a verdict on File Sync: a
-          // replicator (Syncthing, a mounted drive) can deliver it after the
-          // switch. Keep the key and leave the record missing so core's
-          // activation proof defers it (its `backend === 'file'` accept path
-          // needs the key to still be there), exactly as the desktop backend
-          // does. Clearing the key here turned that path into a refusal on
-          // every phone while the same folder activated on the desktop
-          // (2026-09-06 feedback).
+
+
           files.logAttachmentWarn('File Sync activation left an attachment the folder does not hold yet', undefined, {
             releaseCheck: 'v1.3.0/mobile-file-activation-absent-blob',
           });
@@ -1835,6 +1986,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
       onDownloadError: () => {},
       onUpload: async (attachment, localPath, snapshot) => {
         if (!snapshot) throw new Error('Immutable attachment upload snapshot is unavailable');
+        await assertFolderHoldsNoCiphertext();
         const cloudKey = buildFileSyncGenerationCloudKey(attachment, snapshot.fileHash);
         const recordPublishedGeneration = (): void => {
           attachment.cloudKey = cloudKey;
@@ -1874,8 +2026,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             throw new Error('File Sync attachment generation is unreadable');
           }
           if (initialPresence === 'confirmed-not-found') {
-            // Manual removal of the corrupt canonical generation is an explicit
-            // recovery action; do not keep its bounded collision history latched.
+
+
             await installer.clearFileSyncAttachmentPublicationRecovery(targetUri);
           }
           if (initialPresence === 'present') {
@@ -1900,9 +2052,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             await installer.abandonFileSyncAttachmentPublication(reservation).catch(() => undefined);
             throw error;
           }
-          // No catch from here on: the durable exact-path reservation owns the verified
-          // stage. The next locked cycle removes it before retry; corrupt canonical
-          // collisions also retain a bounded device-local attempt count.
+
+
           const currentPresence = await files.getLocalAttachmentPresence(targetUri);
           if (currentPresence === 'unreadable') {
             throw new Error('File Sync attachment generation is unreadable');
@@ -1976,7 +2127,7 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
             }
             if (!targetUri) throw new Error('SAF attachment target creation failed');
             invocationOwnedTarget = targetUri;
-            if (getSafLeafName(targetUri) !== filename) {
+            if (await getSafDocumentName(saf, targetUri) !== filename) {
               await fs.delete(targetUri).catch(() => undefined);
               invocationOwnedTarget = null;
               const peerTarget = (await refreshSafEntriesByName()).get(filename) ?? null;
@@ -2000,8 +2151,8 @@ export const createMobileAttachmentBackends = (host: MobileAttachmentBackendsHos
           }
         }
         recordPublishedGeneration();
-        // localStatus is already 'available' here: onUpload only runs when the lifecycle's own
-        // existsLocally check just passed, which is what set it.
+
+
         return true;
       },
       onUploadError: (attachment, error) => {

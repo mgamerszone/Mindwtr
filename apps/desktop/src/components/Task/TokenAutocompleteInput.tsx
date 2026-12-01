@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FocusEventHandler, KeyboardEventHandler, RefObject } from 'react';
 
 import { cn } from '../../lib/utils';
+import { isImeComposing } from '../../lib/ime';
 import {
     rankAutocompleteTokens,
     stripTokenPrefix,
@@ -84,6 +85,7 @@ export function TokenAutocompleteInput({
     const mergedRef = inputRef ?? localRef;
     const listboxId = useId();
     const valueRef = useRef(value);
+    const blurTimeoutRef = useRef<number | null>(null);
     const [segment, setSegment] = useState<TokenSegment | null>(null);
     const [selectedIndex, setSelectedIndex] = useState(NO_ACTIVE_OPTION);
 
@@ -99,6 +101,10 @@ export function TokenAutocompleteInput({
     useEffect(() => {
         valueRef.current = value;
     }, [value]);
+
+    useEffect(() => () => {
+        if (blurTimeoutRef.current !== null) window.clearTimeout(blurTimeoutRef.current);
+    }, []);
 
     useEffect(() => {
         if (selectedIndex >= options.length) {
@@ -152,10 +158,7 @@ export function TokenAutocompleteInput({
     };
 
     const handleKeyDown: KeyboardEventHandler<HTMLInputElement> = (event) => {
-        if (event.nativeEvent.isComposing || event.key === 'Process') {
-            onKeyDown?.(event);
-            return;
-        }
+        if (isImeComposing(event)) return;
 
         if (hasOptions) {
             if (event.key === 'ArrowDown') {
@@ -208,8 +211,12 @@ export function TokenAutocompleteInput({
                 }}
                 onSelect={(event) => updateSegment(event.currentTarget)}
                 onBlur={(event) => {
+                    if (blurTimeoutRef.current !== null) window.clearTimeout(blurTimeoutRef.current);
+                    blurTimeoutRef.current = window.setTimeout(() => {
+                        blurTimeoutRef.current = null;
+                        closeOptions();
+                    }, 250);
                     onBlur?.(event);
-                    window.setTimeout(() => closeOptions(), 250);
                 }}
                 placeholder={placeholder}
                 role="combobox"

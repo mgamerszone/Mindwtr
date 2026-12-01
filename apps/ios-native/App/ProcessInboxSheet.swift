@@ -1,45 +1,40 @@
 import SwiftUI
+import UIKit
 
 struct ProcessInboxSheet: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var focusedField: String?
     @State private var notesOpen = false
     @State private var pickingField: String?
     @State private var pickedDate = Date()
+    @State private var pickingTime = false
 
     private var view: CoreObject { model.processInboxView }
-    private var capture: CoreObject { view.object("capture") }
     private var enabled: Bool { model.processInboxControlsEnabled }
+    private var ui: ProcessInboxUI {
+        ProcessInboxUI(model: model, palette: palette, focus: $focusedField,
+                       pickDate: { row, time in presentDatePicker(row, time: time) })
+    }
 
     var body: some View {
+        ZStack {
+            processingContent.accessibilityHidden(!model.processInboxAIAnswer.isEmpty)
+            if let ownerID = model.processInboxAIAnswerID, !model.processInboxAIAnswer.isEmpty {
+                ProcessInboxAIDialog(ui: ui, ownerID: ownerID)
+            }
+        }
+    }
+
+    private var processingContent: some View {
         VStack(spacing: 0) {
-            header
+            ProcessInboxHeader(ui: ui)
+            if !model.processInboxUndoLabel.isEmpty { ProcessInboxUndo(ui: ui) }
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    if view.isEmpty { completed }
-                    else {
-                        captureCard
-                        if !view.text("question").isEmpty {
-                            Text(view.text("question")).rnFont(20, .bold)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityAddTraits(.isHeader)
-                        }
-                        if !view.text("hint").isEmpty {
-                            Text(view.text("hint")).rnFont(14).foregroundStyle(palette.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        choices
-                        if !view.object("dateRow").isEmpty { dateRow(view.object("dateRow")) }
-                        if !view.object("delegate").isEmpty { delegateSection }
-                        if view.flag("projectFirst") { projectSection; contextsSection }
-                        else { contextsSection; projectSection }
-                        if !view.object("somedaySections").isEmpty { somedaySection }
-                        if !view.object("moreOptions").isEmpty { moreOptions }
-                        footer
-                    }
-                    messages
+                    if view.isEmpty { ProcessInboxCompleted(ui: ui) }
+                    else { ProcessInboxSteps(ui: ui, notesOpen: $notesOpen) }
+                    ProcessInboxMessages(ui: ui)
                     if model.busy { ProgressView().frame(maxWidth: .infinity).padding(12) }
                 }
                 .frame(maxWidth: 640, alignment: .leading)
@@ -54,13 +49,162 @@ struct ProcessInboxSheet: View {
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isModal)
         .accessibilityAction(.escape) { Task { await model.closeProcessInbox() } }
-        .onChange(of: view.text("taskId")) { _ in notesOpen = false }
+        .onChange(of: view.text("taskId")) { _ in notesOpen = false; pickingField = nil }
+        .onChange(of: pickingField) { field in if field != nil { model.retireProcessInboxAI() } }
+        .onDisappear { model.retireProcessInboxAI() }
         .sheet(isPresented: Binding(get: { pickingField != nil }, set: { if !$0 { pickingField = nil } })) {
             datePickerSheet
         }
     }
 
-    private var header: some View {
+    private func presentDatePicker(_ row: CoreObject, time: Bool) {
+        guard enabled else { return }
+        let raw = row.text("date")
+        if raw.count >= 10 {
+            let day = String(raw.prefix(10))
+            let parts = day.split(separator: "-").compactMap { Int($0) }
+            if parts.count == 3 {
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = .current
+                pickedDate = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) ?? Date()
+            }
+        } else { pickedDate = Date() }
+        pickingTime = time
+        let clock = row.object("time")
+        if time, let hour = clock["hour"] as? Int, let minute = clock["minute"] as? Int {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .current
+            pickedDate = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: pickedDate) ?? pickedDate
+        }
+        pickingField = row.text("field")
+    }
+
+    private var datePickerSheet: some View {
+        VStack(spacing: 16) {
+            if pickingTime {
+                DatePicker("", selection: $pickedDate, displayedComponents: .hourAndMinute)
+                    .datePickerStyle(.wheel).labelsHidden()
+                    .accessibilityLabel(model.label("calendar.changeTime"))
+                    .accessibilityIdentifier("process-inbox-time-picker")
+            } else {
+                DatePicker("", selection: $pickedDate, displayedComponents: .date)
+                    .datePickerStyle(.graphical).labelsHidden()
+                    .accessibilityIdentifier("process-inbox-date-picker")
+            }
+            Button(model.label("common.done")) {
+                guard let field = pickingField else { return }
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = .current
+                let edit: CoreObject
+                if pickingTime {
+                    let parts = calendar.dateComponents([.hour, .minute], from: pickedDate)
+                    guard let hour = parts.hour, let minute = parts.minute else { return }
+                    edit = ["type": "setTime", "field": field, "value": String(format: "%02d:%02d", hour, minute)]
+                } else {
+                    let parts = calendar.dateComponents([.year, .month, .day], from: pickedDate)
+                    guard let year = parts.year, let month = parts.month, let day = parts.day else { return }
+                    edit = ["type": "setPickedDate", "field": field, "day": String(format: "%04d-%02d-%02d", year, month, day)]
+                }
+                pickingField = nil
+                Task { await model.editProcessInbox(edit) }
+            }
+            .rnFont(15, .semibold).frame(minHeight: 44).disabled(!enabled)
+            .accessibilityIdentifier(pickingTime ? "process-inbox-time-confirm" : "process-inbox-date-confirm")
+            Button(model.label("common.cancel"), role: .cancel) { pickingField = nil }
+                .rnFont(15).frame(minHeight: 44)
+                .accessibilityIdentifier(pickingTime ? "process-inbox-time-cancel" : "process-inbox-date-cancel")
+        }
+        .padding(20)
+        .presentationDetents([.medium, .large])
+    }
+}
+
+private struct ProcessInboxUI {
+    let model: CoreModel
+    let palette: AppPalette
+    let focus: FocusState<String?>.Binding
+    let pickDate: (CoreObject, Bool) -> Void
+}
+
+@MainActor private protocol ProcessInboxPart: View {
+    var ui: ProcessInboxUI { get }
+}
+
+private extension ProcessInboxPart {
+    var model: CoreModel { ui.model }
+    var palette: AppPalette { ui.palette }
+    var view: CoreObject { model.processInboxView }
+    var enabled: Bool { model.processInboxControlsEnabled }
+
+    func choiceSymbol(_ icon: String) -> String {
+        switch icon {
+        case "done": return "checkmark.circle"
+        case "project": return "folder"
+        case "later": return "clock"
+        case "delegate": return "person"
+        case "someday": return "arrow.up.circle"
+        case "incubate": return "calendar.badge.clock"
+        case "reference": return "book"
+        case "trash": return "trash"
+        default: return "chevron.right"
+        }
+    }
+
+    func textInput(_ field: String, label: String, multiline: Bool = false) -> some View {
+        TextField(label, text: Binding(
+            get: { model.processInboxInputs[field] ?? "" },
+            set: { model.setProcessInboxInput(field, $0) }), axis: multiline ? .vertical : .horizontal)
+            .rnFont(15)
+            .lineLimit(multiline ? 2...5 : 1...1)
+            .focused(ui.focus, equals: field)
+            .padding(12).frame(maxWidth: .infinity, minHeight: 44)
+            .background(palette.input, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
+
+            .disabled(!enabled)
+            .contentShape(Rectangle())
+            .onTapGesture { if enabled { ui.focus.wrappedValue = field } }
+            .accessibilityLabel(label)
+    }
+
+    func options(_ values: [CoreObject], prefix: String, offset: Int = 0) -> some View {
+        AppChipFlow {
+            ForEach(values.indices, id: \.self) { index in
+                ProcessInboxOption(ui: ui, value: values[index], id: prefix + "-\(offset + index)")
+            }
+        }
+    }
+
+    func actionButton(_ title: String, id: String, requiresControls: Bool = true, active: Bool = true,
+                      action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).rnFont(14, .semibold).foregroundStyle(palette.tint)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12).frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled((requiresControls && !enabled) || !active)
+        .accessibilityIdentifier(id)
+    }
+
+    func primaryButton(_ title: String, id: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title).rnFont(15, .semibold).foregroundStyle(palette.onTint)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .padding(.horizontal, 14)
+                .background(palette.tint, in: RoundedRectangle(cornerRadius: 10))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(id == "process-inbox-finish" ? !model.processInboxCloseEnabled : !enabled)
+        .accessibilityIdentifier(id)
+    }
+}
+
+private struct ProcessInboxHeader: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
         let layout = dynamicTypeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
             : AnyLayout(HStackLayout(spacing: 8))
@@ -83,6 +227,13 @@ struct ProcessInboxSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if !view.isEmpty {
+                Button { Task { await model.openProcessInboxTaskEditor() } } label: {
+                    Image(systemName: "pencil").font(.system(size: 18, weight: .semibold))
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(!enabled)
+                .accessibilityLabel(model.label("common.edit"))
+                .accessibilityIdentifier("process-inbox-edit")
                 Button { Task { await model.changeProcessInboxMode() } } label: {
                     Text(view.text("modeToggleLabel")).rnFont(13, .semibold)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
@@ -101,19 +252,75 @@ struct ProcessInboxSheet: View {
         .background(palette.card)
         .overlay(alignment: .bottom) { palette.border.frame(height: 0.5) }
     }
+}
 
-    private var captureCard: some View {
+private struct ProcessInboxUndo: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(model.processInboxToast).rnFont(13).foregroundStyle(palette.success)
+            actionButton(model.processInboxUndoLabel, id: "process-inbox-undo",
+                         requiresControls: false, active: model.processInboxUndoEnabled) {
+                Task { await model.undoProcessInboxDecision() }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20).padding(.vertical, 8)
+    }
+}
+
+private struct ProcessInboxSteps: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    @Binding var notesOpen: Bool
+
+    var body: some View {
+        ProcessInboxCaptureCard(ui: ui, notesOpen: $notesOpen)
+        if !view.text("question").isEmpty {
+            Text(view.text("question")).rnFont(20, .bold)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+        }
+        if !view.text("hint").isEmpty {
+            Text(view.text("hint")).rnFont(14).foregroundStyle(palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        ProcessInboxChoices(ui: ui)
+        if !view.object("dateRow").isEmpty { ProcessInboxDateRow(ui: ui, row: view.object("dateRow")) }
+        if !view.object("delegate").isEmpty { ProcessInboxDelegateSection(ui: ui) }
+        if view.flag("projectFirst") { ProcessInboxProjectSection(ui: ui); contextsSection }
+        else { contextsSection; ProcessInboxProjectSection(ui: ui) }
+        if !view.object("somedaySections").isEmpty { ProcessInboxSomedaySection(ui: ui) }
+        if !view.object("moreOptions").isEmpty { ProcessInboxMoreOptions(ui: ui) }
+        ProcessInboxFooter(ui: ui)
+    }
+
+    @ViewBuilder private var contextsSection: some View {
+        let contexts = view.object("contexts")
+        if !contexts.isEmpty { ProcessInboxTokenSection(ui: ui, tokens: contexts, kind: "context") }
+    }
+}
+
+private struct ProcessInboxCaptureCard: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    @Binding var notesOpen: Bool
+    private var capture: CoreObject { view.object("capture") }
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if !capture.text("returningLabel").isEmpty {
-                Text(capture.text("returningLabel")).rnFont(12, .semibold).foregroundStyle(palette.secondary)
-                    .accessibilityIdentifier("process-inbox-returning")
+                HStack(spacing: 6) {
+                    Image(systemName: choiceSymbol("incubate")).font(.system(size: 13)).accessibilityHidden(true)
+                    Text(capture.text("returningLabel")).rnFont(12, .semibold)
+                        .accessibilityIdentifier("process-inbox-returning")
+                }
+                .foregroundStyle(palette.secondary)
             }
             textInput("title", label: capture.text("titleLabel"), multiline: true)
                 .accessibilityIdentifier("process-inbox-title")
             if !capture.objects("similarTasks").isEmpty {
                 Text(capture.text("similarTasksLabel")).rnFont(12, .semibold).foregroundStyle(palette.secondary)
-                ForEach(capture.objects("similarTasks").indices, id: \.self) { index in
-                    let task = capture.objects("similarTasks")[index]
+                ForEach(Array(capture.objects("similarTasks").enumerated()), id: \.offset) { index, task in
                     VStack(alignment: .leading, spacing: 2) {
                         Text(task.text("title")).rnFont(13)
                         Text(task.text("meta")).rnFont(11).foregroundStyle(palette.secondary)
@@ -136,6 +343,29 @@ struct ProcessInboxSheet: View {
             .buttonStyle(.plain)
             .accessibilityValue(notesOpen ? model.label("markdown.collapse") : model.label("markdown.expand"))
             .accessibilityIdentifier("process-inbox-notes-toggle")
+            if !view.object("aiClarify").isEmpty {
+                if model.processInboxAIWorking {
+                    HStack(spacing: 10) {
+                        ProgressView().accessibilityHidden(true)
+                        Text(view.object("aiClarify").text("working")).rnFont(14)
+                            .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("process-inbox-ai-working")
+                        Spacer(minLength: 8)
+                        Button(model.label("common.cancel")) { model.retireProcessInboxAI() }
+                            .frame(minWidth: 44, minHeight: 44).accessibilityIdentifier("process-inbox-ai-cancel")
+                    }.foregroundStyle(palette.tint)
+                } else {
+                    Button {
+                        _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        model.requestProcessInboxAI()
+                    } label: {
+                        Label(view.object("aiClarify").text("label"), systemImage: "sparkles").rnFont(14, .semibold)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).foregroundStyle(palette.tint).disabled(!model.processInboxAICanRequest)
+                    .accessibilityIdentifier("process-inbox-ai-clarify")
+                }
+            }
             if notesOpen {
                 textInput("description", label: capture.text("descriptionLabel"), multiline: true)
                     .accessibilityIdentifier("process-inbox-notes")
@@ -149,8 +379,66 @@ struct ProcessInboxSheet: View {
         .background(palette.card, in: RoundedRectangle(cornerRadius: 14))
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border, lineWidth: 1))
     }
+}
 
-    private var choices: some View {
+private struct ProcessInboxAIDialog: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    let ownerID: UUID
+
+    var body: some View {
+        let answer = model.processInboxAIAnswer
+        let toast = answer.object("toast"), isToast = answer.text("kind") == "toast"
+        let choices = answer.objects("choices")
+        return GeometryReader { geometry in
+            ZStack {
+                Color.black.opacity(0.35).ignoresSafeArea().onTapGesture { model.dismissProcessInboxAIAnswer() }.accessibilityHidden(true)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text(isToast ? toast.text("title") : answer.text("title")).rnFont(18, .bold)
+                            .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+                        if let message = (isToast ? toast["message"] : answer["message"]) as? String, !message.isEmpty {
+                            Text(message).rnFont(15).foregroundStyle(palette.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
+                        if isToast {
+                            Button(toast.object("action").text("label")) { model.openProcessInboxAISettings() }
+                                .rnFont(15, .semibold).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .accessibilityIdentifier("process-inbox-ai-settings")
+                            Button(model.label("common.cancel")) { model.dismissProcessInboxAIAnswer() }
+                                .rnFont(15).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .accessibilityIdentifier("process-inbox-ai-toast-dismiss")
+                        } else if answer.text("kind") == "alert" {
+                            Button(model.label("common.ok")) { model.dismissProcessInboxAIAnswer() }
+                                .rnFont(15, .semibold).frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .accessibilityIdentifier("process-inbox-ai-alert-dismiss")
+                        } else {
+                            ForEach(choices.indices, id: \.self) { index in
+                                Button { model.applyProcessInboxAIChoice(ownerID: ownerID, index: index) } label: {
+                                    Text(choices[index].text("label")).rnFont(15, choices[index].text("variant") == "primary" ? .semibold : .regular)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain).disabled(model.busy)
+                                .accessibilityIdentifier("process-inbox-ai-choice-\(index)")
+                            }
+                        }
+                    }.padding(20)
+                }
+                .frame(maxWidth: 520, maxHeight: max(160, geometry.size.height - 48))
+                .background(palette.card, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border, lineWidth: 1))
+                .padding(24).foregroundStyle(palette.tint)
+                .accessibilityIdentifier("process-inbox-ai-dialog")
+                .accessibilityAddTraits(.isModal)
+                .accessibilityAction(.escape) { model.dismissProcessInboxAIAnswer() }
+            }
+        }
+    }
+}
+
+private struct ProcessInboxChoices: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         VStack(spacing: 0) {
             let values = view.objects("choices")
             let ordinary = values.filter { !$0.flag("danger") }
@@ -197,25 +485,16 @@ struct ProcessInboxSheet: View {
             }
         }
     }
+}
 
-    private func choiceSymbol(_ icon: String) -> String {
-        switch icon {
-        case "done": return "checkmark.circle"
-        case "project": return "folder"
-        case "later": return "clock"
-        case "delegate": return "person"
-        case "someday": return "cloud"
-        case "incubate": return "leaf"
-        case "reference": return "bookmark"
-        case "trash": return "trash"
-        default: return "chevron.right"
-        }
-    }
+private struct ProcessInboxDateRow: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    let row: CoreObject
 
-    @ViewBuilder private func dateRow(_ row: CoreObject) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(row.text("label")).rnFont(15, .semibold)
-            Button { presentDatePicker(row) } label: {
+            Button { ui.pickDate(row, false) } label: {
                 HStack {
                     Image(systemName: "calendar").accessibilityHidden(true)
                     Text(row.text("display")).rnFont(14)
@@ -231,28 +510,46 @@ struct ProcessInboxSheet: View {
             .accessibilityLabel(row.text("label") + ": " + row.text("display"))
             .accessibilityIdentifier("process-inbox-date-" + row.text("field"))
             AppChipFlow {
+                let time = row.object("time")
+                if !time.isEmpty {
+                    Button { ui.pickDate(row, true) } label: {
+                        Label(time.text("label"), systemImage: "clock").rnFont(13, .semibold)
+                            .padding(.horizontal, 12).frame(minHeight: 44).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).disabled(!enabled)
+                    .accessibilityLabel(row.text("label") + ": " + time.text("label"))
+                    .accessibilityIdentifier("process-inbox-time-" + row.text("field"))
+                }
                 let quick = row.objects("quickDates")
                 ForEach(quick.indices, id: \.self) { index in
-                    option(quick[index], id: "process-inbox-date-" + row.text("field") + "-preset-\(index)")
+                    ProcessInboxOption(ui: ui, value: quick[index], id: "process-inbox-date-" + row.text("field") + "-preset-\(index)")
                 }
                 if !row.object("timeMode").isEmpty {
-                    option(row.object("timeMode"), id: "process-inbox-date-" + row.text("field") + "-time-mode")
+                    ProcessInboxOption(ui: ui, value: row.object("timeMode"), id: "process-inbox-date-" + row.text("field") + "-time-mode")
                 }
                 if !row.object("clear").isEmpty {
-                    option(row.object("clear"), id: "process-inbox-date-" + row.text("field") + "-clear")
+                    ProcessInboxOption(ui: ui, value: row.object("clear"), id: "process-inbox-date-" + row.text("field") + "-clear")
                 }
             }
         }
         .sectionCard(palette)
     }
+}
 
-    @ViewBuilder private var projectSection: some View {
+private struct ProcessInboxProjectSection: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
         let project = view.object("project")
         if !project.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
                 Text(project.text("title")).rnFont(16, .bold).accessibilityAddTraits(.isHeader)
                 if !project.text("areaLabel").isEmpty {
                     Text(project.text("areaLabel")).rnFont(13, .semibold).foregroundStyle(palette.secondary)
+                    if !project.text("inheritedArea").isEmpty {
+                        Text(project.text("inheritedArea")).rnFont(14)
+                    }
                     options(project.objects("areas"), prefix: "process-inbox-area")
                 }
                 let conversion = project.object("conversion")
@@ -275,7 +572,7 @@ struct ProcessInboxSheet: View {
                                 }
                                 .accessibilityIdentifier("process-inbox-extra-\(index)")
                             Button { Task { await model.editProcessInbox(rows[index].object("remove"), conversionAction: "remove", index: index) } } label: {
-                                Image(systemName: "xmark").frame(width: 44, height: 44)
+                                Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
                             }
                             .buttonStyle(.plain).disabled(!enabled)
                             .accessibilityLabel(conversion.text("removeActionLabel"))
@@ -289,8 +586,33 @@ struct ProcessInboxSheet: View {
                         Task { await model.decideProcessInbox("createProject") }
                     }
                 } else {
+                    Text(project.text("projectsLabel")).rnFont(13, .semibold).foregroundStyle(palette.secondary)
+                        .accessibilityAddTraits(.isHeader)
                     if !project.object("current").isEmpty {
-                        option(project.object("current"), id: "process-inbox-project-current")
+                        ProcessInboxOption(ui: ui, value: project.object("current"), id: "process-inbox-project-current")
+                        let sections = project.object("sections")
+                        if !sections.isEmpty {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text(sections.text("label")).rnFont(13, .semibold).foregroundStyle(palette.secondary)
+                                    .accessibilityAddTraits(.isHeader)
+                                options(sections.objects("options"), prefix: "process-inbox-section")
+                            }.padding(.leading, 16)
+                        }
+                    }
+                    let browse = project.object("browse")
+                    if !browse.isEmpty {
+                        let choices = browse.objects("options")
+                        let selected = choices.first { $0["selected"] as? Bool == true }?.text("label") ?? ""
+                        Menu {
+                            ForEach(choices.indices, id: \.self) { index in
+                                Button(choices[index].text("label")) {
+                                    Task { await model.editProcessInbox(choices[index].object("edit")) }
+                                }
+                            }
+                        } label: {
+                            Label("\(browse.text("label")): \(selected)", systemImage: "chevron.down")
+                                .rnFont(13).foregroundStyle(palette.secondary)
+                        }.disabled(!enabled).accessibilityIdentifier("process-inbox-browse-projects")
                     }
                     let search = project.object("search")
                     if !search.isEmpty {
@@ -308,14 +630,28 @@ struct ProcessInboxSheet: View {
                             }
                         }
                     }
-                    options(project.objects("projects"), prefix: "process-inbox-project")
+                    let projects = project.objects("projects")
+                    let deferredFrom = project.object("deferredFrom")
+                    let split = min(max(deferredFrom.number("index"), 0), projects.count)
+                    if deferredFrom.isEmpty || split == projects.count {
+                        options(projects, prefix: "process-inbox-project")
+                    } else {
+                        options(Array(projects[..<split]), prefix: "process-inbox-project")
+                        Text(deferredFrom.text("label")).rnFont(13, .semibold).foregroundStyle(palette.secondary)
+                            .accessibilityAddTraits(.isHeader).accessibilityIdentifier("process-inbox-deferred-projects")
+                        options(Array(projects[split...]), prefix: "process-inbox-project", offset: split)
+                    }
                 }
             }
             .sectionCard(palette)
         }
     }
+}
 
-    @ViewBuilder private var somedaySection: some View {
+private struct ProcessInboxSomedaySection: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         let section = view.object("somedaySections")
         if !section.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
@@ -325,8 +661,12 @@ struct ProcessInboxSheet: View {
             .sectionCard(palette)
         }
     }
+}
 
-    @ViewBuilder private var delegateSection: some View {
+private struct ProcessInboxDelegateSection: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         let delegate = view.object("delegate")
         if !delegate.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -335,7 +675,7 @@ struct ProcessInboxSheet: View {
                 textInput("delegateWho", label: delegate.text("whoLabel"))
                     .accessibilityIdentifier("process-inbox-delegate-who")
                 options(delegate.objects("whoSuggestions"), prefix: "process-inbox-delegate-person")
-                if !delegate.object("followUp").isEmpty { dateRow(delegate.object("followUp")) }
+                if !delegate.object("followUp").isEmpty { ProcessInboxDateRow(ui: ui, row: delegate.object("followUp")) }
                 if !delegate.object("request").text("message").isEmpty {
                     ShareLink(item: delegate.object("request").text("message"),
                               subject: Text(delegate.object("request").text("subject"))) {
@@ -349,13 +689,15 @@ struct ProcessInboxSheet: View {
             .sectionCard(palette)
         }
     }
+}
 
-    @ViewBuilder private var contextsSection: some View {
-        let contexts = view.object("contexts")
-        if !contexts.isEmpty { tokenSection(contexts, kind: "context") }
-    }
+private struct ProcessInboxTokenSection: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    let tokens: CoreObject
+    let kind: String
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    private func tokenSection(_ tokens: CoreObject, kind: String) -> some View {
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(tokens.text("title")).rnFont(15, .semibold)
             if !tokens.text("selectedContextsLabel").isEmpty {
@@ -394,8 +736,12 @@ struct ProcessInboxSheet: View {
         }
         .sectionCard(palette)
     }
+}
 
-    @ViewBuilder private var moreOptions: some View {
+private struct ProcessInboxMoreOptions: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         let more = view.object("moreOptions")
         if !more.isEmpty {
             VStack(alignment: .leading, spacing: 12) {
@@ -415,20 +761,25 @@ struct ProcessInboxSheet: View {
                     if !scheduling.isEmpty {
                         Text(scheduling.text("title")).rnFont(15, .bold)
                         ForEach(scheduling.objects("rows").indices, id: \.self) { index in
-                            dateRow(scheduling.objects("rows")[index])
+                            ProcessInboxDateRow(ui: ui, row: scheduling.objects("rows")[index])
                         }
                     }
                     let organization = more.object("organization")
-                    if !organization.isEmpty { organizationSection(organization) }
+                    if !organization.isEmpty { ProcessInboxOrganization(ui: ui, section: organization) }
                     let tags = more.object("tags")
-                    if !tags.isEmpty { tokenSection(tags, kind: "tag") }
+                    if !tags.isEmpty { ProcessInboxTokenSection(ui: ui, tokens: tags, kind: "tag") }
                 }
             }
             .sectionCard(palette)
         }
     }
+}
 
-    private func organizationSection(_ section: CoreObject) -> some View {
+private struct ProcessInboxOrganization: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    let section: CoreObject
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(section.text("title")).rnFont(15, .bold)
             if !section.text("priorityLabel").isEmpty {
@@ -451,8 +802,12 @@ struct ProcessInboxSheet: View {
             }
         }
     }
+}
 
-    private var footer: some View {
+private struct ProcessInboxFooter: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         VStack(spacing: 10) {
             if !view.text("fileIt").isEmpty {
                 primaryButton(view.text("fileIt"), id: "process-inbox-file") {
@@ -466,8 +821,12 @@ struct ProcessInboxSheet: View {
             }
         }
     }
+}
 
-    private var completed: some View {
+private struct ProcessInboxCompleted: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(model.inbox.object("empty").text("message").isEmpty ? model.label("common.done")
                  : model.inbox.object("empty").text("message"))
@@ -478,8 +837,12 @@ struct ProcessInboxSheet: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private var messages: some View {
+private struct ProcessInboxMessages: ProcessInboxPart {
+    let ui: ProcessInboxUI
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             let notice = model.processInboxNotice
             if !notice.isEmpty {
@@ -488,7 +851,7 @@ struct ProcessInboxSheet: View {
                     .foregroundStyle(notice.text("tone") == "error" ? palette.danger : palette.warning)
                     .accessibilityIdentifier("process-inbox-notice")
             }
-            if !model.processInboxToast.isEmpty {
+            if !model.processInboxToast.isEmpty && model.processInboxUndoLabel.isEmpty {
                 Text(model.processInboxToast).rnFont(13).foregroundStyle(palette.success)
                     .accessibilityIdentifier("process-inbox-toast")
             }
@@ -511,38 +874,19 @@ struct ProcessInboxSheet: View {
             }
         }
     }
+}
 
-    private func textInput(_ field: String, label: String, multiline: Bool = false) -> some View {
-        TextField(label, text: Binding(
-            get: { model.processInboxInputs[field] ?? "" },
-            set: { model.setProcessInboxInput(field, $0) }), axis: multiline ? .vertical : .horizontal)
-            .rnFont(15)
-            .lineLimit(multiline ? 2...5 : 1...1)
-            .focused($focusedField, equals: field)
-            .padding(12).frame(maxWidth: .infinity, minHeight: 44)
-            .background(palette.input, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
-            // Pure text reads leave controls enabled, so focus survives typing.
-            .disabled(!enabled)
-            .contentShape(Rectangle())
-            .onTapGesture { if enabled { focusedField = field } }
-            .accessibilityLabel(label)
-    }
+private struct ProcessInboxOption: ProcessInboxPart {
+    let ui: ProcessInboxUI
+    let value: CoreObject
+    let id: String
 
-    private func options(_ values: [CoreObject], prefix: String) -> some View {
-        AppChipFlow {
-            ForEach(values.indices, id: \.self) { index in
-                option(values[index], id: prefix + "-\(index)")
-            }
-        }
-    }
-
-    private func option(_ value: CoreObject, id: String) -> some View {
+    var body: some View {
         let selected = value.flag("selected")
         return Button { Task { await model.editProcessInbox(value.object("edit")) } } label: {
             HStack(spacing: 6) {
                 if !value.text("color").isEmpty {
-                    Circle().fill(Color(hex: value.text("color"))).frame(width: 8, height: 8)
+                    Circle().fill(palette.einkSafe(Color(hex: value.text("color")))).frame(width: 8, height: 8)
                 }
                 Text(value.text("label")).rnFont(13, .semibold)
                     .fixedSize(horizontal: false, vertical: true)
@@ -556,66 +900,6 @@ struct ProcessInboxSheet: View {
         .buttonStyle(.plain).disabled(!enabled)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(id)
-    }
-
-    private func actionButton(_ title: String, id: String, requiresControls: Bool = true, active: Bool = true,
-                              action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).rnFont(14, .semibold).foregroundStyle(palette.tint)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 12).frame(minHeight: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).disabled((requiresControls && !enabled) || !active)
-        .accessibilityIdentifier(id)
-    }
-
-    private func primaryButton(_ title: String, id: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title).rnFont(15, .semibold).foregroundStyle(palette.onTint)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .padding(.horizontal, 14)
-                .background(palette.tint, in: RoundedRectangle(cornerRadius: 10))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain).disabled(id == "process-inbox-finish" ? !model.processInboxCloseEnabled : !enabled)
-        .accessibilityIdentifier(id)
-    }
-
-    private func presentDatePicker(_ row: CoreObject) {
-        guard enabled else { return }
-        let raw = row.text("date")
-        if raw.count >= 10 {
-            let day = String(raw.prefix(10))
-            let parts = day.split(separator: "-").compactMap { Int($0) }
-            if parts.count == 3 {
-                var calendar = Calendar(identifier: .gregorian)
-                calendar.timeZone = .current
-                pickedDate = calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) ?? Date()
-            }
-        } else { pickedDate = Date() }
-        pickingField = row.text("field")
-    }
-
-    private var datePickerSheet: some View {
-        VStack(spacing: 16) {
-            DatePicker("", selection: $pickedDate, displayedComponents: .date)
-                .datePickerStyle(.graphical).labelsHidden()
-            Button(model.label("common.done")) {
-                guard let field = pickingField else { return }
-                var calendar = Calendar(identifier: .gregorian)
-                calendar.timeZone = .current
-                let components = calendar.dateComponents([.year, .month, .day], from: pickedDate)
-                guard let year = components.year, let month = components.month, let day = components.day else { return }
-                let selectedDay = String(format: "%04d-%02d-%02d", year, month, day)
-                pickingField = nil
-                Task { await model.editProcessInbox(["type": "setPickedDate", "field": field, "day": selectedDay]) }
-            }
-            .rnFont(15, .semibold).frame(minHeight: 44).disabled(!enabled)
-            .accessibilityIdentifier("process-inbox-date-confirm")
-        }
-        .padding(20)
-        .presentationDetents([.medium, .large])
     }
 }
 

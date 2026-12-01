@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -12,6 +11,7 @@ import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.absolutePadding
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -38,6 +38,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,26 +62,40 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
-/**
- * RN's Menu tab (the last tab): the lucide Menu glyph and core's `tab.menu`, in the tint while the More sheet is open.
- * A tap opens the sheet or closes it, as RN's tab does.
- */
+
 @Composable
 fun RowScope.MenuTab(model: InboxViewModel) {
-    val c = LocalTheme.current.colors
+    val theme = LocalTheme.current
+    val c = theme.colors
     val open = model.menu.sheet
     val color = if (open) c.tabIconSelected else c.tabIconDefault
+    val menuLabel = t("tab.menu")
+    val syncLabel = when (model.syncBadge.state) {
+        "syncing" -> t("settings.syncBadgeSyncing")
+        "healthy" -> t("settings.syncBadgeHealthy")
+        "attention" -> t("settings.syncBadgeWarning")
+        else -> null
+    }
     Column(
-        Modifier.weight(1f).fillMaxHeight().selectable(selected = open, role = Role.Tab, onClick = { model.menu.toggleSheet() }),
+        Modifier.weight(1f).fillMaxHeight().rnTabPress(open) { model.menu.toggleSheet() }
+            .then(if (theme.isEink && syncLabel != null) Modifier.semantics { contentDescription = "$menuLabel, $syncLabel" } else Modifier),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
         Box {
-            Icon(Lucide.Menu, null, tint = color, modifier = Modifier.size(if (open) 26.dp else 24.dp).fade(if (open) 1f else 0.8f))
-            // RN's menuSyncDot: the sync badge's color, top right of the glyph; hidden from TalkBack, as RN's is. Its opacity goes
-            // after the offset: a layer placed before it drew nothing on the phone.
+            Icon(Lucide.Menu, null, tint = color, modifier = Modifier.size(if (open) 26.dp else 24.dp).fade(if (open) 1f else RN_TAB_ICON_IDLE))
+
+
             coreColorOrNull(model.syncBadge.color)?.let { dot ->
-                Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-2).dp).size(7.dp).fade(0.85f).clip(CircleShape).background(dot)
-                    .border(1.5.dp, c.cardBg, CircleShape).clearAndSetSemantics { }.testTag("menu-sync-dot"))
+                val syncIcon = if (theme.isEink) when (model.syncBadge.state) {
+                    "syncing" -> SettingsLucide.RefreshCw
+                    "healthy" -> Lucide.Check
+                    "attention" -> Lucide.TriangleAlert
+                    else -> null
+                } else null
+                if (syncIcon != null) Icon(syncIcon, null, tint = c.text,
+                    modifier = Modifier.align(Alignment.TopEnd).offset(x = 8.dp, y = (-3).dp).size(14.dp).background(c.cardBg, CircleShape).clearAndSetSemantics { }.testTag("menu-sync-${model.syncBadge.state}"))
+                else Box(Modifier.align(Alignment.TopEnd).offset(x = 7.dp, y = (-2).dp).size(7.dp).fade(0.85f).clip(CircleShape).background(dot)
+                    .rnBorder(1.5.dp, c.cardBg, CircleShape).clearAndSetSemantics { }.testTag("menu-sync-dot"))
             }
         }
         Text(t("tab.menu"), style = rnText(10, if (open) 700 else 600, 12), color = color, maxLines = 1,
@@ -88,15 +103,10 @@ fun RowScope.MenuTab(model: InboxViewModel) {
     }
 }
 
-/** A sheet destination this app opens (core's `route` names a screen built here), or RN's look drawn disabled. */
+
 private fun JSONObject.icon(): ImageVector? = Ionicons.bySymbol[getString("icon")]
 
-/**
- * RN's More sheet (MoreNavigationSheet), over the list and above the tab bar: a dimmed backdrop that closes it, and a
- * card from the bottom with RN's handle, core's utilities row (Trash, Board, History, Settings), core's saved searches,
- * a divider, and core's tiles, three to a row. A destination this app builds opens it; the others keep RN's look but are
- * drawn dimmed and disabled (TalkBack hears "disabled"), never a dead tap. It slides up; a drag down past 72 closes it.
- */
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MoreSheet(model: InboxViewModel) = with(model.menu) {
@@ -113,9 +123,11 @@ fun MoreSheet(model: InboxViewModel) = with(model.menu) {
     Box(Modifier.fillMaxSize().testTag("more-sheet")) {
         val close = t("common.close")
         Box(Modifier.fillMaxSize().background(theme.sheetScrim).clickable(role = Role.Button) { dismiss() }.semantics { contentDescription = close })
-        val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        val frame = LocalMoreSheetFrame.current
+        val shape = if (frame == null) RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp) else RoundedCornerShape(24.dp)
         Column(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = (height * 0.82f).dp)
+            (if (frame == null) Modifier.align(Alignment.BottomCenter).fillMaxWidth().heightIn(max = (height * 0.82f).dp)
+            else Modifier.align(AbsoluteAlignment.BottomLeft).absolutePadding(left = frame.left.dp, bottom = frame.bottom.dp).width(frame.width.dp).heightIn(max = frame.maxHeight.dp))
                 .offset { IntOffset(0, offset.value.roundToInt()) }
                 .draggable(
                     state = rememberDraggableState { delta -> scope.launch { offset.snapTo((offset.value + delta).coerceAtLeast(0f)) } },
@@ -126,7 +138,7 @@ fun MoreSheet(model: InboxViewModel) = with(model.menu) {
                         else scope.launch { offset.animateTo(0f, tween(140)) }
                     },
                 )
-                .clip(shape).background(c.cardBg).border(1.dp, c.border, shape).pointerInput(Unit) { detectTapGestures { } }
+                .clip(shape).background(c.cardBg).rnBorder(1.dp, c.border, shape).pointerInput(Unit) { detectTapGestures { } }
                 .padding(start = 18.dp, end = 18.dp, top = 10.dp, bottom = 16.dp),
         ) {
             Box(Modifier.align(Alignment.CenterHorizontally).padding(bottom = 18.dp).size(44.dp, 5.dp).clip(RoundedCornerShape(3.dp)).background(c.border))
@@ -160,19 +172,20 @@ fun MoreSheet(model: InboxViewModel) = with(model.menu) {
     }
 }
 
-/** RN's MoreSheetTile: a bordered card, core's icon in its color on a 44 square, and core's display label. */
+
 @Composable
 private fun Tile(model: InboxViewModel, item: JSONObject, modifier: Modifier) {
-    val c = LocalTheme.current.colors
+    val theme = LocalTheme.current
+    val c = theme.colors
     val id = item.getString("id")
     val opens = model.menu.opens(id)
     val enabled = opens && model.menu.idle
     val shape = RoundedCornerShape(8.dp)
     val label = item.getString("label")
     Column(
-        modifier.fade(if (enabled) 1f else 0.45f).heightIn(min = 104.dp).clip(shape).background(c.cardBg).border(1.dp, c.border, shape)
-            // One accessibility node holds the label, the role and the state (a separate semantics node kept
-            // "enabled" on the labelled node, so TalkBack read a missing screen as a working button).
+        modifier.fade(if (enabled) 1f else 0.45f).heightIn(min = 104.dp).clip(shape).background(c.cardBg).rnBorder(1.dp, c.border, shape)
+
+
             .clearAndSetSemantics {
                 contentDescription = label; role = Role.Button
                 if (enabled) onClick { model.menu.openTile(id); true } else disabled()
@@ -182,25 +195,26 @@ private fun Tile(model: InboxViewModel, item: JSONObject, modifier: Modifier) {
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
         Box(Modifier.padding(bottom = 8.dp).size(44.dp).clip(shape).background(c.filterBg), contentAlignment = Alignment.Center) {
-            item.icon()?.let { Icon(it, null, tint = coreColorOrNull(item.getString("iconColor")) ?: c.tint, modifier = Modifier.size(24.dp)) }
+            item.icon()?.let { Icon(it, null, tint = theme.identityColorOrNull(item.getString("iconColor")) ?: c.tint, modifier = Modifier.size(24.dp)) }
         }
         Text(item.getString("displayLabel"), style = rnText(12, 700, 15), color = c.text, textAlign = TextAlign.Center, maxLines = 2,
             overflow = TextOverflow.Ellipsis)
     }
 }
 
-/** RN's MoreSheetCompactItem: core's icon (18, at 64%) over its display label, 10/700 in the secondary text color. */
+
 @Composable
 private fun CompactItem(model: InboxViewModel, item: JSONObject, modifier: Modifier) {
-    val c = LocalTheme.current.colors
+    val theme = LocalTheme.current
+    val c = theme.colors
     val id = item.getString("id")
     val opens = model.menu.opens(id)
     val enabled = opens && model.menu.idle
     val label = item.getString("label")
     Column(
         modifier.heightIn(min = 58.dp).clip(RoundedCornerShape(8.dp))
-            // One accessibility node holds the label, the role and the state (a separate semantics node kept
-            // "enabled" on the labelled node, so TalkBack read a missing screen as a working button).
+
+
             .clearAndSetSemantics {
                 contentDescription = label; role = Role.Button
                 if (enabled) onClick { model.menu.openTile(id); true } else disabled()
@@ -209,7 +223,7 @@ private fun CompactItem(model: InboxViewModel, item: JSONObject, modifier: Modif
             .padding(horizontal = 2.dp, vertical = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
     ) {
-        item.icon()?.let { Icon(it, null, tint = coreColorOrNull(item.getString("iconColor")) ?: c.tint, modifier = Modifier.size(18.dp).fade(0.64f)) }
+        item.icon()?.let { Icon(it, null, tint = theme.identityColorOrNull(item.getString("iconColor")) ?: c.tint, modifier = Modifier.size(18.dp).fade(0.64f)) }
         Text(item.getString("displayLabel"), style = rnText(10, 700, 12), color = c.secondaryText, textAlign = TextAlign.Center, maxLines = 2,
             overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp).heightIn(min = 16.dp))
     }

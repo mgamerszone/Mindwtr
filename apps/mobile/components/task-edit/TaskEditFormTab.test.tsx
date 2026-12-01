@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createTaskDraft } from '@mindwtr/core/task-draft';
 
 import { TaskEditFormTab } from './TaskEditFormTab';
+import { ChecklistDragScrollContext } from './use-checklist-handle-drag';
 
 const mockScrollTo = vi.hoisted(() => vi.fn());
 const mockFindNodeHandle = vi.hoisted(() => vi.fn(() => 9001));
@@ -154,6 +155,16 @@ describe('TaskEditFormTab keyboard handling', () => {
     mockScrollTo.mockReset();
     mockFindNodeHandle.mockClear();
     mockMeasureInWindow.mockReset();
+  });
+
+  it('removes the entire Focus button when the Reference editor supplies no star', () => {
+    let tree!: ReturnType<typeof create>;
+    act(() => {
+      tree = create(<TaskEditFormTab {...baseProps} draft={{ ...baseDraft, status: 'reference' }} />);
+    });
+    expect(tree.root.findAllByProps({ testID: 'task-edit-focus-star' })).toHaveLength(0);
+    expect(tree.root.findAll((node) => node.props.accessibilityLabel === 'Editor layout help').length).toBeGreaterThan(0);
+    act(() => tree.unmount());
   });
 
   it('hides the inactive form and all descendants from accessibility', () => {
@@ -315,6 +326,25 @@ describe('TaskEditFormTab keyboard handling', () => {
     expect(findScrollContainer(tree).props.contentContainerStyle).toEqual(
       expect.arrayContaining([expect.objectContaining({ paddingBottom: 312 })])
     );
+  });
+
+  it('locks form scrolling and forwards handle contact to the pager until cancellation', () => {
+    const onChecklistDragChange = vi.fn();
+    function DragHandle() {
+      const scroll = React.useContext(ChecklistDragScrollContext);
+      return <View testID="drag-contact" onTouchStart={() => scroll?.begin()} onTouchCancel={() => scroll?.end()} />;
+    }
+    let tree!: ReturnType<typeof create>;
+    act(() => { tree = create(<TaskEditFormTab {...baseProps} onChecklistDragChange={onChecklistDragChange}
+      basicFields={['checklist']} renderField={() => <DragHandle />} />); });
+    const handle = tree.root.findByProps({ testID: 'drag-contact' });
+    act(() => handle.props.onTouchStart());
+    expect(findScrollContainer(tree).props.scrollEnabled).toBe(false);
+    expect(findScrollContainer(tree).props.removeClippedSubviews).toBe(false);
+    expect(onChecklistDragChange).toHaveBeenLastCalledWith(true);
+    act(() => handle.props.onTouchCancel());
+    expect(findScrollContainer(tree).props.scrollEnabled).toBe(true);
+    expect(onChecklistDragChange).toHaveBeenLastCalledWith(false);
   });
 
   it('tracks title focus without forcing fallback scrolling when no native handle is reported', () => {
@@ -590,14 +620,14 @@ describe('TaskEditFormTab keyboard handling', () => {
     });
     mockScrollTo.mockClear();
 
-    // Android focuses before the keyboard opens: the focus scroll is deferred, not run.
+
     act(() => {
       findScrollContainer(tree).props.onScroll({ nativeEvent: { contentOffset: { y: 420 } } });
       registeredHandlers.at(-1)?.(42);
     });
     expect(mockScrollTo).not.toHaveBeenCalled();
 
-    // keyboardDidShow alone should replay the pending scroll — no second focus event needed.
+
     act(() => {
       listeners.get('keyboardDidShow')?.({ endCoordinates: { screenY: keyboardTop } });
     });
@@ -608,7 +638,7 @@ describe('TaskEditFormTab keyboard handling', () => {
     const measuredOverlap = (targetY + targetH) - (visibleBottom - bottomClearance);
     expect(mockScrollTo).toHaveBeenCalledWith({ y: 420 + measuredOverlap, animated: false });
 
-    // Hiding the keyboard clears the pending handle so a later show does not re-scroll.
+
     mockScrollTo.mockClear();
     act(() => {
       listeners.get('keyboardDidHide')?.();
@@ -632,7 +662,7 @@ describe('TaskEditFormTab keyboard handling', () => {
     }) as any);
     mockFindNodeHandle.mockReturnValue(9001);
     const targetY = 700;
-    const targetH = 400; // taller than the reveal cap
+    const targetH = 400;
     const scrollY = 0;
     const scrollH = 800;
     const keyboardTop = 520;
@@ -673,7 +703,7 @@ describe('TaskEditFormTab keyboard handling', () => {
     const reveal = Math.min(targetH, visibleHeight * 0.4);
     const cappedOverlap = (targetY + reveal) - (keyboardTop - bottomClearance);
     expect(mockScrollTo).toHaveBeenCalledWith({ y: 420 + cappedOverlap, animated: false });
-    // A full-height target would have scrolled further and buried the input's top.
+
     const uncappedOverlap = (targetY + targetH) - (keyboardTop - bottomClearance);
     expect(mockScrollTo).not.toHaveBeenCalledWith({ y: 420 + uncappedOverlap, animated: false });
   });
@@ -852,7 +882,7 @@ describe('TaskEditFormTab copilot chips', () => {
 
     expect(findButton(tree, '15min')).toBeTruthy();
     expect(findButton(tree, '@phone')).toBeUndefined();
-    // A lone remaining part needs no "apply all".
+
     expect(findButton(tree, 'copilot.applyAll')).toBeUndefined();
     expect(JSON.stringify(tree.toJSON())).toContain('copilot.applied');
   });

@@ -7,6 +7,7 @@ const appLogMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/lib/app-log', () => appLogMocks);
+vi.mock('@/lib/widget-launch-routing', () => ({ recordWidgetLaunchRouting: vi.fn() }));
 
 describe('redirectSystemPath', () => {
     beforeEach(() => {
@@ -18,8 +19,8 @@ describe('redirectSystemPath', () => {
         for (const scheme of ['mindwtr', 'mindwtr-dev']) {
             for (const suffix of ['', '/', '#weburl', '/#text', '#file', '#media']) {
                 const path = `${scheme}://dataUrl=${scheme}ShareKey${suffix}`;
-                // Warm deliveries must not navigate over a capture modal that
-                // the independent share provider may already have opened.
+
+
                 expect(redirectSystemPath({ path, initial })).toBe(initial ? '/inbox' : '');
                 await vi.dynamicImportSettled();
             }
@@ -145,10 +146,28 @@ describe('redirectSystemPath', () => {
         expect(redirectSystemPath({ path: 'mindwtr://open-feature', initial: false })).toBe('/inbox');
     });
 
-    it('rewrites entity-open links to inbox so there is no Unmatched Route flash (#1017)', () => {
-        expect(redirectSystemPath({ path: 'mindwtr://open?task=abc-123', initial: true })).toBe('/inbox');
-        expect(redirectSystemPath({ path: 'mindwtr:///open?project=proj-1', initial: false })).toBe('/inbox');
-        expect(redirectSystemPath({ path: 'mindwtr://open?area=area-1', initial: false })).toBe('/inbox');
+    it.each([true, false])('leaves valid entity navigation to the incoming handler (initial=%s)', async (initial) => {
+        for (const path of [
+            'mindwtr://open?task=private-task',
+            'mindwtr:///open?project=private-project',
+            'mindwtr://open?area=private-area',
+        ]) {
+            expect(redirectSystemPath({ path, initial })).toBe(initial ? '/inbox' : '');
+        }
+        await vi.dynamicImportSettled();
+        if (initial) expect(appLogMocks.logInfo).not.toHaveBeenCalled();
+        else expect(appLogMocks.logInfo).toHaveBeenCalledWith('Entity link handed to incoming handler', {
+            scope: 'routing',
+            extra: { releaseCheck: 'v1.3.9/entity-link-route-owner', delivery: 'warm' },
+            force: true,
+        });
+        expect(JSON.stringify(appLogMocks.logInfo.mock.calls)).not.toContain('private-');
+    });
+
+    it.each([true, false])('keeps malformed entity links on the Inbox fallback (initial=%s)', (initial) => {
+        for (const path of ['mindwtr://open', 'mindwtr:///open?task=', 'mindwtr://open?project=%20']) {
+            expect(redirectSystemPath({ path, initial })).toBe('/inbox');
+        }
     });
 
     it.each([true, false])('routes the detailed launcher into the in-app sheet (initial=%s)', (initial) => {
@@ -169,8 +188,7 @@ describe('redirectSystemPath', () => {
             .toBe('/capture-modal?origin=system');
     });
 
-    // The iOS Control Center control cannot be tried off-device. Its app-side intent tags the
-    // link, and the log line is the only proof a tester can share that the tap was routed.
+
     it('logs a Control Center quick capture, and only that one', async () => {
         expect(redirectSystemPath({ path: 'mindwtr:///capture-quick?mode=text', initial: true }))
             .toBe('/capture-modal?origin=system');

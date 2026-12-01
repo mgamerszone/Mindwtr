@@ -1,4 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import Module from 'node:module';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { OPENAI_DEFAULT_MODEL } from '@mindwtr/core';
 
 const fileSystemMock = vi.hoisted(() => ({
   bytes: vi.fn(),
@@ -35,6 +37,10 @@ const constantsMock = vi.hoisted(() => ({
       },
     },
   },
+}));
+
+const whisperContextMock = vi.hoisted(() => ({
+  transcribe: vi.fn(() => ({ promise: Promise.resolve({ result: 'hola' }) })),
 }));
 
 const whisperMock = vi.hoisted(() => ({
@@ -177,8 +183,8 @@ import {
   resolveWhisperModelPathForConfigAsync,
   processAudioCapture,
   REMOTE_SPEECH_TO_TEXT_FOSS_ERROR,
-  resolveSpeechToTextRuntimeSettings,
   startWhisperRealtimeCapture,
+  transcribeLocalWhisper,
 } from './speech-to-text';
 
 const makePcmWav = ({
@@ -227,46 +233,6 @@ describe('speech-to-text', () => {
     fileSystemMock.emulateDirectoryFileConstructorBug = false;
     reactNativeMock.NativeModules.RNFSManager = {};
     vi.clearAllMocks();
-  });
-
-  it('forces synced remote speech settings to local Whisper in FOSS builds', () => {
-    expect(
-      resolveSpeechToTextRuntimeSettings(
-        {
-          enabled: true,
-          provider: 'openai',
-          model: 'gpt-4o-transcribe',
-          offlineModelPath: 'file:///document/whisper-models/ggml-tiny.bin',
-          language: 'en',
-          mode: 'transcribe_only',
-          fieldStrategy: 'description_only',
-        },
-        { isFossBuild: true }
-      )
-    ).toMatchObject({
-      provider: 'whisper',
-      enabled: true,
-      model: 'whisper-tiny',
-      modelPath: 'file:///document/whisper-models/ggml-tiny.bin',
-      language: 'en',
-      mode: 'transcribe_only',
-      fieldStrategy: 'description_only',
-      isFossBuild: true,
-    });
-  });
-
-  it('keeps synced Parakeet disabled outside FOSS builds', () => {
-    expect(
-      resolveSpeechToTextRuntimeSettings(
-        { enabled: true, provider: 'parakeet', model: 'parakeet-tdt-0.6b-v3-int8' },
-        { isFossBuild: false }
-      )
-    ).toMatchObject({
-      provider: 'whisper',
-      enabled: false,
-      model: 'whisper-tiny',
-      isFossBuild: false,
-    });
   });
 
   it('blocks remote speech-to-text transport in FOSS builds', async () => {
@@ -536,6 +502,53 @@ describe('speech-to-text', () => {
     );
   });
 
+  describe('local Whisper transcription', () => {
+    type ModuleLoad = (request: string, ...rest: unknown[]) => unknown;
+    const moduleLoader = Module as unknown as { _load: ModuleLoad };
+    const originalLoad = moduleLoader._load;
+
+    beforeAll(() => {
+      moduleLoader._load = function (this: unknown, request, ...rest) {
+        if (request === 'whisper.rn/src/index') return whisperMock;
+        return originalLoad.call(this, request, ...rest);
+      };
+    });
+
+    afterAll(() => {
+      moduleLoader._load = originalLoad;
+    });
+
+    it.each([
+      { model: 'whisper-base', file: 'ggml-base.bin', language: 'auto', expected: 'auto' },
+      { model: 'whisper-base', file: 'ggml-base.bin', language: 'de', expected: 'de' },
+      { model: 'whisper-tiny.en', file: 'ggml-tiny.en.bin', language: 'auto', expected: 'en' },
+      { model: 'whisper-tiny.en', file: 'ggml-tiny.en.bin', language: 'de', expected: 'en' },
+    ])('passes language $expected to local Whisper for $model set to $language', async ({ model, file, language, expected }) => {
+      const modelUri = `file:///document/whisper-models/${file}`;
+      fileSystemMock.existingUris = new Set([modelUri]);
+      fileSystemMock.fileSizes.set(modelUri, 77704715);
+      whisperMock.initWhisper.mockResolvedValue(whisperContextMock);
+
+      await expect(transcribeLocalWhisper(
+        {
+          uri: 'file:///tmp/audio.wav',
+          format: 'wav-pcm',
+          sampleRate: 16000,
+          channels: 1,
+          bitsPerSample: 16,
+          bytes: 6444,
+          durationMs: 200,
+        },
+        { provider: 'whisper', model, modelPath: modelUri, language }
+      )).resolves.toBe('hola');
+      expect(whisperContextMock.transcribe).toHaveBeenCalledWith('/tmp/audio.wav', {
+        language: expected,
+        maxThreads: 1,
+        nProcessors: 1,
+      });
+    });
+  });
+
   it('does not initialize local Whisper for m4a input', async () => {
     fileSystemMock.bytes.mockResolvedValueOnce(makeM4aHeader());
 
@@ -550,7 +563,7 @@ describe('speech-to-text', () => {
   });
 });
 
-// #930: point OpenAI-shaped speech-to-text at a self-hosted server.
+
 describe('processAudioCapture openai transcription against a custom base URL', () => {
   beforeEach(() => {
     constantsMock.default.expoConfig.extra.isFossBuild = false;
@@ -632,8 +645,7 @@ describe('processAudioCapture openai transcription against a custom base URL', (
     expect(init.headers.Authorization).toBe('Bearer secret-key');
   });
 
-  // gpt-transcribe-generation models take a `languages` array; earlier
-  // models keep the singular `language` field (#984).
+
   it('sends languages[] for gpt-transcribe and language for earlier models', async () => {
     const fetchMock = stubFetch();
 
@@ -659,5 +671,34 @@ describe('processAudioCapture openai transcription against a custom base URL', (
     const legacyModelForm = (fetchMock.mock.calls[1] as [string, RequestInit])[1].body as FormData;
     expect(legacyModelForm.get('language')).toBe('en');
     expect(legacyModelForm.get('languages[]')).toBeNull();
+  });
+
+  it('preserves RN effective default and legacy parse models through the shared resolver', async () => {
+    const fetchMock = vi.fn(async (url: string, _init: RequestInit) => new Response(JSON.stringify(
+      url.endsWith('/audio/transcriptions') ? { text: 'Transcript' } : { output_text: JSON.stringify({ transcript: 'Transcript', title: 'Parsed' }) }
+    )));
+    vi.stubGlobal('fetch', fetchMock);
+    for (const parseModel of [undefined, 'gpt-4o-mini', 'GPT-4O', 'custom-parse-model']) {
+      fetchMock.mockClear();
+      expect(await processAudioCapture('file:///tmp/audio.wav', {
+        provider: 'openai', model: 'whisper-1', apiKey: 'secret-key', mode: 'smart_parse', parseModel,
+      })).toEqual({ transcript: 'Transcript', title: 'Parsed' });
+      const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body));
+      expect(body.model).toBe(parseModel === 'custom-parse-model' ? parseModel : OPENAI_DEFAULT_MODEL);
+    }
+  });
+
+  it('preserves RN retry model resolution after Responses and Chat both fail', async () => {
+    const models: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith('/audio/transcriptions')) return new Response(JSON.stringify({ text: 'Transcript' }));
+      const body = JSON.parse(String(init.body)); models.push(body.model);
+      if (body.model === 'custom-first') return new Response('Parse unavailable', { status: 500 });
+      return new Response(JSON.stringify({ output_text: JSON.stringify({ transcript: 'Transcript', title: 'Retried' }) }));
+    }));
+    expect(await processAudioCapture('file:///tmp/audio.wav', {
+      provider: 'openai', model: 'whisper-1', apiKey: 'secret-key', mode: 'smart_parse', parseModel: 'custom-first',
+    })).toEqual({ transcript: 'Transcript', title: 'Retried' });
+    expect(models).toEqual(['custom-first', 'custom-first', OPENAI_DEFAULT_MODEL]);
   });
 });

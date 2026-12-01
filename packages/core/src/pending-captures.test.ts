@@ -9,11 +9,9 @@ import {
     type PendingChecklist,
 } from './pending-captures';
 import { flushPendingSave, resetForTests, setStorageAdapter, useTaskStore } from './store';
+import { runSyncStoreSave } from './store-write-gate';
 import type { AppData, Task } from './types';
 
-// React Native's own tests (apps/mobile/lib/pending-captures.test.ts) replay every
-// branch through the React Native binding. These drive core's drain over fake ports
-// and a real store: what the native app's runner will call.
 
 const CAPTURE_ID = '0b6f1c4e-7a3d-4c55-9e21-4f7a8a1d2c01';
 const INTENT_ID = '5c2e9d10-3b4a-4f6e-8d7c-1a2b3c4d5e6f';
@@ -30,7 +28,7 @@ const task = (id: string, props: Partial<Task> = {}): Task => ({
     ...props,
 } as Task);
 
-/** A queue directory in memory. `failDelete` names files whose next delete throws, as a kill before the delete would leave them. */
+
 function fakeQueue(files: Record<string, unknown>) {
     const stored = new Map(Object.entries(files).map(([name, body]) => [name, typeof body === 'string' ? body : JSON.stringify(body)]));
     const failDelete = new Set<string>();
@@ -49,9 +47,9 @@ function fakeQueue(files: Record<string, unknown>) {
     return { port, stored, failDelete };
 }
 
-// Each test's own storage, so a late save from an earlier test cannot land in it.
+
 let saved: () => AppData;
-// The device's record of applied commands, kept across a test's drains and restarts.
+
 let lastApplied: PendingCaptureRecordPort;
 
 async function openStore(tasks: Task[]) {
@@ -72,7 +70,7 @@ async function openStore(tasks: Task[]) {
     await useTaskStore.getState().fetchData({ silent: true });
 }
 
-/** As after process death: the store forgets memory and loads what was saved. */
+
 async function restartStore() {
     await flushPendingSave();
     useTaskStore.setState({ _allTasks: [], _allProjects: [], _allSections: [], _allAreas: [], _allPeople: [], settings: {} });
@@ -141,6 +139,22 @@ describe('Watch checklist delivery', () => {
         await drainPendingCaptureQueue(storeDeps(queue.port, { settleWatchChecklist: settle }));
         expect(saved().tasks[0].checklist?.map((item) => item.isCompleted)).toEqual([false, true]);
         expect(settle).toHaveBeenCalledWith(CAPTURE_ID, 'stale');
+    });
+
+    it('ticks the item on the list a sync save published while the delivery waited, keeping its new item', async () => {
+        await openStore([task('shopping', { checklist: [milk] })]);
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => { release = resolve; });
+        const rice = { id: 'rice', title: 'Rice', isCompleted: false };
+        const save = runSyncStoreSave(async () => {
+            await held;
+            useTaskStore.setState((state) => ({ _allTasks: state._allTasks.map((row) => ({ ...row, rev: 3, checklist: [milk, rice] })) }));
+        });
+        const applied = applyPendingChecklist(command(), storeDeps(fakeQueue({}).port));
+        release();
+        await save;
+        expect(await applied).toBe('applied');
+        expect(useTaskStore.getState()._tasksById.get('shopping')?.checklist).toEqual([{ ...milk, isCompleted: true }, rice]);
     });
 
     it('rejects ambiguous, renamed, removed and terminal items', async () => {
@@ -235,7 +249,7 @@ describe('drainPendingCaptureQueue', () => {
         expect(queue.stored.size).toBe(0);
         expect(saved().tasks).toHaveLength(4);
 
-        // The same files again, as when the writer or a restore replays them.
+
         const replay = fakeQueue(items);
         const before = storeData();
         expect(await drainPendingCaptureQueue(storeDeps(replay.port))).toBe(4);
@@ -341,7 +355,7 @@ describe('drainPendingCaptureQueue', () => {
                 kind: 'audio', id: AUDIO_ID, source: 'android-quick-capture',
                 audioPath: `file:///data/files/quick-capture-audio/${AUDIO_ID}.wav`,
             },
-            // An audio item whose path a host would refuse is kept too: only the host can judge it.
+
             'bad-audio.json': { kind: 'audio', id: 'not-a-uuid', audioPath: 'file:///etc/passwd', source: 'android-quick-capture' },
             'timer.json': { kind: 'pomodoro', id: 'p1', action: 'start', taskId: 'open', source: 'apple-watch' },
             'z.json': { id: 'shortcut-1', title: 'Still drained' },
@@ -367,5 +381,226 @@ describe('drainPendingCaptureQueue', () => {
         const deps = storeDeps(broken);
         expect(await drainPendingCaptureQueue(deps)).toBe(0);
         expect(deps.log.error).toHaveBeenCalledWith(expect.any(Error), { scope: 'shortcuts', extra: { message: 'Failed to read pending captures' } });
+    });
+});
+
+
+describe('Android capture description persistence', () => {
+    it('emits a content-free receipt after a new noted text capture is durable', async () => {
+        await openStore([]);
+        const queue = fakeQueue({ [`${CAPTURE_ID}.json`]: {
+            id: CAPTURE_ID, title: 'Private title', note: 'Private note', source: 'android-quick-capture',
+        } });
+        const deps = storeDeps(queue.port);
+        await drainPendingCaptureQueue(deps);
+        expect(saved().tasks[0].description).toBe('Private note');
+        expect(queue.stored.size).toBe(0);
+        expect(deps.log.info).toHaveBeenCalledWith('Quick capture dialog item ingested', {
+            scope: 'capture', force: true,
+            extra: { releaseCheck: 'v1.3.7/quick-capture-description', kind: 'text', outcome: 'created' },
+        });
+    });
+
+    it.each(['text', 'audio'] as const)('persists literal notes once across %s queue cleanup retry', async (kind) => {
+        await openStore([]);
+        const note = '- Tell @Todd\n- /due:tomorrow is supporting text';
+        const queue = fakeQueue({ [`${AUDIO_ID}.json`]: {
+            kind, id: AUDIO_ID, title: 'Tell Todd', note, source: 'android-quick-capture',
+            ...(kind === 'audio' ? { audioPath: `file:///data/files/quick-capture-audio/${AUDIO_ID}.wav` } : {}),
+        } });
+        queue.failDelete.add(`${AUDIO_ID}.json`);
+        const deps = storeDeps(queue.port, {
+            audio: { resolvePath: (capture) => capture.audioPath, transcribe: async () => 'about the event', delete: async () => undefined },
+        });
+        await drainPendingCaptureQueue(deps);
+        expect(saved().tasks).toHaveLength(1);
+        expect(saved().tasks[0]).toMatchObject({ description: note, contexts: [] });
+        expect(saved().tasks[0].dueDate).toBeUndefined();
+        expect(queue.stored.size).toBe(1);
+        expect(JSON.stringify(vi.mocked(deps.log.info).mock.calls)).not.toContain('v1.3.7/quick-capture-description');
+        await restartStore();
+        await drainPendingCaptureQueue(storeDeps(queue.port, { audio: deps.audio }));
+        expect(saved().tasks).toHaveLength(1);
+        expect(saved().tasks[0].description).toBe(note);
+        expect(queue.stored.size).toBe(0);
+    });
+});
+
+
+describe('Android widget capture destination', () => {
+    it.each(['text', 'audio'] as const)('applies the fixed default area to queued %s captures without overriding explicit destinations', async (kind) => {
+        for (const explicit of ['default', 'area', 'project'] as const) {
+            await openStore([]);
+            const personal = await useTaskStore.getState().addArea('Personal');
+            const work = await useTaskStore.getState().addArea('Work');
+            expect(personal).not.toBeNull();
+            expect(work).not.toBeNull();
+            const project = await useTaskStore.getState().addProject('Launch', undefined, { areaId: work!.id });
+            await useTaskStore.getState().updateSettings({ gtd: { defaultAreaMode: 'fixed', defaultAreaId: personal!.id } });
+            const queue = fakeQueue({ [`${AUDIO_ID}.json`]: {
+                kind, id: AUDIO_ID, title: explicit === 'area' ? 'Capture /area:Work' : explicit === 'project' && kind === 'audio' ? 'Capture +Launch' : 'Capture',
+                ...(explicit === 'project' ? { project: 'Launch' } : {}),
+                source: 'android-quick-capture',
+                ...(kind === 'audio' ? { audioPath: `file:///owned/${AUDIO_ID}.wav` } : {}),
+            } });
+            const deps = storeDeps(queue.port, { audio: {
+                resolvePath: (capture) => capture.audioPath,
+                transcribe: async () => 'Transcript', delete: async () => undefined,
+            } });
+            expect(await drainPendingCaptureQueue(deps)).toBe(1);
+            expect(saved().tasks[0].areaId).toBe(explicit === 'project' ? undefined : explicit === 'area' ? work!.id : personal!.id);
+            expect(deps.log.info).toHaveBeenCalledWith('Android quick capture area ingested', {
+                scope: 'capture', force: true, extra: {
+                    releaseCheck: 'v1.3.9/android-widget-capture-area', kind,
+                    destination: explicit === 'project' ? 'project' : 'area', outcome: 'created',
+                },
+            });
+            if (explicit === 'project') expect(saved().tasks[0].projectId).toBe(project!.id);
+            await restartStore();
+            expect(useTaskStore.getState()._allTasks[0].areaId).toBe(saved().tasks[0].areaId);
+        }
+    });
+
+    it.each(['active', 'none', 'missing'] as const)('resolves %s area preferences for a queued task', async (mode) => {
+        await openStore([]);
+        const area = await useTaskStore.getState().addArea('Personal');
+        expect(area).not.toBeNull();
+        await useTaskStore.getState().updateSettings({
+            gtd: { defaultAreaMode: mode === 'missing' ? 'fixed' : mode, defaultAreaId: 'missing-area' },
+            filters: { areaId: area!.id },
+        });
+        const queue = fakeQueue({ [`${CAPTURE_ID}.json`]: {
+            kind: 'text', id: CAPTURE_ID, title: 'Capture', source: 'android-quick-capture',
+        } });
+        const deps = storeDeps(queue.port);
+        expect(await drainPendingCaptureQueue(deps)).toBe(1);
+        expect(saved().tasks[0].areaId).toBe(mode === 'active' ? area!.id : undefined);
+    });
+
+    it.each(['text', 'audio'] as const)('validates optional %s metadata without losing old or invalid captures', (kind) => {
+        const body = { kind, id: CAPTURE_ID, title: 'Keep title', audioPath: 'file:///owned.wav', note: 'Keep note' };
+        for (const status of ['inbox', 'next', 'waiting', 'someday']) {
+            expect(parsePendingCapture(JSON.stringify({ ...body, defaultStatus: status, status })))
+                .toMatchObject({ defaultStatus: status, status });
+        }
+        for (const invalid of ['done', 'archived', 'reference', 'NEXT', '', null, 42, {}, ['next']]) {
+            const parsed = parsePendingCapture(JSON.stringify({ ...body, defaultStatus: invalid, status: invalid }));
+            expect(parsed).toMatchObject({ title: 'Keep title', note: 'Keep note' });
+            expect(parsed).not.toHaveProperty('defaultStatus');
+            expect(parsed).not.toHaveProperty('status');
+        }
+        expect(parsePendingCapture(JSON.stringify(body))).not.toHaveProperty('status');
+    });
+
+    it.each(['text', 'audio'] as const)('applies fallback < default < quick syntax < explicit status to %s captures', async (kind) => {
+        for (const [defaultStatus, status, syntax, expected] of [
+            [undefined, undefined, '', 'inbox'],
+            ['next', undefined, '', 'next'],
+            ['waiting', undefined, '', 'waiting'],
+            ['someday', undefined, '', 'someday'],
+            ['waiting', undefined, '/next', 'next'],
+            ['someday', 'inbox', '/next', 'inbox'],
+            ['inbox', 'inbox', '/next', 'inbox'],
+            ['next', 'waiting', '/next', 'waiting'],
+            ['next', undefined, '/due:INVALID_DATE', 'next'],
+            ['next', 'someday', '/due:INVALID_DATE', 'someday'],
+        ] as const) {
+            await openStore([]);
+            const title = `Capture ${syntax}`.trim();
+            const queue = fakeQueue({ [`${AUDIO_ID}.json`]: {
+                kind, id: AUDIO_ID, title, defaultStatus, status, source: 'android-quick-capture',
+                ...(kind === 'audio' ? { audioPath: `file:///owned/${AUDIO_ID}.wav` } : {}),
+            } });
+            const deps = storeDeps(queue.port, { audio: {
+                resolvePath: (capture) => capture.audioPath,
+                transcribe: async () => 'Transcript', delete: async () => undefined,
+            } });
+            expect(await drainPendingCaptureQueue(deps)).toBe(1);
+            expect(saved().tasks).toHaveLength(1);
+            expect(saved().tasks[0].status).toBe(expected);
+            expect(deps.log.info).toHaveBeenCalledWith('Android quick capture destination ingested', {
+                scope: 'capture', force: true, extra: {
+                    releaseCheck: 'v1.3.7/android-widget-capture-status', kind, destination: expected,
+                    selection: status ? 'explicit' : 'default', outcome: 'created',
+                },
+            });
+        }
+    });
+
+    it.each(['text', 'audio'] as const)('keeps the %s destination through failed ingestion and cleanup replay', async (kind) => {
+        await openStore([]);
+        const queue = fakeQueue({ [`${AUDIO_ID}.json`]: {
+            kind, id: AUDIO_ID, title: 'Capture /next', source: 'android-quick-capture',
+            defaultStatus: 'someday', status: 'waiting', audioPath: `file:///owned/${AUDIO_ID}.wav`,
+        } });
+        const audio = { resolvePath: (capture: { audioPath: string }) => capture.audioPath, transcribe: vi.fn(async () => 'Transcript'), delete: vi.fn(async () => undefined) };
+        expect(await drainPendingCaptureQueue(storeDeps(queue.port, { audio, addTask: async () => ({ success: false }) }))).toBe(0);
+        expect(queue.stored.size).toBe(1);
+        queue.failDelete.add(`${AUDIO_ID}.json`);
+        expect(await drainPendingCaptureQueue(storeDeps(queue.port, { audio }))).toBe(0);
+        expect(saved().tasks[0].status).toBe('waiting');
+        await restartStore();
+        await useTaskStore.getState().updateTask(AUDIO_ID, { status: 'someday' });
+        await flushPendingSave();
+        const replay = storeDeps(queue.port, { audio });
+        expect(await drainPendingCaptureQueue(replay)).toBe(1);
+        expect(saved().tasks).toHaveLength(1);
+        expect(saved().tasks[0].status).toBe('someday');
+        expect(replay.log.info).toHaveBeenCalledWith('Android quick capture destination ingested', expect.objectContaining({
+            extra: expect.objectContaining({ destination: 'someday', outcome: 'already-created' }),
+        }));
+    });
+});
+
+
+describe('admitted capture destinations', () => {
+    it.each(['text', 'audio'] as const)('keeps the admitted %s destination despite defaults and conflicting syntax', async kind => {
+        await openStore([]);
+        const area = await useTaskStore.getState().addArea('Original');
+        const other = await useTaskStore.getState().addArea('Later');
+        const project = await useTaskStore.getState().addProject('Conflicting');
+        await useTaskStore.getState().updateSettings({ gtd: { defaultAreaMode: 'fixed', defaultAreaId: other!.id } });
+        const queue = fakeQueue({ [`${AUDIO_ID}.json`]: { kind, id: AUDIO_ID, source: 'android-quick-capture',
+            title: 'Capture +Conflicting', destination: { kind: 'area', id: area!.id },
+            ...(kind === 'audio' ? { audioPath: `file:///owned/${AUDIO_ID}.wav` } : {}) } });
+        const audio = { resolvePath: (capture: { audioPath: string }) => capture.audioPath,
+            transcribe: vi.fn(async () => 'Transcript +Brand new'), delete: vi.fn(async () => undefined) };
+        expect(await drainPendingCaptureQueue(storeDeps(queue.port, { audio }))).toBe(1);
+        expect(saved().tasks[0]).toMatchObject({ areaId: area!.id, status: 'inbox' });
+        expect(saved().tasks[0].projectId).toBeUndefined();
+        expect(saved().projects.map(row => row.id)).toEqual([project!.id]);
+    });
+
+    it.each(['text', 'audio'] as const)('retains a %s capture with a deleted target and cleans already-created retries', async kind => {
+        await openStore([]);
+        const queue = fakeQueue({ [`${AUDIO_ID}.json`]: { kind, id: AUDIO_ID, source: 'android-quick-capture', title: 'Capture',
+            destination: { kind: 'project', id: 'deleted' }, ...(kind === 'audio' ? { audioPath: `file:///owned/${AUDIO_ID}.wav` } : {}) } });
+        const audio = { resolvePath: (capture: { audioPath: string }) => capture.audioPath,
+            transcribe: vi.fn(async () => 'Transcript'), delete: vi.fn(async () => undefined) };
+        const deps = storeDeps(queue.port, { audio });
+        expect(await drainPendingCaptureQueue(deps)).toBe(0);
+        expect(queue.stored.size).toBe(1);
+        expect(saved().tasks).toEqual([]);
+        expect(audio.transcribe).not.toHaveBeenCalled();
+        expect(audio.delete).not.toHaveBeenCalled();
+        expect(deps.log.warn).toHaveBeenCalledWith('Capture destination retained for review', expect.objectContaining({
+            extra: expect.objectContaining({ releaseCheck: 'v1.3.9/android-capture-destination', outcome: 'destination-unavailable' }) }));
+        await useTaskStore.getState().addTask('Already saved', {}, { captureId: AUDIO_ID });
+        expect(await drainPendingCaptureQueue(storeDeps(queue.port, { audio }))).toBe(1);
+        expect(queue.stored.size).toBe(0);
+        expect(saved().tasks).toHaveLength(1);
+    });
+
+    it('retains malformed snapshots and freezes the area for an explicit new-project intent', async () => {
+        await openStore([]);
+        const area = await useTaskStore.getState().addArea('Original');
+        const queue = fakeQueue({ [`${CAPTURE_ID}.json`]: { kind: 'text', id: CAPTURE_ID, title: 'Capture',
+            destination: { kind: 'none', id: 'invalid' } }, [`${AUDIO_ID}.json`]: { kind: 'text', id: AUDIO_ID, title: 'Capture +Ignored',
+            destination: { kind: 'area', id: area!.id }, projectToCreate: { title: 'Intended' } } });
+        expect(await drainPendingCaptureQueue(storeDeps(queue.port))).toBe(1);
+        expect(queue.stored.size).toBe(1);
+        expect(saved().projects).toHaveLength(1);
+        expect(saved().projects[0]).toMatchObject({ title: 'Intended', areaId: area!.id });
+        expect(saved().tasks[0].projectId).toBe(saved().projects[0].id);
     });
 });

@@ -2,9 +2,12 @@ import React, { type ComponentProps } from 'react';
 import { Platform, Text, TextInput, TouchableOpacity } from 'react-native';
 import renderer, { act } from 'react-test-renderer';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { configureDateFormatting, type Task } from '@mindwtr/core';
+import { configureDateFormatting, useTaskStore, type Task } from '@mindwtr/core';
 import { createTaskDraft, type TaskDraft } from '@mindwtr/core/task-draft';
 
+import { CalendarDays } from 'lucide-react-native';
+
+import { FieldHeading } from './FieldHeading';
 import { TaskEditScheduleField } from './TaskEditScheduleField';
 
 vi.mock('@react-native-community/datetimepicker', () => ({
@@ -23,9 +26,6 @@ const styles = {
     flex1: {},
     clearDateBtn: {},
     clearDateText: {},
-    compactFieldRow: {},
-    compactFieldLabel: {},
-    compactFieldValue: {},
     pickerToolbar: {},
     pickerSpacer: {},
     pickerDone: {},
@@ -51,6 +51,7 @@ const tc = {
 };
 
 const t = (key: string) => ({
+    'common.clear': 'Clear',
     'common.notSet': 'Not set',
     'common.done': 'Done',
     'taskEdit.dueDateLabel': 'Due Date',
@@ -95,7 +96,7 @@ afterEach(() => {
 });
 
 describe('TaskEditScheduleField', () => {
-    it('renders an unset due date as a compact action row', () => {
+    it('renders an unset due date as a field heading above a Not set box, like Start date (#1451)', () => {
         const setShowDatePicker = vi.fn();
 
         let tree!: renderer.ReactTestRenderer;
@@ -107,7 +108,7 @@ describe('TaskEditScheduleField', () => {
                     draft: makeDraft({}),
                     fieldId: 'dueDate',
                     formatDate: (value?: string) => value ?? '',
-                    formatDueDate: (value?: string) => value ?? 'Not set',
+                    formatDueDate: (value?: string) => value || 'Not set',
                     getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'),
                     monthlyPattern: 'date',
                     onDateChange: vi.fn(),
@@ -132,11 +133,15 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        const compactButton = tree.root.findByProps({ accessibilityLabel: 'Due Date: Not set' });
-        expect(compactButton.props.accessibilityRole).toBe('button');
+        const heading = tree.root.findByType(FieldHeading);
+        expect(heading.props.label).toBe('Due Date');
+        expect(heading.props.icon).toBe(CalendarDays);
+        const valueBox = tree.root.findByProps({ accessibilityLabel: 'Due Date: Not set' });
+        expect(valueBox.props.accessibilityRole).toBe('button');
+        expect(valueBox.findByType(Text).props.children).toBe('Not set');
 
         act(() => {
-            compactButton.props.onPress();
+            valueBox.props.onPress();
         });
 
         expect(setShowDatePicker).toHaveBeenCalledWith('due');
@@ -177,9 +182,7 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        // The picker being closed (showDatePicker null) must no longer hide the
-        // chips: on Android that same state opens the native dialog on top of
-        // the sheet, so gating chips on it made them unreachable (issue #901).
+
         expect(hiddenTree.root.findAllByProps({ testID: 'quick-date-chips-row' }).length).toBeGreaterThan(0);
 
         let activeTree!: renderer.ReactTestRenderer;
@@ -336,7 +339,7 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        expect(dateOnlyTree.root.findAllByProps({ accessibilityRole: 'switch' })).toHaveLength(0);
+        expect(dateOnlyTree.root.findAllByProps({ accessibilityRole: 'radio' })).toHaveLength(0);
 
         let startFieldTree!: renderer.ReactTestRenderer;
         act(() => {
@@ -372,7 +375,7 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        expect(startFieldTree.root.findAllByProps({ accessibilityRole: 'switch' })).toHaveLength(0);
+        expect(startFieldTree.root.findAllByProps({ accessibilityRole: 'radio' })).toHaveLength(0);
 
         let timedTree!: renderer.ReactTestRenderer;
         act(() => {
@@ -408,17 +411,67 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        const handoffSwitch = timedTree.root.findByProps({ accessibilityRole: 'switch' });
-        expect(handoffSwitch.props.accessibilityState).toEqual({ checked: false });
+        const options = timedTree.root.findAllByType(TouchableOpacity).filter((option) => option.props.accessibilityRole === 'radio');
+        expect(options.map((option) => option.props.accessibilityLabel)).toEqual(['Use default (Send)', 'Send', 'Skip', 'Start only', 'Due only']);
+        expect(options.map((option) => option.props.accessibilityState.checked)).toEqual([false, true, false, false, false]);
+        const handoffSwitch = options[2];
 
         act(() => {
             handoffSwitch.props.onPress();
         });
 
-        expect(setDraftField).toHaveBeenCalledWith('suppressMindwtrReminders', true);
+        expect(setDraftField).toHaveBeenCalledWith('reminderPolicy', 'skip');
+
+        const previousSettings = useTaskStore.getState().settings;
+        act(() => { useTaskStore.setState({ settings: { ...previousSettings, taskReminderDefault: 'skip', notificationsEnabled: false } }); });
+        const originalProps = timedTree.root.findByType(TaskEditScheduleField).props as ComponentProps<typeof TaskEditScheduleField>;
+        act(() => { timedTree.update(<TaskEditScheduleField {...originalProps} draft={makeDraft({
+            dueDate: '2026-04-28T09:20:00', reminderPolicy: 'inherit', repeatReminderMinutes: 15,
+        })} />); });
+        const inheritedOptions = timedTree.root.findAllByType(TouchableOpacity).filter((option) => option.props.accessibilityRole === 'radio');
+        expect(inheritedOptions[0].props.accessibilityLabel).toBe('Use default (Skip)');
+        expect(inheritedOptions[0].props.accessibilityState.checked).toBe(true);
+        const texts = timedTree.root.findAllByType(Text).map((node) => String(node.props.children));
+        expect(texts.some((text) => text.includes('turned off in Notifications'))).toBe(true);
+        expect(texts.some((text) => text.includes('explicit time'))).toBe(true);
+        expect(timedTree.root.findAllByType(TouchableOpacity).some((node) => String(node.props.accessibilityLabel).startsWith('Repeat reminder:'))).toBe(false);
+        act(() => { useTaskStore.setState({ settings: previousSettings }); timedTree.unmount(); });
     });
 
-    it('collapses repeat reminder options until the compact row is pressed', () => {
+    it.each(['start', 'due'] as const)('renders only selected %s reminder controls without clearing hidden values', (reminderPolicy) => {
+        const setDraftField = vi.fn();
+        const draft = makeDraft({ startTime: '2026-04-28T08:00:00', dueDate: '2026-04-28T09:20:00',
+            reminderPolicy, suppressMindwtrReminders: true, startReminderLeadMinutes: 15,
+            dueReminderLeadMinutes: 30, repeatReminderMinutes: 10 });
+        const props = {
+            customWeekdays: [], dailyInterval: 1, draft, fieldId: 'dueDate',
+            formatDate: (value?: string) => value ?? '', formatDueDate: (value?: string) => value ?? '',
+            getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'), monthlyPattern: 'date',
+            onDateChange: vi.fn(), openCustomRecurrence: vi.fn(), pendingDueDate: null, pendingStartDate: null,
+            recurrenceOptions: [], recurrenceRRuleValue: '', recurrenceRuleValue: '', recurrenceStrategyValue: 'strict',
+            recurrenceWeekdayButtons: [], setCustomWeekdays: vi.fn(), setDraftField,
+            setShowDatePicker: vi.fn(), showDatePicker: null, styles, t, task: null, tc,
+        } as any;
+        let tree!: renderer.ReactTestRenderer;
+        act(() => { tree = renderer.create(<TaskEditScheduleField {...props} />); });
+        const selected = tree.root.findByProps({ accessibilityRole: 'radio', accessibilityLabel: reminderPolicy === 'start' ? 'Start only' : 'Due only' });
+        expect(selected.props.accessibilityState.checked).toBe(true);
+        expect(tree.root.findAllByType(TouchableOpacity).filter((node) => node.props.accessibilityLabel === 'Advance reminder: 30 min before')).toHaveLength(reminderPolicy === 'due' ? 1 : 0);
+        expect(tree.root.findAllByType(TouchableOpacity).filter((node) => node.props.accessibilityLabel === 'Repeat reminder: Every 10 min')).toHaveLength(0);
+        expect(tree.root.findAllByType(Text).some((node) => String(node.props.children).includes('or its advance time instead'))).toBe(true);
+        act(() => { tree.update(<TaskEditScheduleField {...props} fieldId="startTime" />); });
+        expect(tree.root.findAllByType(TouchableOpacity).filter((node) => node.props.accessibilityLabel === 'Before start: 15 min before')).toHaveLength(reminderPolicy === 'start' ? 1 : 0);
+        expect(setDraftField).not.toHaveBeenCalled();
+        expect(draft.startReminderLeadMinutes).toBe(15);
+        expect(draft.dueReminderLeadMinutes).toBe(30);
+        expect(draft.repeatReminderMinutes).toBe(10);
+        act(() => { tree.update(<TaskEditScheduleField {...props} draft={{ ...draft, reminderPolicy: 'send' }} />); });
+        expect(tree.root.findAllByType(TouchableOpacity).filter((node) => node.props.accessibilityLabel === 'Advance reminder: 30 min before')).toHaveLength(1);
+        expect(tree.root.findAllByType(TouchableOpacity).filter((node) => node.props.accessibilityLabel === 'Repeat reminder: Every 10 min')).toHaveLength(1);
+        act(() => { tree.unmount(); });
+    });
+
+    it.each(['repeat', 'advance', 'start advance'] as const)('collapses %s reminder options until the compact row is pressed', (kind) => {
         const setDraftField = vi.fn();
 
         let tree!: renderer.ReactTestRenderer;
@@ -427,8 +480,8 @@ describe('TaskEditScheduleField', () => {
                 <TaskEditScheduleField {...({
                     customWeekdays: [],
                     dailyInterval: 1,
-                    draft: makeDraft({ dueDate: '2026-04-28T09:20:00' }),
-                    fieldId: 'dueDate',
+                    draft: makeDraft(kind === 'start advance' ? { startTime: '2026-04-28T09:20:00' } : { dueDate: '2026-04-28T09:20:00' }),
+                    fieldId: kind === 'start advance' ? 'startTime' : 'dueDate',
                     formatDate: (value?: string) => value ?? '',
                     formatDueDate: (value?: string) => value ?? '',
                     getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'),
@@ -455,23 +508,43 @@ describe('TaskEditScheduleField', () => {
             );
         });
 
-        const collapsedRow = tree.root.findByProps({ accessibilityLabel: 'Repeat reminder: Off' });
+        const label = kind === 'repeat' ? 'Repeat reminder' : kind === 'start advance' ? 'Before start' : 'Advance reminder';
+        const optionLabel = kind === 'repeat' ? '5 min' : '5 min before';
+        const collapsedRow = tree.root.findByProps({ accessibilityLabel: `${label}: Off` });
         expect(collapsedRow.props.accessibilityRole).toBe('button');
-        expect(tree.root.findAllByProps({ accessibilityLabel: '5 min' })).toHaveLength(0);
+        expect(tree.root.findAllByProps({ accessibilityLabel: optionLabel })).toHaveLength(0);
 
         act(() => {
             collapsedRow.props.onPress();
         });
 
-        const fiveMinuteOption = tree.root.findByProps({ accessibilityLabel: '5 min' });
+        const fiveMinuteOption = tree.root.findByProps({ accessibilityLabel: optionLabel });
         act(() => {
             fiveMinuteOption.props.onPress();
         });
 
-        expect(setDraftField).toHaveBeenCalledWith('repeatReminderMinutes', 5);
+        expect(setDraftField).toHaveBeenCalledWith(kind === 'repeat' ? 'repeatReminderMinutes' : kind === 'start advance' ? 'startReminderLeadMinutes' : 'dueReminderLeadMinutes', 5);
+        if (kind === 'advance') {
+            act(() => { tree.root.findByProps({ accessibilityLabel: `${label}: Off` }).props.onPress(); });
+            act(() => { tree.root.findByProps({ accessibilityRole: 'radio', accessibilityLabel: 'Off' }).props.onPress(); });
+            expect(setDraftField).toHaveBeenCalledWith('dueReminderLeadMinutes', 0);
+            const props = tree.root.findByType(TaskEditScheduleField).props as ComponentProps<typeof TaskEditScheduleField>;
+            setDraftField.mockClear();
+            act(() => { tree.update(<TaskEditScheduleField {...props} draft={makeDraft({ dueDate: '2026-04-28', dueReminderLeadMinutes: 30 })} />); });
+            const inactive = tree.root.findByProps({ accessibilityLabel: `${label}: 30 min before` });
+            expect(inactive.props.disabled).toBe(true);
+            expect(setDraftField).not.toHaveBeenCalled();
+        }
+        if (kind === 'start advance') {
+            const props = tree.root.findByType(TaskEditScheduleField).props as ComponentProps<typeof TaskEditScheduleField>;
+            act(() => { tree.update(<TaskEditScheduleField {...props} draft={makeDraft({ startTime: '2026-04-28', startReminderLeadMinutes: 30 })} />); });
+            expect(tree.root.findAllByProps({ accessibilityLabel: 'Before start: 30 min before' })).toHaveLength(0);
+            expect(setDraftField).toHaveBeenCalledTimes(1);
+        }
+        act(() => { tree.unmount(); });
     });
 
-    it.each(['due', 'due-time', 'start', 'start-time', 'review', 'recurrence-end'])('renders the iOS %s picker with a calendar for dates and a wheel for times', (pickerMode) => {
+    it.each(['due', 'due-time', 'start', 'start-time', 'review', 'review-time', 'recurrence-end'])('renders the iOS %s picker with a calendar for dates and a wheel for times', (pickerMode) => {
         Object.defineProperty(Platform, 'OS', { value: 'ios', configurable: true });
 
         let tree!: renderer.ReactTestRenderer;
@@ -481,7 +554,7 @@ describe('TaskEditScheduleField', () => {
                     customWeekdays: [],
                     dailyInterval: 1,
                     draft: makeDraft({ dueDate: '2026-04-28T09:20:00' }),
-                    fieldId: pickerMode.startsWith('start') ? 'startTime' : pickerMode === 'review' ? 'reviewAt' : pickerMode === 'recurrence-end' ? 'recurrence' : 'dueDate',
+                    fieldId: pickerMode.startsWith('start') ? 'startTime' : pickerMode.startsWith('review') ? 'reviewAt' : pickerMode === 'recurrence-end' ? 'recurrence' : 'dueDate',
                     formatDate: (value?: string) => value ?? '',
                     formatDueDate: (value?: string) => value ?? '',
                     getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'),
@@ -905,6 +978,26 @@ describe('TaskEditScheduleField', () => {
         expect(setDraftField).toHaveBeenCalledWith('recurrenceRRule', 'FREQ=YEARLY;INTERVAL=2');
     });
 
+    it.each([
+        ['startTime', { startTime: '2026-04-28' }, 'Clear Start Date'],
+        ['dueDate', { dueDate: '2026-04-28' }, 'Clear Due Date'],
+        ['reviewAt', { reviewAt: '2026-04-28' }, 'Clear taskEdit.reviewDateLabel'],
+    ] as const)('names the field on the %s clear button for screen readers, as native does', (fieldId, dates, label) => {
+        const props = {
+            customWeekdays: [], dailyInterval: 1, draft: makeDraft(dates), fieldId,
+            formatDate: (value?: string) => value ?? '', formatDueDate: (value?: string) => value ?? '',
+            getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'), monthlyPattern: 'date', onDateChange: vi.fn(),
+            openCustomRecurrence: vi.fn(), pendingDueDate: null, pendingStartDate: null, recurrenceOptions: [],
+            recurrenceRRuleValue: '', recurrenceRuleValue: '', recurrenceStrategyValue: 'strict', recurrenceWeekdayButtons: [],
+            setCustomWeekdays: vi.fn(), setDraftField: vi.fn(), setShowDatePicker: vi.fn(), showDatePicker: null, styles, t, task: null, tc,
+        } as unknown as ComponentProps<typeof TaskEditScheduleField>;
+        let tree!: renderer.ReactTestRenderer;
+        act(() => {
+            tree = renderer.create(<TaskEditScheduleField {...props} />);
+        });
+        expect(tree.root.findByProps({ accessibilityLabel: label }).props.accessibilityRole).toBe('button');
+    });
+
     it('turns the due-date time and clear chips into labelled icon buttons', () => {
         const props = {
             customWeekdays: [],
@@ -943,14 +1036,61 @@ describe('TaskEditScheduleField', () => {
         expect(timeChip.findAllByType(Text)).toHaveLength(0);
         expect(timeChip.findAll((node) => node.props?.size === 14).length).toBeGreaterThan(0);
 
-        const clearChip = tree.root.findByProps({ accessibilityLabel: 'common.clear' });
+        const clearChip = tree.root.findByProps({ accessibilityLabel: 'Clear Due Date' });
         expect(clearChip.props.accessibilityRole).toBe('button');
         expect(clearChip.findAll((node) => node.props?.size === 14).length).toBeGreaterThan(0);
     });
+
+    it('offers Add time on a set review date, shows the time once set, and Date only drops it (#1465)', () => {
+        const setDraftField = vi.fn();
+        const setShowDatePicker = vi.fn();
+        const props = {
+            customWeekdays: [],
+            dailyInterval: 1,
+            draft: makeDraft({ reviewAt: '2026-04-28' }),
+            fieldId: 'reviewAt' as const,
+            formatDate: (value?: string) => value ?? '',
+            formatDueDate: (value?: string) => value ?? '',
+            getSafePickerDateValue: () => new Date('2026-04-28T09:20:00'),
+            monthlyPattern: 'date',
+            onDateChange: vi.fn(),
+            openCustomRecurrence: vi.fn(),
+            pendingDueDate: null,
+            pendingStartDate: null,
+            recurrenceOptions: [],
+            recurrenceRRuleValue: '',
+            recurrenceRuleValue: '',
+            recurrenceStrategyValue: 'strict',
+            recurrenceWeekdayButtons: [],
+            setCustomWeekdays: vi.fn(),
+            setDraftField,
+            setShowDatePicker,
+            showDatePicker: null,
+            styles,
+            t,
+            task: null,
+            tc,
+        } as unknown as ComponentProps<typeof TaskEditScheduleField>;
+        let tree!: renderer.ReactTestRenderer;
+        act(() => {
+            tree = renderer.create(<TaskEditScheduleField {...props} />);
+        });
+
+        const addTime = tree.root.findByProps({ accessibilityLabel: 'Add time' });
+        act(() => { addTime.props.onPress(); });
+        expect(setShowDatePicker).toHaveBeenCalledWith('review-time');
+
+        act(() => { tree.update(<TaskEditScheduleField {...props} draft={makeDraft({ reviewAt: '2026-04-28T14:30' })} />); });
+        expect(tree.root.findAllByProps({ accessibilityLabel: 'Add time' })).toHaveLength(0);
+        expect(tree.root.findByProps({ accessibilityLabel: 'task.aria.reviewTime: 14:30' }).props.accessibilityRole).toBe('button');
+        const dateOnly = tree.root.findAllByType(TouchableOpacity).find((node) => node.findAllByType(Text).some((text) => text.props.children === 'taskEdit.dateOnly'))!;
+        act(() => { dateOnly.props.onPress(); });
+        expect(setDraftField).toHaveBeenCalledWith('reviewAt', '2026-04-28');
+        act(() => { tree.unmount(); });
+    });
 });
 
-// Frozen from the original RN caller at 2d62a09a, before preview extraction.
-// Source hashes and exact oracle inputs/outputs: ios-recurrence-preview-20260927-19.
+
 describe('RN recurrence calendar preview parity', () => {
     const originalTZ = process.env.TZ;
     beforeAll(() => {

@@ -1,9 +1,14 @@
-import { safeParseDate, type Project } from '@mindwtr/core';
+import { safeFormatDate, safeParseDate, type Project, type ProjectFlowMode } from '@mindwtr/core';
+import { joinDateTime, splitDateTime } from '@mindwtr/core/date-draft';
 import { Calendar, CalendarClock, CalendarRange, FolderOpenDot, ListOrdered, Plus, Settings2, Signal, Tags } from 'lucide-react';
-import { cn } from '../../../lib/utils';
 import { useNativeDateInputLocale } from '../../../hooks/use-native-date-input-locale';
 import { TokenAutocompleteInput } from '../../Task/TokenAutocompleteInput';
 import { DateField } from '../../ui/DateField';
+import { TimeInput } from '../../ui/TimeInput';
+import { normalizeDateInputValue } from '../../Task/task-item-helpers';
+import { useEffect, useRef, useState } from 'react';
+import { AreaColorPicker } from './AreaColorPicker';
+import { ProjectCalendarReference } from './ProjectCalendarReference';
 
 type ProjectDetailsFieldsProps = {
     project: Project;
@@ -18,8 +23,9 @@ type ProjectDetailsFieldsProps = {
     onNewArea: () => void;
     onManageAreas: () => void;
     onAreaChange: (value: string) => void;
-    isSequential: boolean;
-    onToggleSequential: () => void;
+    onColorChange?: (value: string | null) => unknown | Promise<unknown>;
+    flowMode: ProjectFlowMode;
+    onFlowModeChange: (mode: ProjectFlowMode) => void;
     sequentialScope: Project['sequentialScope'];
     onSequentialScopeChange: (value: Project['sequentialScope']) => void;
     status: Project['status'];
@@ -47,8 +53,9 @@ export function ProjectDetailsFields({
     onNewArea,
     onManageAreas,
     onAreaChange,
-    isSequential,
-    onToggleSequential,
+    onColorChange,
+    flowMode,
+    onFlowModeChange,
     sequentialScope,
     onSequentialScopeChange,
     status,
@@ -62,6 +69,14 @@ export function ProjectDetailsFields({
     readOnly = false,
     readOnlyHint,
 }: ProjectDetailsFieldsProps) {
+    const [colorSaving, setColorSaving] = useState(false);
+    const [colorError, setColorError] = useState(false);
+    const [colorIntent, setColorIntent] = useState<string | null>(null);
+    const colorGeneration = useRef(0);
+    useEffect(() => {
+        colorGeneration.current += 1;
+        setColorSaving(false); setColorError(false); setColorIntent(null);
+    }, [project.id]);
     const resolveText = (key: string, fallback: string) => {
         const value = t(key);
         return value && value !== key ? value : fallback;
@@ -69,6 +84,18 @@ export function ProjectDetailsFields({
     const resolvedSequenceModeLabel = resolveText('projects.sequenceMode', 'Flow Mode');
     const resolvedSequentialScope = sequentialScope === 'section' ? 'section' : 'project';
     const { nativeDateInputLocale, dateFormatSetting } = useNativeDateInputLocale();
+    const { date: reviewDate, time: reviewTime } = splitDateTime(reviewAtValue);
+    const saveColor = async (value: string | null) => {
+        const generation = colorGeneration.current;
+        setColorIntent(value);
+        setColorSaving(true);
+        setColorError(false);
+        try {
+            const result = await onColorChange?.(value);
+            if (result && typeof result === 'object' && 'success' in result && result.success === false) throw new Error('Save refused');
+        } catch { if (colorGeneration.current === generation) setColorError(true); }
+        finally { if (colorGeneration.current === generation) setColorSaving(false); }
+    };
 
     return (
         <section id="project-details-fields" className="border-b border-border/50 py-3">
@@ -84,6 +111,21 @@ export function ProjectDetailsFields({
                 title={readOnly ? readOnlyHint : undefined}
             >
             <div data-project-details-grid className="grid grid-cols-1 gap-x-2 gap-y-2 sm:grid-cols-2 xl:grid-cols-4 2xl:grid-cols-6">
+                {onColorChange && <div className="min-w-0 space-y-1">
+                    <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">{resolveText('projects.color', 'Project color')}</div>
+                    <fieldset disabled={colorSaving} className="flex items-center gap-2">
+                        <AreaColorPicker value={project.colorOverride ?? undefined} onChange={(value) => { void saveColor(value ?? null); }}
+                            title={resolveText('projects.color', 'Project color')}
+                            noneLabel={resolveText('projects.useAreaColor', 'Use Area color')}
+                            customLabel={resolveText('projects.colorCustom', 'Custom color')}
+                            applyLabel={t('common.save')} cancelLabel={t('common.cancel')} />
+                        <span className="truncate text-xs text-muted-foreground">{project.colorOverride ?? resolveText('projects.useAreaColor', 'Use Area color')}</span>
+                    </fieldset>
+                    {colorError && <div role="alert" className="text-xs text-destructive">
+                        {resolveText('projects.colorSaveFailed', 'Color could not be saved.')}{' '}
+                        <button type="button" disabled={colorSaving} className="underline" onClick={() => { void saveColor(colorIntent); }}>{t('common.retry')}</button>
+                    </div>}
+                </div>}
                 <div className="min-w-0 space-y-1">
                     <label className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider flex items-center gap-1.5 truncate">
                         <Signal className="h-3.5 w-3.5" />
@@ -106,24 +148,24 @@ export function ProjectDetailsFields({
                         <ListOrdered className="h-3.5 w-3.5" />
                         {resolvedSequenceModeLabel}
                     </label>
-                    <button
-                        type="button"
-                        onClick={onToggleSequential}
-                        className={cn(
-                            'flex h-8 w-full items-center justify-center gap-2 rounded-md border px-2 text-sm transition-colors',
-                            isSequential
-                                ? 'bg-primary text-primary-foreground border-primary/50'
-                                : 'bg-background text-muted-foreground border-border hover:bg-muted/40 hover:text-foreground'
-                        )}
-                        title={isSequential ? t('projects.sequentialTooltip') : t('projects.parallelTooltip')}
-                        aria-label={isSequential ? t('projects.sequential') : t('projects.parallel')}
+                    <select
+                        value={flowMode}
+                        onChange={(e) => onFlowModeChange(e.target.value as ProjectFlowMode)}
+                        aria-label={resolvedSequenceModeLabel}
+                        title={flowMode === 'sequential'
+                            ? t('projects.sequentialTooltip')
+                            : flowMode === 'perSection'
+                                ? resolveText('projects.perSectionTooltip', 'Per section: each section is Parallel or Sequential, chosen from its menu.')
+                                : t('projects.parallelTooltip')}
+                        className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"
                     >
-                        <ListOrdered className="h-4 w-4" />
-                        <span>{isSequential ? t('projects.sequential') : t('projects.parallel')}</span>
-                    </button>
+                        <option value="parallel">{t('projects.parallel')}</option>
+                        <option value="sequential">{t('projects.sequential')}</option>
+                        <option value="perSection">{resolveText('projects.perSection', 'Per section')}</option>
+                    </select>
                 </div>
 
-                {isSequential && (
+                {flowMode === 'sequential' && (
                     <div className="min-w-0 space-y-1">
                         <label className="text-[10px] text-muted-foreground font-medium uppercase tracking-wider flex items-center gap-1.5 truncate">
                             <ListOrdered className="h-3.5 w-3.5" />
@@ -256,13 +298,30 @@ export function ProjectDetailsFields({
                         <CalendarClock className="h-3.5 w-3.5" />
                         {t('projects.reviewAt')}
                     </label>
-                    <input
+                    <DateField
                         key={`${project.id}-review`}
-                        type="datetime-local"
-                        defaultValue={reviewAtValue}
-                        onBlur={(e) => onReviewAtChange(e.target.value)}
-                        aria-describedby="project-review-date-hint"
-                        className="h-8 w-full rounded-md border border-border bg-background px-2 text-sm text-foreground"
+                        t={t}
+                        dateAriaLabel={t('projects.reviewAt')}
+                        dateValue={reviewDate}
+                        selectedDate={safeParseDate(reviewAtValue)}
+                        dateFormatSetting={dateFormatSetting}
+                        nativeDateInputLocale={nativeDateInputLocale}
+                        dateInputClassName="h-8 rounded-md border border-border bg-background px-2 text-sm text-foreground"
+                        className="max-w-none"
+                        timeInput={(
+                            <TimeInput
+                                lang={nativeDateInputLocale}
+                                aria-label={t('task.aria.reviewTime')}
+                                aria-describedby="project-review-date-hint"
+                                value={reviewTime}
+                                onChange={(value) => onReviewAtChange(joinDateTime(reviewDate || (value ? safeFormatDate(new Date(), 'yyyy-MM-dd') : ''), value))}
+                                className="h-8 w-24 shrink-0 rounded-md border border-border bg-background px-2 text-sm text-foreground"
+                            />
+                        )}
+                        hasValue={Boolean(reviewAtValue)}
+                        onDateChange={(value) => onReviewAtChange(joinDateTime(normalizeDateInputValue(value), reviewTime))}
+                        onClear={() => onReviewAtChange('')}
+                        onDateOnly={reviewTime ? () => onReviewAtChange(reviewDate) : undefined}
                     />
                 </div>
             </div>
@@ -270,6 +329,7 @@ export function ProjectDetailsFields({
                 {t('projects.reviewAtHint')}
             </p>
             </fieldset>
+            <ProjectCalendarReference key={project.id} project={project} readOnly={readOnly} t={t} />
         </section>
     );
 }

@@ -1,19 +1,24 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AppData, Attachment } from './types';
 import { computeSha256Hex } from './attachment-hash';
+import { mergeAppData } from './sync';
+import { createMobileAttachmentAvailability } from './mobile-attachment-availability';
+import { SYNC_BACKEND_KEY, WEBDAV_URL_KEY, WEBDAV_USERNAME_KEY } from './sync-storage-keys';
 import { buildFileSyncGenerationCloudKey } from './attachment-paths';
 import { DropboxConflictError, DropboxFileNotFoundError } from './dropbox';
 import { WebDavRemoteWriteConflictError } from './webdav';
-import { WebdavHostUploadLimitError } from './attachment-transfer';
+import { createAttachmentTransferAdmission, WebdavHostUploadLimitError } from './attachment-transfer';
 import { ResponseTooLargeError } from './http-utils';
 import { createMobileAttachmentFiles, type MobileAttachmentSafPort } from './mobile-attachment-files';
 import { createMobileAttachmentCommon, type MobileAttachmentUploadTask } from './mobile-attachment-common';
 import { createMobileAttachmentBackends, type MobileAttachmentBackendsCoreFunctions } from './mobile-attachment-backends';
 import { createMemoryFileSystem, createMemoryStorage, createRecordingLog, MANAGED } from './__fixtures__/mobile-attachment-fakes';
 import { consoleLogger, setLogger, type LogPayload } from './logger';
+import { SyncEncryptionPartlyEncryptedError } from './sync-encryption';
 import {
   decryptSyncArtifact,
   defaultSyncCryptoPrimitives,
+  encryptSyncArtifact,
   encryptedSyncArtifactByteLength,
   inspectSyncArtifact,
   SYNC_CRYPTO_DEFAULT_KDF_PARAMS,
@@ -68,7 +73,11 @@ const setup = (options: {
   createUploadTask?: () => MobileAttachmentUploadTask | null;
   maxWebdavBufferedUploadBytes?: number;
   maxCloudBufferedUploadBytes?: number;
+  maxDropboxBufferedUploadBytes?: number;
+  boundedWebdavResponses?: boolean;
+  eagerFileSyncDownloads?: boolean;
   crypto?: SyncCryptoPrimitives;
+  encryptionEnabled?: boolean;
 } = {}) => {
   const memory = createMemoryFileSystem({ saf: options.saf });
   const { storage } = createMemoryStorage();
@@ -111,10 +120,10 @@ const setup = (options: {
     fs: memory.fs,
     files,
     crypto: options.crypto ?? {} as never,
-    encryption: { logSyncEncryptionEvent: async () => undefined },
+    encryption: { logSyncEncryptionEvent: async () => undefined, getSyncEncryptionStatus: async () => ({ state: options.encryptionEnabled ? 'enabled' : 'off' }) },
     installer,
     installerMayBeMissing: () => false,
-    // Skips the WebDAV request spacing; no test here waits on a timer.
+
     timersPaused: () => true,
     uploads: { createUploadTask: options.createUploadTask ?? (() => null) },
   });
@@ -126,14 +135,34 @@ const setup = (options: {
     log,
     maxWebdavBufferedUploadBytes: options.maxWebdavBufferedUploadBytes,
     maxCloudBufferedUploadBytes: options.maxCloudBufferedUploadBytes,
+    maxDropboxBufferedUploadBytes: options.maxDropboxBufferedUploadBytes,
+    boundedWebdavResponses: options.boundedWebdavResponses,
+    eagerFileSyncDownloads: options.eagerFileSyncDownloads,
     core: { withRetry: (operation) => operation(), ...options.core },
   });
-  return { backends, memory, lines, installer, order, files, common };
+  return { backends, memory, lines, installer, order, files, common, storage };
 };
 
 const webdavConfig = { url: `${BASE_URL}/data.json`, username: 'user', password: 'pw' };
 
+
+const nativeHash = (env: ReturnType<typeof setup>) => env.installer.hashAttachmentFileGeneration.mockImplementation(
+  async (path: string) => ({ sha256: (await computeSha256Hex(env.memory.read(path)!))!, size: env.memory.read(path)!.byteLength, modificationTimeMs: 1 }),
+);
+
+
 describe('WebDAV attachment pass', () => {
+  it('refuses a keyless plaintext streaming pass when the current encryption posture is enabled', async () => {
+    const requests = stubWebdavServer(() => new Response(null, { status: 201 }));
+    const createUploadTask = vi.fn(() => ({ uploadAsync: vi.fn().mockResolvedValue({ status: 201 }) }));
+    const { backends, memory } = setup({ encryptionEnabled: true, createUploadTask });
+    memory.put(LOCAL_URI, LOCAL);
+    await expect(backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL))
+      .rejects.toThrow('ATTACHMENT_POSTURE');
+    expect(createUploadTask).not.toHaveBeenCalled();
+    expect(requests).toEqual([]);
+    expect(memory.read(LOCAL_URI)).toEqual(LOCAL);
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
   });
@@ -181,7 +210,7 @@ describe('WebDAV attachment pass', () => {
       return new Response(null, { status: 201 });
     });
     const cap = encryptedSyncArtifactByteLength(source.byteLength);
-    const { backends, memory, lines } = setup({ maxWebdavBufferedUploadBytes: cap, crypto: defaultSyncCryptoPrimitives });
+    const { backends, memory, lines } = setup({ maxWebdavBufferedUploadBytes: cap, crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
     memory.put(LOCAL_URI, source);
     const input = withAttachment(fileAttachment({ size: 1 }));
     const before = structuredClone(input);
@@ -191,7 +220,7 @@ describe('WebDAV attachment pass', () => {
     expect(uploaded).toHaveLength(1);
     expect(uploaded[0].byteLength).toBe(cap);
     expect(inspectSyncArtifact(uploaded[0]).kind).toBe('encrypted');
-    expect(await decryptSyncArtifact(uploaded[0], material.key)).toEqual(source);
+    expect(await decryptSyncArtifact(uploaded[0], material.key, undefined, { kind: 'attachment', cloudKey: 'attachments/att-1.txt' })).toEqual(source);
     expect(requests.find((request) => request.method === 'PUT')?.headers['If-None-Match']).toBe('*');
     expect(attachmentOf(result)).toMatchObject({ cloudKey: 'attachments/att-1.txt', contentSize: source.byteLength });
     expect(input).toEqual(before);
@@ -212,6 +241,7 @@ describe('WebDAV attachment pass', () => {
     const { backends, memory, files, lines } = setup({
       maxWebdavBufferedUploadBytes: encryptedSyncArtifactByteLength(LOCAL.byteLength),
       crypto: { ...defaultSyncCryptoPrimitives, aesGcmSeal: seal },
+      encryptionEnabled: true,
       core: { webdavFileExists: async () => true },
     });
     const input = withAttachment(fileAttachment({ ...overrides, size: 1 }));
@@ -248,6 +278,7 @@ describe('WebDAV attachment pass', () => {
     const { backends, memory, lines } = setup({
       maxWebdavBufferedUploadBytes: encryptedSyncArtifactByteLength(0) - 1,
       crypto: { ...defaultSyncCryptoPrimitives, aesGcmSeal: seal },
+      encryptionEnabled: true,
       core: { webdavFileExists: async () => true },
     });
     const input = withAttachment(fileAttachment(overrides));
@@ -273,6 +304,7 @@ describe('WebDAV attachment pass', () => {
     const { backends, memory, files } = setup({
       maxWebdavBufferedUploadBytes: encryptedSyncArtifactByteLength(LOCAL.byteLength),
       crypto: { ...defaultSyncCryptoPrimitives, aesGcmSeal: seal },
+      encryptionEnabled: true,
     });
     memory.put(LOCAL_URI, LOCAL);
     if (growth === 'copy') {
@@ -307,7 +339,7 @@ describe('WebDAV attachment pass', () => {
     const requests = stubWebdavServer(() => new Response(null, { status: 201 }));
     const { backends, memory, files, lines } = setup({
       maxWebdavBufferedUploadBytes: encryptedSyncArtifactByteLength(0) - 1,
-      crypto: defaultSyncCryptoPrimitives,
+      crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true,
       core: { webdavFileExists: async () => true },
     });
     memory.put(LOCAL_URI, LOCAL);
@@ -333,14 +365,14 @@ describe('WebDAV attachment pass', () => {
       uploaded.push(body);
       return new Response(null, { status: 201 });
     });
-    const { backends, memory, lines } = setup({ crypto: defaultSyncCryptoPrimitives });
+    const { backends, memory, lines } = setup({ crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
     memory.put(LOCAL_URI, LOCAL);
 
     const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL, undefined, { material });
 
     expect(uploaded).toHaveLength(1);
     expect(uploaded[0].byteLength).toBe(encryptedSyncArtifactByteLength(LOCAL.byteLength));
-    expect(await decryptSyncArtifact(uploaded[0], material.key)).toEqual(LOCAL);
+    expect(await decryptSyncArtifact(uploaded[0], material.key, undefined, { kind: 'attachment', cloudKey: 'attachments/att-1.txt' })).toEqual(LOCAL);
     expect(attachmentOf(result)?.cloudKey).toBe('attachments/att-1.txt');
     expect(lines.some((line) => line.extra?.releaseCheck === 'v1.3.5/webdav-host-upload-limit')).toBe(false);
   });
@@ -354,7 +386,7 @@ describe('WebDAV attachment pass', () => {
     const requests = stubWebdavServer(() => new Response(null, { status: 201 }));
     const { backends, memory, lines, files } = setup({
       maxWebdavBufferedUploadBytes: 8 * 1024 * 1024,
-      // Keep the remote generation selected so prepare really reaches content hashing.
+
       core: { webdavFileExists: async () => true },
     });
     memory.put(LOCAL_URI, LOCAL);
@@ -560,27 +592,146 @@ describe('WebDAV attachment pass', () => {
     }));
   });
 
-  it('refuses to overwrite a remote copy that has no strong ETag', async () => {
-    const webdavPutFileVersioned = vi.fn(async () => undefined);
-    const { backends, memory } = setup({
-      core: {
+  describe('a remote copy that has no strong ETag (a PUT landed, then the save recording it was refused)', () => {
+    const REFUSAL = 'WebDAV attachment version is unavailable; refusing an unconditional overwrite';
+    const unversionedServer = (etag: string | null, remote: Uint8Array | null, contentLength?: string | null) => {
+      const webdavPutFileVersioned = vi.fn(async () => undefined);
+      const webdavGetFile = vi.fn(async () => {
+        if (!remote) throw httpError(404);
+        return toArrayBuffer(remote);
+      });
+      const core = {
         webdavMakeDirectory: vi.fn(async () => undefined),
         webdavHeadFile: vi.fn(async () => ({
-          exists: true,
-          fingerprint: null,
-          etag: 'W/"weak"',
-          lastModified: null,
-          contentLength: null,
+          exists: true, fingerprint: null, etag, lastModified: null,
+          contentLength: contentLength === undefined ? (remote ? String(remote.byteLength) : null) : contentLength,
         })),
         webdavPutFileVersioned,
+        webdavGetFile,
+      };
+      return { core, webdavPutFileVersioned, webdavGetFile };
+    };
+
+    const setupBounded = (options: Parameters<typeof setup>[0] = {}) => setup({ boundedWebdavResponses: true, ...options });
+    const adoptionLine = (lines: ReturnType<typeof setup>['lines']) => (
+      lines.find((line) => line.extra?.releaseCheck === 'v1.3.7/webdav-weak-etag-adopt')
+    );
+
+    it.each([['weak', 'W/"weak"'], ['missing', null]])(
+      'with a %s ETag, records the cloud key without a PUT when the remote holds the local bytes',
+      async (_kind, etag) => {
+        const server = unversionedServer(etag, LOCAL);
+        const { backends, memory, lines } = setupBounded({ core: server.core });
+        memory.put(LOCAL_URI, LOCAL);
+
+        const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL);
+
+        expect(server.webdavGetFile).toHaveBeenCalledTimes(1);
+        expect(server.webdavGetFile).toHaveBeenCalledWith(
+          `${BASE_URL}/attachments/att-1.txt`, expect.objectContaining({ maxBytes: LOCAL.byteLength }),
+        );
+        expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+        expect(attachmentOf(result)?.cloudKey).toBe('attachments/att-1.txt');
+        expect(adoptionLine(lines)?.extra).toEqual({ releaseCheck: 'v1.3.7/webdav-weak-etag-adopt', adopted: '1', refused: '0' });
       },
+    );
+
+    it('records an encrypted remote copy whose plaintext equals the local bytes', async () => {
+      const { common } = setupBounded({ crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      const sealed = await common.sealAttachmentBytesForUpload(LOCAL, material, 'attachments/att-1.txt');
+      const server = unversionedServer('W/"weak"', sealed);
+      const { backends, memory } = setupBounded({ core: server.core, crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      memory.put(LOCAL_URI, LOCAL);
+
+      const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL, undefined, { material });
+
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBe('attachments/att-1.txt');
     });
-    memory.put(LOCAL_URI, LOCAL);
 
-    const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL);
+    it.each([
+      ['other bytes', REMOTE, undefined],
+      ['the local bytes, unencrypted, while encryption is on', LOCAL, null],
+      ['nothing any more (404)', null, '4'],
+    ] as const)('keeps refusing, with the same error, when the remote holds %s', async (name, remote, contentLength) => {
+      const encrypted = name.includes('encryption');
+      const server = unversionedServer('W/"weak"', remote, contentLength);
+      const { backends, memory, lines } = setupBounded({ core: server.core, crypto: defaultSyncCryptoPrimitives, encryptionEnabled: encrypted });
+      memory.put(LOCAL_URI, LOCAL);
 
-    expect(webdavPutFileVersioned).not.toHaveBeenCalled();
-    expect(attachmentOf(result)?.cloudKey).toBeUndefined();
+      const result = await backends.syncWebdavAttachments(
+        withAttachment(fileAttachment()), webdavConfig, BASE_URL, undefined, encrypted ? { material } : {},
+      );
+
+      expect(server.webdavGetFile).toHaveBeenCalledTimes(1);
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBeUndefined();
+      expect(lines).toContainEqual(expect.objectContaining({
+        level: 'warn', message: 'Failed to upload attachment att-1', extra: { error: REFUSAL },
+      }));
+      expect(adoptionLine(lines)?.extra).toMatchObject({ adopted: '0', refused: '1' });
+    });
+
+    it('does not download a remote copy whose stated size differs from the local file', async () => {
+      const server = unversionedServer(null, LOCAL, String(LOCAL.byteLength + 1));
+      const { backends, memory } = setupBounded({ core: server.core });
+      memory.put(LOCAL_URI, LOCAL);
+
+      const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL);
+
+      expect(server.webdavGetFile).not.toHaveBeenCalled();
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBeUndefined();
+    });
+    it('keeps refusing, without a GET, on a host whose transport cannot bound a response while receiving it (React Native)', async () => {
+      const server = unversionedServer('W/"weak"', LOCAL);
+      const { backends, memory, lines } = setup({ core: server.core });
+      memory.put(LOCAL_URI, LOCAL);
+
+      const result = await backends.syncWebdavAttachments(withAttachment(fileAttachment()), webdavConfig, BASE_URL);
+
+      expect(server.webdavGetFile).not.toHaveBeenCalled();
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBeUndefined();
+      expect(lines).toContainEqual(expect.objectContaining({
+        level: 'warn', message: 'Failed to upload attachment att-1', extra: { error: REFUSAL },
+      }));
+    });
+
+    it('with encryption on and a stale recorded size, never records a plaintext remote copy', async () => {
+
+
+      const plaintext = new Uint8Array(encryptedSyncArtifactByteLength(LOCAL.byteLength)).fill(5);
+      const server = unversionedServer('W/"weak"', plaintext);
+      const { backends, memory, lines } = setupBounded({ core: server.core, crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      memory.put(LOCAL_URI, plaintext);
+
+      const result = await backends.syncWebdavAttachments(
+        withAttachment(fileAttachment({ size: LOCAL.byteLength })), webdavConfig, BASE_URL, undefined, { material },
+      );
+
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBeUndefined();
+      expect(adoptionLine(lines)?.extra).toMatchObject({ adopted: '0', refused: '1' });
+    });
+
+    it('measures the local file, not its recorded size: an encrypted copy of it is recorded', async () => {
+      const { common } = setup({ crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      const sealed = await common.sealAttachmentBytesForUpload(LOCAL, material, 'attachments/att-1.txt');
+      const server = unversionedServer('W/"weak"', sealed);
+      const { backends, memory } = setupBounded({ core: server.core, crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      memory.put(LOCAL_URI, LOCAL);
+
+      const result = await backends.syncWebdavAttachments(
+        withAttachment(fileAttachment({ size: 1 })), webdavConfig, BASE_URL, undefined, { material },
+      );
+
+      expect(server.webdavGetFile).toHaveBeenCalledWith(
+        `${BASE_URL}/attachments/att-1.txt`, expect.objectContaining({ maxBytes: sealed.byteLength }),
+      );
+      expect(server.webdavPutFileVersioned).not.toHaveBeenCalled();
+      expect(attachmentOf(result)?.cloudKey).toBe('attachments/att-1.txt');
+    });
   });
 
   it('streams a new upload but sends an overwrite through the checked byte PUT', async () => {
@@ -624,8 +775,8 @@ describe('WebDAV attachment pass', () => {
   });
 
   it('records a streamed upload only once a HEAD at the same URL finds its size', async () => {
-    // The native uploader follows a redirect by itself: a 307 stores the file elsewhere and a
-    // 303 stores nothing, yet the task answers 2xx.
+
+
     const task = { uploadAsync: vi.fn(async () => ({ status: 201 })), cancelAsync: vi.fn(async () => undefined) };
     const { backends, memory, lines } = setup({
       createUploadTask: () => task,
@@ -733,7 +884,7 @@ describe('WebDAV attachment pass', () => {
       ['the HEAD finds another size (another writer created it)', { confirmed: false, redirected: false, status: 200 }],
       ['the HEAD finds no file', { confirmed: false, redirected: false, status: 404 }],
     ])('keeps a 412 unsynced for a retry when %s', async (_case, proof) => {
-      // A 412 proves only that some file exists there, not that it holds these bytes.
+
       const { result, lines, logs } = await run(conflict, proof);
 
       expect(attachmentOf(result)?.cloudKey).toBeUndefined();
@@ -877,21 +1028,196 @@ describe('WebDAV attachment pass', () => {
     expect(memory.read(LOCAL_URI)).toEqual(LOCAL);
   });
 
-  it('marks the attachment unrecoverable when the remote answers 404', async () => {
-    const { backends } = setup({
-      core: { webdavGetFile: vi.fn(async () => { throw httpError(404); }) },
+  describe('design D9b W7: hash-checked download reuse and one transfer per cycle', () => {
+    const remoteOnly = async (bytes: Uint8Array | null) => fileAttachment({
+      uri: undefined, localStatus: 'missing', cloudKey: 'attachments/att-1.txt',
+      ...(bytes ? { fileHash: (await computeSha256Hex(bytes))! } : {}),
     });
 
-    const result = await backends.syncWebdavAttachments(
-      withAttachment(fileAttachment({ cloudKey: 'attachments/att-1.txt', localStatus: 'missing' })),
-      webdavConfig,
-      BASE_URL,
-    );
+    it('adopts a file at the download target whose native hash matches, with zero GETs', async () => {
+      const webdavGetFile = vi.fn(async () => toArrayBuffer(REMOTE));
+      const env = setup({ core: { webdavGetFile } });
+      nativeHash(env);
+      env.memory.put(LOCAL_URI, REMOTE);
+      const attachment = attachmentOf(await env.backends.syncWebdavAttachments(withAttachment(await remoteOnly(REMOTE)), webdavConfig, BASE_URL));
+      expect(webdavGetFile).not.toHaveBeenCalled();
+      expect(attachment).toMatchObject({ uri: LOCAL_URI, localStatus: 'available' });
+      expect(env.lines.some((line) => line.message === 'Attachment download reused a verified local file'
+        && line.extra?.releaseCheck === 'v1.3.7/attachment-download-reuse' && line.extra?.attachmentId === 'att-1')).toBe(true);
+    });
 
-    const attachment = attachmentOf(result);
-    expect(attachment?.cloudKey).toBeUndefined();
-    expect(attachment?.localStatus).toBe('missing');
-    expect(attachment?.deletedAt).toBeTruthy();
+    it('never adopts a file whose hash differs, and never adopts for a hashless attachment', async () => {
+      for (const [bytes, local] of [[REMOTE, LOCAL], [null, REMOTE]] as const) {
+        const webdavGetFile = vi.fn(async () => toArrayBuffer(REMOTE));
+        const env = setup({ core: { webdavGetFile } });
+        nativeHash(env);
+        env.memory.put(LOCAL_URI, local);
+        await env.backends.syncWebdavAttachments(withAttachment(await remoteOnly(bytes)), webdavConfig, BASE_URL);
+
+        expect(webdavGetFile).toHaveBeenCalledTimes(1);
+
+        if (bytes === null) expect(env.installer.hashAttachmentFileGeneration).not.toHaveBeenCalled();
+      }
+    });
+
+    it('makes one PUT per attachment across the phases of one cycle, one more the next cycle, and one for new content', async () => {
+      let stored = 0;
+      const requests = stubWebdavServer(() => { stored += 1; return new Response(null, { status: 500 }); });
+      const env = setup();
+      env.memory.put(LOCAL_URI, LOCAL);
+      const data = withAttachment(fileAttachment({ fileHash: (await computeSha256Hex(LOCAL))! }));
+      const puts = () => requests.filter((request) => request.method === 'PUT').length;
+
+
+      const cycle = createAttachmentTransferAdmission();
+      await env.backends.syncWebdavAttachments(data, webdavConfig, BASE_URL, undefined, { phase: 'post-merge', transferAdmission: cycle });
+      await env.backends.syncWebdavAttachments(data, webdavConfig, BASE_URL, undefined, { phase: 'post-merge', transferAdmission: cycle });
+      expect(puts()).toBe(1);
+
+      const next = createAttachmentTransferAdmission();
+      await env.backends.syncWebdavAttachments(data, webdavConfig, BASE_URL, undefined, { phase: 'post-merge', transferAdmission: next });
+      await env.backends.syncWebdavAttachments(data, webdavConfig, BASE_URL, undefined, { phase: 'post-merge', transferAdmission: next });
+      expect(puts()).toBe(2);
+
+      env.memory.put(LOCAL_URI, REMOTE);
+      const edited = withAttachment(fileAttachment({ fileHash: (await computeSha256Hex(REMOTE))! }));
+      await env.backends.syncWebdavAttachments(edited, webdavConfig, BASE_URL, undefined, { phase: 'post-merge', transferAdmission: next });
+      expect(puts()).toBe(3);
+      expect(stored).toBe(3);
+    });
+  });
+
+  it('keeps a missing WebDAV row and remote identity, backs off, then recovers after expiry', async () => {
+    const webdavGetFile = vi.fn<MobileAttachmentBackendsCoreFunctions['webdavGetFile']>()
+      .mockRejectedValueOnce(httpError(404)).mockResolvedValue(toArrayBuffer(REMOTE));
+    const { backends, files, memory, lines } = setup({ core: { webdavGetFile } });
+    const original = fileAttachment({ cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(REMOTE))! });
+    const data = withAttachment(original);
+    const before = structuredClone(data);
+
+    const result = await backends.syncWebdavAttachments(data, webdavConfig, BASE_URL);
+    const missing = attachmentOf(result)!;
+    expect(missing).toEqual({ ...original, localStatus: 'missing' });
+    expect(data).toEqual(before);
+    const peer = mergeAppData(withAttachment(original), withAttachment(missing));
+    expect(peer.tasks[0].attachments?.[0]).toMatchObject({ cloudKey: original.cloudKey, fileHash: original.fileHash });
+    expect(peer.tasks[0].attachments?.[0].deletedAt).toBeUndefined();
+    expect(files.getWebdavDownloadBackoff(original.id)).toBeGreaterThan(Date.now());
+    expect(lines).toContainEqual(expect.objectContaining({
+      message: 'WebDAV attachment not found (404); row kept',
+      extra: { id: original.id, releaseCheck: 'v1.3.8/attachment-not-found-kept' },
+    }));
+    expect(await backends.syncWebdavAttachments(withAttachment(missing), webdavConfig, BASE_URL)).toBe(false);
+    expect(webdavGetFile).toHaveBeenCalledTimes(1);
+    expect(await files.hasPendingAttachmentSyncWork(withAttachment(missing))).toBe(false);
+
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+    try {
+      const recovered = attachmentOf(await backends.syncWebdavAttachments(withAttachment(missing), webdavConfig, BASE_URL));
+      expect(recovered).toMatchObject({ cloudKey: original.cloudKey, fileHash: original.fileHash, localStatus: 'available' });
+      expect(recovered?.deletedAt).toBeUndefined();
+      expect(memory.read(LOCAL_URI)).toEqual(REMOTE);
+      expect(files.getWebdavDownloadBackoff(original.id)).toBeNull();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(['webdav', 'dropbox'] as const)('backed-off %s rows leave download slots for the next live file', async (backend) => {
+    const download = vi.fn(async () => toArrayBuffer(REMOTE));
+    const { backends, files } = setup({ core: { webdavGetFile: download, downloadDropboxFile: download } });
+    const attachments = Array.from({ length: 11 }, (_, index) => fileAttachment({
+      id: `att-${index}`, uri: '', localStatus: 'missing', cloudKey: `attachments/att-${index}.txt`,
+    }));
+    for (const attachment of attachments.slice(0, 10)) files.setWebdavDownloadBackoff(attachment.id, { status: 404 });
+    const data = withAttachment(attachments[0]);
+    data.tasks[0].attachments = attachments;
+    const result = backend === 'webdav'
+      ? await backends.syncWebdavAttachments(data, webdavConfig, BASE_URL)
+      : await backends.syncDropboxAttachments(data, 'app-key', fetch, { resolveAccessToken: async () => 'token' });
+    expect(download).toHaveBeenCalledTimes(1);
+    expect(result && result.tasks[0].attachments?.[10]).toMatchObject({ localStatus: 'available', cloudKey: 'attachments/att-10.txt' });
+  });
+
+  it('selected WebDAV recovery clears stale backoff before a newer generation arrives while daily reconciliation is idle', async () => {
+    const webdavGetFile = vi.fn<MobileAttachmentBackendsCoreFunctions['webdavGetFile']>()
+      .mockRejectedValueOnce(httpError(404)).mockResolvedValue(toArrayBuffer(LOCAL));
+    const env = setup({ core: { webdavFileExists: async () => true, webdavGetFile } });
+    await env.storage.setItem(SYNC_BACKEND_KEY, 'webdav');
+    await env.storage.setItem(WEBDAV_URL_KEY, webdavConfig.url);
+    await env.storage.setItem(WEBDAV_USERNAME_KEY, webdavConfig.username);
+    const availability = createMobileAttachmentAvailability({ files: env.files, common: env.common, storage: env.storage,
+      encryption: { getSyncEncryptionMaterial: async () => null }, getDropboxClientId: async () => '',
+      core: { isSandboxMode: () => false, withRetry: operation => operation(), webdavGetFile } });
+    const original = fileAttachment({ uri: '', localStatus: 'missing', cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(LOCAL))! });
+    expect(await env.backends.syncWebdavAttachments(withAttachment(original), webdavConfig, BASE_URL)).toBe(false);
+    expect(await env.files.isAttachmentPresenceReconciliationDue()).toBe(false);
+    const selected = await availability.ensureAttachmentAvailableDetailed(original);
+    if (selected.status !== 'available') throw new Error('Expected selected WebDAV recovery');
+    expect(env.files.getWebdavDownloadBackoff(original.id)).toBeNull();
+    await env.backends.syncWebdavAttachments(withAttachment(selected.attachment), webdavConfig, BASE_URL, undefined, { phase: 'post-merge' });
+    webdavGetFile.mockResolvedValue(toArrayBuffer(REMOTE));
+    const winner = { ...selected.attachment, fileHash: (await computeSha256Hex(REMOTE))!, contentRev: 2, contentMtimeMs: undefined, contentSize: undefined };
+    await env.backends.syncWebdavAttachments(withAttachment(winner), webdavConfig, BASE_URL, undefined, { phase: 'post-merge' });
+    expect(webdavGetFile).toHaveBeenCalledTimes(3);
+    expect(env.memory.read(LOCAL_URI)).toEqual(REMOTE);
+  });
+
+  it.each([false, true])('verified current WebDAV bytes release old backoff only outside activation even when reconciliation is idle (%s)', async activationProbe => {
+    const webdavGetFile = vi.fn(async () => toArrayBuffer(REMOTE));
+    const env = setup({ core: { webdavFileExists: async () => true, webdavGetFile } });
+    env.memory.put(LOCAL_URI, LOCAL);
+    await env.files.markAttachmentPresenceReconciled();
+    env.files.setWebdavDownloadBackoff('att-1', { status: 404 });
+    const blockedUntil = env.files.getWebdavDownloadBackoff('att-1');
+    const current = fileAttachment({ cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(LOCAL))!, contentRev: 1 });
+    await env.backends.syncWebdavAttachments(withAttachment(current), webdavConfig, BASE_URL, undefined, { phase: 'post-merge', activationProbe });
+    expect(webdavGetFile).not.toHaveBeenCalled();
+    expect(env.files.getWebdavDownloadBackoff(current.id)).toBe(activationProbe ? blockedUntil : null);
+    if (!activationProbe) {
+      const winner = { ...current, fileHash: (await computeSha256Hex(REMOTE))!, contentRev: 2 };
+      await env.backends.syncWebdavAttachments(withAttachment(winner), webdavConfig, BASE_URL, undefined, { phase: 'post-merge' });
+      expect(webdavGetFile).toHaveBeenCalledTimes(1);
+      expect(env.memory.read(LOCAL_URI)).toEqual(REMOTE);
+    }
+  });
+
+  it('a missing WebDAV remote winner keeps backoff even when stale local bytes remain', async () => {
+    const webdavGetFile = vi.fn(async (): Promise<ArrayBuffer> => { throw httpError(404); });
+    const env = setup({ core: { webdavFileExists: async () => true, webdavGetFile } });
+    env.memory.put(LOCAL_URI, LOCAL);
+    await env.files.markAttachmentPresenceReconciled();
+    const winner = fileAttachment({ cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(REMOTE))!, contentRev: 2 });
+    await env.backends.syncWebdavAttachments(withAttachment(winner), webdavConfig, BASE_URL, undefined, { phase: 'post-merge' });
+    const blockedUntil = env.files.getWebdavDownloadBackoff(winner.id);
+    expect(blockedUntil).toBeGreaterThan(Date.now());
+    await env.backends.syncWebdavAttachments(withAttachment(winner), webdavConfig, BASE_URL, undefined, { phase: 'post-merge' });
+    expect(webdavGetFile).toHaveBeenCalledTimes(1);
+    expect(env.files.getWebdavDownloadBackoff(winner.id)).toBe(blockedUntil);
+    expect(env.memory.read(LOCAL_URI)).toEqual(LOCAL);
+  });
+
+  it.each([404, 500])('a WebDAV activation probe bypasses existing backoff and never changes it on %s', async (status) => {
+    const webdavGetFile = vi.fn(async (): Promise<ArrayBuffer> => { throw httpError(status); });
+    const { backends, files } = setup({ core: { webdavGetFile } });
+    files.setWebdavDownloadBackoff('att-1', { status: 404 });
+    const blockedUntil = files.getWebdavDownloadBackoff('att-1');
+    const original = fileAttachment({ cloudKey: 'attachments/att-1.txt', localStatus: 'missing' });
+    const result = await backends.syncWebdavAttachments(withAttachment(original), webdavConfig, BASE_URL, undefined, { activationProbe: true });
+    expect(webdavGetFile).toHaveBeenCalledTimes(1);
+    expect(files.getWebdavDownloadBackoff('att-1')).toBe(blockedUntil);
+    if (status === 404) expect(attachmentOf(result)?.deletedAt).toBeTruthy();
+    else expect(result).toBe(false);
+    expect(original.deletedAt).toBeUndefined();
+  });
+
+  it('a deliberate deletion remains deleted and never requests remote bytes', async () => {
+    const webdavGetFile = vi.fn(async () => toArrayBuffer(REMOTE));
+    const { backends } = setup({ core: { webdavGetFile } });
+    const data = withAttachment(fileAttachment({ cloudKey: 'attachments/att-1.txt', deletedAt: now }));
+    expect(await backends.syncWebdavAttachments(data, webdavConfig, BASE_URL)).toBe(false);
+    expect(data.tasks[0].attachments?.[0].deletedAt).toBe(now);
+    expect(webdavGetFile).not.toHaveBeenCalled();
   });
 
   it('keeps the local bytes when a remote-winner download fails', async () => {
@@ -1238,8 +1564,8 @@ describe('self-hosted cloud attachment pass', () => {
   });
 
   it('sends every upload through the checked byte PUT, never the native uploader', async () => {
-    // The native uploader follows a redirect by itself (a 303 to /health answers the same
-    // {"ok":true}), and servers before 1.2.7 have no HEAD to prove where the file landed.
+
+
     const task = { uploadAsync: vi.fn(async () => ({ status: 200, body: '{"ok":true}' })), cancelAsync: vi.fn(async () => undefined) };
     const createUploadTask = vi.fn(() => task);
     const cloudPutFile = vi.fn(async () => undefined);
@@ -1301,6 +1627,17 @@ describe('self-hosted cloud attachment pass', () => {
 describe('Dropbox attachment pass', () => {
   const resolveAccessToken = async () => 'token';
 
+  it('refuses an oversized Dropbox snapshot before copy/read/hash or provider writes', async () => {
+    const upload = vi.fn(async () => ({ rev: 'new' }));
+    const env = setup({ maxDropboxBufferedUploadBytes: LOCAL.byteLength, core: { getDropboxFileMetadata: async () => ({ rev: 'old' }), uploadDropboxFileVersioned: upload } });
+    const bytes = new Uint8Array(LOCAL.byteLength + 1).fill(5); env.memory.put(LOCAL_URI, bytes);
+    const input = withAttachment(fileAttachment({ size: 1 })), before = structuredClone(input);
+    await expect(env.backends.syncDropboxAttachments(input, 'app-key', vi.fn() as never, { resolveAccessToken }))
+      .rejects.toThrow('Dropbox attachment upload cannot be admitted by this host transport');
+    expect(input).toEqual(before); expect(env.memory.read(LOCAL_URI)).toEqual(bytes); expect(upload).not.toHaveBeenCalled();
+    expect(env.memory.calls.filter(call => /^(readBytes|readBytesRange|copy|sha256|writeBytes|move|delete) /.test(call))).toEqual([]);
+  });
+
   it('uploads against the current revision before recording the cloud key', async () => {
     const uploadDropboxFileVersioned = vi.fn(async () => ({ rev: 'rev-2' }));
     const { backends, memory } = setup({
@@ -1346,20 +1683,100 @@ describe('Dropbox attachment pass', () => {
     )).rejects.toBeInstanceOf(DropboxConflictError);
   });
 
-  it('marks a missing remote file unrecoverable but only flags other download failures', async () => {
-    const downloadDropboxFile = vi.fn(async (): Promise<ArrayBuffer> => { throw new DropboxFileNotFoundError(); });
-    const { backends } = setup({ core: { downloadDropboxFile } });
-    const data = withAttachment(fileAttachment({ cloudKey: 'attachments/att-1.txt', localStatus: 'available' }));
+  it('keeps a Dropbox not-found row and remote identity, backs off, then recovers', async () => {
+    const downloadDropboxFile = vi.fn<MobileAttachmentBackendsCoreFunctions['downloadDropboxFile']>()
+      .mockRejectedValueOnce(new DropboxFileNotFoundError()).mockResolvedValue(toArrayBuffer(REMOTE));
+    const { backends, files, memory } = setup({ core: { downloadDropboxFile } });
+    const original = fileAttachment({ cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(REMOTE))! });
+    const data = withAttachment(original);
     const fetcher = vi.fn() as unknown as typeof fetch;
 
-    const missing = attachmentOf(await backends.syncDropboxAttachments(data, 'app-key', fetcher, { resolveAccessToken }));
-    expect(missing).toMatchObject({ cloudKey: undefined, localStatus: 'missing' });
-    expect(missing?.deletedAt).toBeTruthy();
+    const missing = attachmentOf(await backends.syncDropboxAttachments(data, 'app-key', fetcher, { resolveAccessToken }))!;
+    expect(missing).toEqual({ ...original, localStatus: 'missing' });
+    expect(files.getWebdavDownloadBackoff(original.id)).toBeGreaterThan(Date.now());
+    expect(await backends.syncDropboxAttachments(withAttachment(missing), 'app-key', fetcher, { resolveAccessToken })).toBe(false);
+    expect(downloadDropboxFile).toHaveBeenCalledTimes(1);
+    const recovered = attachmentOf(await backends.syncDropboxAttachments(withAttachment(missing), 'app-key', fetcher, { resolveAccessToken, activationProbe: true }));
+    expect(recovered).toMatchObject({ cloudKey: original.cloudKey, fileHash: original.fileHash, localStatus: 'available' });
+    expect(recovered?.deletedAt).toBeUndefined();
+    expect(memory.read(LOCAL_URI)).toEqual(REMOTE);
+    expect(files.getWebdavDownloadBackoff(original.id)).not.toBeNull();
+  });
 
-    downloadDropboxFile.mockImplementation(async () => { throw httpError(500); });
-    const failed = attachmentOf(await backends.syncDropboxAttachments(data, 'app-key', fetcher, { resolveAccessToken }));
-    expect(failed).toMatchObject({ cloudKey: 'attachments/att-1.txt', localStatus: 'missing' });
-    expect(failed?.deletedAt).toBeUndefined();
+  it('pending Dropbox recovery backs off not-found while retaining its pending remote identity', async () => {
+    const downloadDropboxFile = vi.fn<MobileAttachmentBackendsCoreFunctions['downloadDropboxFile']>()
+      .mockRejectedValue(new DropboxFileNotFoundError());
+    const { backends, files, memory } = setup({ core: { downloadDropboxFile } });
+    const original = fileAttachment({ uri: '', localStatus: 'missing', cloudKey: 'attachments/att-1.txt',
+      fileHash: (await computeSha256Hex(REMOTE))!, pendingContentUpload: true });
+    const data = withAttachment(original), before = structuredClone(data);
+    const options = { phase: 'post-merge' as const, resolveAccessToken };
+    expect(await backends.syncDropboxAttachments(data, 'app-key', fetch, options)).toBe(false);
+    expect(data).toEqual(before);
+    const blockedUntil = files.getWebdavDownloadBackoff(original.id);
+    expect(blockedUntil).toBeGreaterThan(Date.now());
+    expect(await backends.syncDropboxAttachments(data, 'app-key', fetch, options)).toBe(false);
+    expect(downloadDropboxFile).toHaveBeenCalledTimes(1);
+    expect(await files.hasPendingAttachmentSyncWork(data)).toBe(false);
+    expect(await backends.syncDropboxAttachments(data, 'app-key', fetch, { ...options, activationProbe: true })).toBe(false);
+    expect(files.getWebdavDownloadBackoff(original.id)).toBe(blockedUntil);
+    expect(data).toEqual(before);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 16 * 60_000);
+    downloadDropboxFile.mockResolvedValue(toArrayBuffer(REMOTE));
+    try {
+      const result = await backends.syncDropboxAttachments(data, 'app-key', fetch, options);
+      expect(attachmentOf(result)).toMatchObject({ cloudKey: original.cloudKey, fileHash: original.fileHash, localStatus: 'available' });
+      expect(attachmentOf(result)?.pendingContentUpload).toBeUndefined();
+      expect(attachmentOf(result)?.deletedAt).toBeUndefined();
+      expect(memory.read(LOCAL_URI)).toEqual(REMOTE);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('a Dropbox not-found activation probe leaves no ordinary backoff', async () => {
+    const downloadDropboxFile = vi.fn(async (): Promise<ArrayBuffer> => { throw new DropboxFileNotFoundError(); });
+    const { backends, files } = setup({ core: { downloadDropboxFile } });
+    const original = fileAttachment({ cloudKey: 'attachments/att-1.txt', localStatus: 'missing' });
+    const result = await backends.syncDropboxAttachments(withAttachment(original), 'app-key', fetch, { resolveAccessToken, activationProbe: true });
+    expect(attachmentOf(result)?.deletedAt).toBeTruthy();
+    expect(original.deletedAt).toBeUndefined();
+    expect(files.getWebdavDownloadBackoff(original.id)).toBeNull();
+  });
+
+});
+
+describe('design D9b W7 on the bespoke backends', () => {
+  const resolveAccessToken = async () => 'token';
+
+  it('Dropbox adopts a matching file at the download target with zero downloads, and downloads once per cycle', async () => {
+    const downloadDropboxFile = vi.fn(async (): Promise<ArrayBuffer> => { throw httpError(500); });
+    const env = setup({ core: { downloadDropboxFile } });
+    nativeHash(env);
+    const fetcher = vi.fn() as unknown as typeof fetch;
+    const remote = fileAttachment({ uri: undefined, localStatus: 'missing', cloudKey: 'attachments/att-1.txt', fileHash: (await computeSha256Hex(REMOTE))! });
+    const cycle = createAttachmentTransferAdmission();
+    await env.backends.syncDropboxAttachments(withAttachment(remote), 'app-key', fetcher, { resolveAccessToken, transferAdmission: cycle });
+    await env.backends.syncDropboxAttachments(withAttachment(remote), 'app-key', fetcher, { resolveAccessToken, transferAdmission: cycle });
+    expect(downloadDropboxFile).toHaveBeenCalledTimes(1);
+    env.memory.put(LOCAL_URI, REMOTE);
+    const adopted = attachmentOf(await env.backends.syncDropboxAttachments(withAttachment(remote), 'app-key', fetcher, { resolveAccessToken }));
+    expect(downloadDropboxFile).toHaveBeenCalledTimes(1);
+    expect(adopted).toMatchObject({ uri: LOCAL_URI, localStatus: 'available' });
+  });
+
+  it('Cloud makes one PUT per attachment across the phases of one cycle', async () => {
+    const cloudPutFile = vi.fn(async () => { throw httpError(500); });
+    const env = setup({ core: { cloudPutFile } });
+    env.memory.put(LOCAL_URI, LOCAL);
+    const data = withAttachment(fileAttachment({ fileHash: (await computeSha256Hex(LOCAL))! }));
+    const cycle = createAttachmentTransferAdmission();
+    const config = { url: 'https://cloud.example.com/v1/data', token: 'token' };
+    await env.backends.syncCloudAttachments(data, config, 'https://cloud.example.com/v1', { phase: 'post-merge', transferAdmission: cycle });
+    await env.backends.syncCloudAttachments(data, config, 'https://cloud.example.com/v1', { phase: 'post-merge', transferAdmission: cycle });
+    expect(cloudPutFile).toHaveBeenCalledTimes(1);
+    await env.backends.syncCloudAttachments(data, config, 'https://cloud.example.com/v1', { phase: 'post-merge', transferAdmission: createAttachmentTransferAdmission() });
+    expect(cloudPutFile).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -1394,6 +1811,200 @@ describe('File Sync attachment pass', () => {
       level: 'warn',
       message: 'File Sync activation left an attachment the folder does not hold yet',
       extra: { releaseCheck: 'v1.3.0/mobile-file-activation-absent-blob' },
+    });
+  });
+
+  describe('a generation only the folder holds', () => {
+    const REMOTE = new TextEncoder().encode('peer attachment bytes');
+    const remoteAttachment = async () => {
+      const cloudKey = buildFileSyncGenerationCloudKey(fileAttachment(), (await computeSha256Hex(REMOTE))!);
+      return { cloudKey, attachment: fileAttachment({ uri: '', cloudKey, fileHash: (await computeSha256Hex(REMOTE))!, localStatus: 'missing' }) };
+    };
+
+    it('stays remote for an on-demand open by default', async () => {
+      const { backends, memory } = setup();
+      const { cloudKey, attachment } = await remoteAttachment();
+      memory.put(`${SYNC_DIR}${cloudKey.split('/').pop()}`, REMOTE);
+
+      const result = await backends.syncFileAttachments(withAttachment(attachment), 'file:///sdcard/Mindwtr/data.json');
+
+      expect(result).toBe(false);
+      expect([...memory.files.keys()].filter((uri) => uri.startsWith(MANAGED))).toEqual([]);
+    });
+
+    it('is installed during the pass on a host that cannot open the folder on demand', async () => {
+      const { backends, memory } = setup({ eagerFileSyncDownloads: true });
+      const { cloudKey, attachment } = await remoteAttachment();
+      memory.put(`${SYNC_DIR}${cloudKey.split('/').pop()}`, REMOTE);
+
+      const result = await backends.syncFileAttachments(withAttachment(attachment), 'file:///sdcard/Mindwtr/data.json');
+
+      expect(attachmentOf(result)?.localStatus).toBe('available');
+      expect(memory.read(attachmentOf(result)!.uri)).toEqual(REMOTE);
+    });
+
+    it('is never installed by an activation probe', async () => {
+      const { backends, memory, installer } = setup({ eagerFileSyncDownloads: true });
+      const { cloudKey, attachment } = await remoteAttachment();
+      memory.put(`${SYNC_DIR}${cloudKey.split('/').pop()}`, REMOTE);
+
+      await backends.syncFileAttachments(withAttachment(attachment), 'file:///sdcard/Mindwtr/data.json', undefined, { activationProbe: true });
+
+      expect(installer.installAttachmentFileGeneration).not.toHaveBeenCalled();
+      expect([...memory.files.keys()].filter((uri) => uri.startsWith(MANAGED))).toEqual([]);
+    });
+  });
+
+  describe('in a folder an interrupted encryption enable left partly encrypted', () => {
+    const sealedPeer = () => encryptSyncArtifact(new TextEncoder().encode('peer attachment'), material, defaultSyncCryptoPrimitives, { kind: 'document' });
+
+    it('a device with encryption off uploads nothing into a path folder and stops the pass', async () => {
+      const { backends, memory, installer, lines } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}peer.txt`, await sealedPeer());
+
+      await expect(backends.syncFileAttachments(withAttachment(fileAttachment()), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+
+      expect(installer.reserveFileSyncAttachmentPublication).not.toHaveBeenCalled();
+      expect([...memory.files.keys()].filter((uri) => uri.startsWith(SYNC_DIR))).toEqual([`${SYNC_DIR}peer.txt`]);
+      expect(lines).toContainEqual(expect.objectContaining({
+        level: 'warn',
+        extra: expect.objectContaining({ releaseCheck: 'v1.3.8/file-partly-encrypted-upload' }),
+      }));
+    });
+
+    it('a device with the key still uploads its sealed generation there', async () => {
+      const { backends, memory } = setup({ crypto: defaultSyncCryptoPrimitives, encryptionEnabled: true });
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}peer.txt`, await sealedPeer());
+
+      const result = await backends.syncFileAttachments(withAttachment(fileAttachment()), 'file:///sdcard/Mindwtr/data.json', undefined, { material });
+
+      expect(attachmentOf(result)?.cloudKey).toBeDefined();
+    });
+
+    const plain = (index: number) => new TextEncoder().encode(`referenced attachment ${index}`);
+    const referenced = (index: number, fields: Partial<Attachment> = {}): Attachment => fileAttachment({
+      id: `r${index}`, title: `r${index}.txt`, uri: '', localStatus: 'missing', cloudKey: `attachments/r${index}.txt`, size: plain(index).length, ...fields,
+    });
+    const withRecords = (...records: Attachment[]): AppData => {
+      const data = withAttachment(fileAttachment());
+      data.tasks[0].attachments!.push(...records);
+      return data;
+    };
+    const headReads = (memory: ReturnType<typeof setup>['memory']) => memory.calls.filter((call) => call.startsWith(`readBytesRange ${SYNC_DIR}`));
+
+    it('judges a plaintext folder of referenced entries by size alone, with no header read', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      for (let index = 0; index < 5; index += 1) memory.put(`${SYNC_DIR}r${index}.txt`, plain(index));
+
+      const result = await backends.syncFileAttachments(withRecords(...[0, 1, 2, 3, 4].map((index) => referenced(index))), 'file:///sdcard/Mindwtr/data.json');
+
+      expect(attachmentOf(result)?.cloudKey).toBeDefined();
+      expect(headReads(memory)).toEqual([]);
+    });
+
+    it('refuses an entry an interrupted enable sealed under its known name', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}r0.txt`, await encryptSyncArtifact(plain(0), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}r1.txt`, plain(1));
+
+      await expect(backends.syncFileAttachments(withRecords(referenced(0), referenced(1)), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+    });
+
+    it('reads and judges a referenced entry whose record has no size', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}r0.txt`, plain(0));
+      memory.put(`${SYNC_DIR}r1.txt`, await encryptSyncArtifact(plain(1), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}r2.txt`, plain(2));
+
+      await expect(backends.syncFileAttachments(withRecords(referenced(0), referenced(1, { size: undefined }), referenced(2)), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+      expect(headReads(memory)).toEqual([`readBytesRange ${SYNC_DIR}r1.txt`]);
+    });
+
+    it('picks the first entry in code-unit order, the order Enable seals in, not localeCompare', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}a.txt`, plain(0));
+      memory.put(`${SYNC_DIR}B.txt`, await encryptSyncArtifact(plain(1), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}c.txt`, plain(2));
+      const records = [referenced(0, { id: 'a', title: 'a.txt', cloudKey: 'attachments/a.txt' }), referenced(2, { id: 'c', title: 'c.txt', cloudKey: 'attachments/c.txt' })];
+
+      await expect(backends.syncFileAttachments(withRecords(...records), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+    });
+
+    it('judges the first real entry, not the installer lock file that sorts before it', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}.mindwtr-attachment-installer.lock`, new Uint8Array(0));
+      memory.put(`${SYNC_DIR}a.txt`, await encryptSyncArtifact(plain(0), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}c.txt`, plain(2));
+
+      await expect(backends.syncFileAttachments(withRecords(referenced(2, { id: 'c', title: 'c.txt', cloudKey: 'attachments/c.txt' })), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+    });
+
+    it('does not refuse a plaintext folder for a sealed transition scratch copy left in attachments/', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}.mindwtr-et-q-0001-r0.txt`, await encryptSyncArtifact(plain(0), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}r0.txt`, plain(0));
+      memory.put(`${SYNC_DIR}r1.txt`, plain(1));
+
+      const result = await backends.syncFileAttachments(withRecords(referenced(0), referenced(1)), 'file:///sdcard/Mindwtr/data.json');
+
+      expect(attachmentOf(result)?.cloudKey).toBeDefined();
+    });
+
+    it('fails closed when a present entry cannot be read, and passes an entry gone since the listing', async () => {
+      const unreadable = setup();
+      unreadable.memory.put(LOCAL_URI, LOCAL);
+      unreadable.memory.put(`${SYNC_DIR}a.txt`, plain(0));
+      unreadable.memory.put(`${SYNC_DIR}c.txt`, plain(2));
+      unreadable.memory.fail('readBytesRange', new Error('The provider could not open the document'), `${SYNC_DIR}a.txt`);
+      const waited = await unreadable.backends.syncFileAttachments(withRecords(), 'file:///sdcard/Mindwtr/data.json');
+      expect(waited === false || !attachmentOf(waited)?.cloudKey).toBe(true);
+      expect(unreadable.memory.calls.some((call) => call.startsWith(`writeBytes ${SYNC_DIR}`) || call.startsWith(`copy `) && call.includes(`-> ${SYNC_DIR}`))).toBe(false);
+
+      const gone = setup();
+      gone.memory.put(LOCAL_URI, LOCAL);
+      gone.memory.put(`${SYNC_DIR}c.txt`, plain(2));
+      gone.memory.fail('readBytesRange', Object.assign(new Error(`ENOENT: no such file or directory ${SYNC_DIR}a.txt`), { code: 'ENOENT' }), `${SYNC_DIR}c.txt`);
+      const result = await gone.backends.syncFileAttachments(withRecords(), 'file:///sdcard/Mindwtr/data.json');
+      expect(attachmentOf(result)?.cloudKey).toBeDefined();
+    });
+
+    it('judges the first file of a subfolder that sorts before every other entry', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}r0.txt`, plain(0));
+      memory.put(`${SYNC_DIR}r1.txt`, plain(1));
+      await memory.fs.makeDirectory(`${SYNC_DIR}Archive`);
+      memory.put(`${SYNC_DIR}Archive/x.txt`, await encryptSyncArtifact(plain(9), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+
+      await expect(backends.syncFileAttachments(withRecords(referenced(0), referenced(1)), 'file:///sdcard/Mindwtr/data.json'))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+      expect(headReads(memory)).toEqual([`readBytesRange ${SYNC_DIR}Archive/x.txt`]);
+    });
+
+    it('does not refuse an unreferenced sealed entry between plaintext first and last entries', async () => {
+      const { backends, memory } = setup();
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(`${SYNC_DIR}r0.txt`, plain(0));
+      memory.put(`${SYNC_DIR}r1.txt`, await encryptSyncArtifact(plain(1), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      memory.put(`${SYNC_DIR}r2.txt`, plain(2));
+
+      const result = await backends.syncFileAttachments(withRecords(referenced(0), referenced(2)), 'file:///sdcard/Mindwtr/data.json');
+
+      expect(attachmentOf(result)?.cloudKey).toBeDefined();
+      expect(headReads(memory)).toEqual([]);
     });
   });
 
@@ -1446,6 +2057,89 @@ describe('File Sync attachment pass', () => {
         message: 'Failed to copy attachment att-1 to sync folder',
         extra: { error: 'SAF attachment writes are unavailable' },
       }));
+    });
+
+    it('takes sizes from the one listing: a plaintext folder is judged with no header read, an entry with no listed size is read', async () => {
+      const plain = (name: string) => new TextEncoder().encode(`referenced ${name}`);
+      const unsized = new Set<string>();
+      let put: (uri: string, bytes: Uint8Array) => void = () => undefined;
+      const saf = createSaf((uri, bytes) => put(uri, bytes), true);
+      const { backends, memory } = setup({ saf });
+      put = memory.put;
+      saf.listChildren = vi.fn(async (uri: string) => (await saf.readDirectory(uri)).map((child) => {
+        const name = decodeURIComponent(child.slice(child.lastIndexOf('%2F') + 3));
+        return { uri: child, name, size: unsized.has(name) ? null : memory.read(child)?.length ?? null };
+      }));
+      memory.put(LOCAL_URI, LOCAL);
+      const records: Attachment[] = [];
+      for (const name of ['r0.txt', 'r1.txt', 'r2.txt']) {
+        memory.put(await saf.createFile!(ATTACHMENTS, name, 'application/octet-stream'), plain(name));
+        records.push(fileAttachment({ id: name, title: name, uri: '', localStatus: 'missing', cloudKey: `attachments/${name}`, size: plain(name).length }));
+      }
+      const data = withAttachment(fileAttachment({ size: LOCAL.length }));
+      data.tasks[0].attachments!.push(...records);
+      const reads = () => memory.calls.filter((call) => call.startsWith(`readBytesRange ${ATTACHMENTS}`));
+
+      const synced = await backends.syncFileAttachments(data, TREE);
+      expect(attachmentOf(synced)?.cloudKey).toBeDefined();
+      expect(reads()).toEqual([]);
+
+      memory.put(`${ATTACHMENTS}%2Fr1.txt`, await encryptSyncArtifact(plain('r1.txt'), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      unsized.add('r1.txt');
+
+      const next = synced as AppData;
+      memory.put(`${MANAGED}att-2.txt`, LOCAL);
+      next.tasks[0].attachments!.push(fileAttachment({ id: 'att-2', title: 'att-2.txt', uri: `${MANAGED}att-2.txt` }));
+      await expect(backends.syncFileAttachments(next, TREE)).rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+      expect(reads()).toEqual([`readBytesRange ${ATTACHMENTS}%2Fr1.txt`]);
+    });
+
+    it('enters a first-sorting subfolder the listing marks as a folder, as desktop\'s Enable does', async () => {
+      const ARCHIVE = `${ATTACHMENTS}%2FArchive`;
+      const SEALED = `${ARCHIVE}%2Fx.txt`;
+      const R0 = `${ATTACHMENTS}%2Fr0.txt`;
+      const rows: Record<string, { uri: string; name: string; size: number | null; mime: string | null }[]> = {
+        [FOLDER]: [{ uri: ATTACHMENTS, name: 'attachments', size: null, mime: 'vnd.android.document/directory' }],
+        [ATTACHMENTS]: [
+          { uri: ARCHIVE, name: 'Archive', size: null, mime: 'vnd.android.document/directory' },
+          { uri: R0, name: 'r0.txt', size: 3, mime: 'text/plain' },
+        ],
+        [ARCHIVE]: [{ uri: SEALED, name: 'x.txt', size: null, mime: 'text/plain' }],
+      };
+      const saf: MobileAttachmentSafPort = {
+        readDirectory: async (uri) => (rows[uri] ?? []).map((row) => row.uri),
+        listChildren: async (uri) => rows[uri] ?? [],
+        makeDirectory: async () => ATTACHMENTS,
+        createFile: vi.fn(async () => { throw new Error('no create expected'); }),
+        writeBytes: vi.fn(async () => undefined),
+      };
+      const { backends, memory } = setup({ saf });
+      memory.put(LOCAL_URI, LOCAL);
+      memory.put(R0, new Uint8Array([1, 2, 3]));
+      memory.put(SEALED, await encryptSyncArtifact(new TextEncoder().encode('desktop sealed this'), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      const data = withAttachment(fileAttachment());
+      data.tasks[0].attachments!.push(fileAttachment({ id: 'r0', title: 'r0.txt', uri: '', localStatus: 'missing', cloudKey: 'attachments/r0.txt', size: 3 }));
+
+      await expect(backends.syncFileAttachments(data, TREE)).rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+      expect(saf.createFile).not.toHaveBeenCalled();
+      expect(memory.calls.filter((call) => call.startsWith('readBytesRange'))).toEqual([`readBytesRange ${SEALED}`]);
+    });
+
+    it('a device with encryption off uploads nothing beside an attachment an interrupted enable sealed', async () => {
+      let put: (uri: string, bytes: Uint8Array) => void = () => undefined;
+      const saf = createSaf((uri, bytes) => put(uri, bytes), true);
+      const { backends, memory } = setup({ saf });
+      put = memory.put;
+      memory.put(LOCAL_URI, LOCAL);
+      const peer = await saf.createFile!(ATTACHMENTS, 'peer.txt', 'application/octet-stream');
+      memory.put(peer, await encryptSyncArtifact(new TextEncoder().encode('peer attachment'), material, defaultSyncCryptoPrimitives, { kind: 'document' }));
+      vi.mocked(saf.createFile!).mockClear();
+
+      await expect(backends.syncFileAttachments(withAttachment(fileAttachment()), TREE))
+        .rejects.toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
+
+      expect(saf.createFile).not.toHaveBeenCalled();
+      expect(saf.writeBytes).not.toHaveBeenCalled();
     });
   });
 });

@@ -97,7 +97,7 @@ describe('Task View reference target', () => {
         changeTask('source', { status: 'reference', projectId: 'target', contexts: ['hidden'], tags: ['visible'] });
         view = { ...view, draft: createTaskDraft(saved()) };
         refresh();
-        expect(read(tokenInput('contexts', 0))).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+        expect(read(tokenInput('contexts', 0))).toEqual({ ok: true, value: { kind: 'context', id: '@hidden' } });
         expect(read(tokenInput('tags', 0))).toEqual({ ok: true, value: { kind: 'tag', id: '#visible' } });
         expect(read(projectInput())).toEqual({ ok: true, value: { kind: 'project', id: 'target' } });
         changeTask('source', { status: 'archived', projectId: 'archived-project' });
@@ -183,14 +183,14 @@ describe('Task View reference target', () => {
         expect(writes).not.toHaveBeenCalled();
     });
 
-    it('resolves reference bullets and archived read-only checklist links without a description', () => {
+    it('resolves reference checklist and archived read-only checklist links without a description', () => {
         changeTask('source', { description: '', status: 'reference', checklist: [
             { id: 'c1', title: '[[project:target|Project]]', isCompleted: false },
         ] });
         view = { ...view, draft: createTaskDraft(saved()), checklist: saved().checklist };
         refresh();
         expect(value(host.getTaskView(view)).rows.find((row) => row.type === 'checklist'))
-            .toMatchObject({ bullets: true, tappable: false });
+            .toMatchObject({ tappable: true });
         expect(read(checklistInput(0, 0))).toEqual({ ok: true, value: { kind: 'project', id: 'target' } });
         changeTask('source', { status: 'next', projectId: 'archived-project' });
         view = { ...view, draft: createTaskDraft(saved()) };

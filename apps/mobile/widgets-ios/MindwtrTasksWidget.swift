@@ -2,8 +2,12 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
+#if canImport(UIKit)
+import UIKit
+#endif
+
 let mindwtrWidgetKind = "MindwtrTasksWidget"
-private let mindwtrWidgetAppGroup = "group.tech.dongdongbh.mindwtr"
+private let mindwtrWidgetAppGroup = MindwtrWidgetActionStore.appGroupIdentifier
 private let mindwtrWidgetPayloadKey = "mindwtr-ios-widget-payload"
 private let mindwtrWidgetPayloadKeySmall = "mindwtr-ios-widget-payload-small"
 private let mindwtrWidgetPayloadKeyMedium = "mindwtr-ios-widget-payload-medium"
@@ -22,7 +26,7 @@ struct MindwtrWidgetListPayload: Decodable {
     let dateLabel: String?
     let sections: [MindwtrWidgetSection]?
     let items: [MindwtrWidgetTaskItem]?
-    // Optional so snapshots written by older app versions remain decodable.
+
     let openUri: String?
 }
 
@@ -85,7 +89,7 @@ struct MindwtrTasksWidgetPayload: Decodable {
     let headerTitle: String
     let subtitle: String
     let dateLabel: String?
-    // Optional: payloads written before the field existed may still be cached.
+
     let focusedCount: Int?
     let items: [MindwtrWidgetTaskItem]
     let sections: [MindwtrWidgetSection]?
@@ -100,6 +104,7 @@ struct MindwtrTasksWidgetPayload: Decodable {
     let quickCaptureUri: String
     let themeMode: String?
     let palette: MindwtrWidgetPalette
+    let upcomingDays: MindwtrWidgetUpcomingDays?
 
     static var fallback: MindwtrTasksWidgetPayload {
         MindwtrTasksWidgetPayload(
@@ -119,7 +124,8 @@ struct MindwtrTasksWidgetPayload: Decodable {
             focusUri: "mindwtr:///focus",
             quickCaptureUri: "mindwtr:///capture-quick?mode=text",
             themeMode: "system",
-            palette: .light
+            palette: .light,
+            upcomingDays: nil
         )
     }
 
@@ -136,8 +142,14 @@ struct MindwtrTasksWidgetPayload: Decodable {
         pendingActions: [MindwtrWidgetPendingAction] = [],
         at date: Date = Date()
     ) -> MindwtrTasksWidgetPayload {
-        let normalizedId = nonEmpty(listId) ?? "focus"
-        let focusPayload = unfilteredSelection(for: "focus")
+        var normalizedId = nonEmpty(listId) ?? "focus"
+
+        var focusListId = "focus"
+        if normalizedId == mindwtrFocusAvailableListId {
+            normalizedId = "focus"
+            if lists?[mindwtrFocusAvailableListId] != nil { focusListId = mindwtrFocusAvailableListId }
+        }
+        let focusPayload = unfilteredSelection(for: focusListId)
         let nextPayload = unfilteredSelection(for: "next")
         let resolvedId = MindwtrWidgetActionProjection.resolvedListId(
             requestedListId: normalizedId,
@@ -148,8 +160,8 @@ struct MindwtrTasksWidgetPayload: Decodable {
             pendingActions: pendingActions,
             at: date
         )
-        return unfilteredSelection(for: resolvedId)
-            .filteringHiddenActions(pendingActions, at: date)
+        return unfilteredSelection(for: resolvedId == "focus" ? focusListId : resolvedId)
+            .filteringHiddenActions(pendingActions, at: date, upcomingOnly: resolvedId == "upcoming")
     }
 
     func title(forList listId: String) -> String? {
@@ -179,11 +191,12 @@ struct MindwtrTasksWidgetPayload: Decodable {
 
     private func unfilteredSelection(for listId: String) -> MindwtrTasksWidgetPayload {
         if let list = lists?[listId] {
+            let isFocus = listId == "focus" || listId == mindwtrFocusAvailableListId
             return replacingRoot(
-                // The default is the short localized Today label published at
-                // the root. Explicit lists use their own localized title.
-                title: listId == "focus" ? headerTitle : list.title,
-                dateLabel: listId == "focus" ? (list.dateLabel ?? self.dateLabel) : list.dateLabel,
+
+
+                title: isFocus ? headerTitle : list.title,
+                dateLabel: isFocus ? (list.dateLabel ?? self.dateLabel) : list.dateLabel,
                 sections: list.sections ?? [],
                 items: list.items ?? [],
                 openUri: MindwtrWidgetListNavigation.destination(
@@ -222,20 +235,31 @@ struct MindwtrTasksWidgetPayload: Decodable {
 
     private func filteringHiddenActions(
         _ pendingActions: [MindwtrWidgetPendingAction],
-        at date: Date
+        at date: Date,
+        upcomingOnly: Bool
     ) -> MindwtrTasksWidgetPayload {
-        let visibleItems = items.filter {
-            !MindwtrWidgetActionProjection.isHidden($0.actionIdentity, by: pendingActions, at: date)
-        }
-        let visibleSections = sections?.compactMap { section -> MindwtrWidgetSection? in
-            let items = section.items.filter {
-                !MindwtrWidgetActionProjection.isHidden($0.actionIdentity, by: pendingActions, at: date)
+        func isVisible(_ item: MindwtrWidgetTaskItem) -> Bool {
+
+            if upcomingOnly || item.isUpcomingPreview {
+                return true
             }
+            return !MindwtrWidgetActionProjection.isHidden(item.actionIdentity, by: pendingActions, at: date)
+        }
+        func relabeled(_ item: MindwtrWidgetTaskItem) -> MindwtrWidgetTaskItem {
+            item.relabeled(days: upcomingDays, now: date)
+        }
+        let visibleItems = items.filter(isVisible).map(relabeled)
+        let visibleSections = sections?.compactMap { section -> MindwtrWidgetSection? in
+            let items = section.items.filter(isVisible).map(relabeled)
             guard !items.isEmpty else { return nil }
+            let groupPrefixes = ["context:", "tag:", "project:", "area:", "energy:", "priority:", "person:"]
+            let grouped = groupPrefixes.contains { section.key?.hasPrefix($0) == true }
+            let hiddenCount = Set(section.items.filter { !isVisible($0) }.map(\.id)).count
+            let detail = grouped ? section.detail.flatMap { Int($0) }.map { String(max(0, $0 - hiddenCount)) } : section.detail
             return MindwtrWidgetSection(
                 key: section.key,
                 title: section.title,
-                detail: section.detail,
+                detail: detail,
                 items: items
             )
         }
@@ -272,16 +296,20 @@ struct MindwtrTasksWidgetPayload: Decodable {
             focusUri: nonEmpty(openUri) ?? focusUri,
             quickCaptureUri: quickCaptureUri,
             themeMode: themeMode,
-            palette: palette
+            palette: palette,
+            upcomingDays: upcomingDays
         )
     }
 }
 
 private extension MindwtrWidgetTaskItem {
     var actionIdentity: MindwtrWidgetActionIdentity {
-        MindwtrWidgetActionIdentity(taskId: id, completionToken: completionToken)
+        MindwtrWidgetActionIdentity(taskId: id, completionToken: isUpcomingPreview ? nil : completionToken)
     }
 }
+
+
+let mindwtrFocusAvailableListId = "focus:available"
 
 func nonEmpty(_ value: String?) -> String? {
     guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
@@ -294,11 +322,12 @@ struct MindwtrTasksWidgetEntry: TimelineEntry {
     let date: Date
     let payload: MindwtrTasksWidgetPayload
     let pendingActions: [MindwtrWidgetPendingAction]
+    let listId: String
 }
 
 struct MindwtrTasksWidgetProvider: TimelineProvider {
     func placeholder(in _: Context) -> MindwtrTasksWidgetEntry {
-        MindwtrTasksWidgetEntry(date: Date(), payload: .fallback, pendingActions: [])
+        MindwtrTasksWidgetEntry(date: Date(), payload: .fallback, pendingActions: [], listId: "focus")
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MindwtrTasksWidgetEntry) -> Void) {
@@ -328,7 +357,8 @@ enum MindwtrTasksWidgetSnapshotStore {
                 pendingActions: pendingActions,
                 at: date
             ),
-            pendingActions: pendingActions
+            pendingActions: pendingActions,
+            listId: listId
         )
     }
 
@@ -339,10 +369,14 @@ enum MindwtrTasksWidgetSnapshotStore {
     ) -> [MindwtrTasksWidgetEntry] {
         let payload = loadPayload(for: family)
         let pendingActions = (try? MindwtrWidgetActionStore.appGroupStore().pendingActions()) ?? []
-        return MindwtrWidgetActionProjection.timelineDates(
+        let calendar = Calendar.current
+
+        let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
+        let dates = MindwtrWidgetActionProjection.timelineDates(
             pendingActions: pendingActions,
             now: now
-        ).map { date in
+        ) + [midnight].compactMap { $0 }
+        return Set(dates).sorted().map { date in
             MindwtrTasksWidgetEntry(
                 date: date,
                 payload: payload.selectingList(
@@ -350,7 +384,8 @@ enum MindwtrTasksWidgetSnapshotStore {
                     pendingActions: pendingActions,
                     at: date
                 ),
-                pendingActions: pendingActions
+                pendingActions: pendingActions,
+                listId: listId
             )
         }
     }
@@ -401,7 +436,7 @@ enum MindwtrTasksWidgetSnapshotStore {
         }
         return currentPayloads().contains { payload in
             payload.allTaskItems.contains { item in
-                item.id == taskId && item.completionToken == completionToken
+                !item.isUpcomingPreview && item.id == taskId && item.completionToken == completionToken
             }
         }
     }
@@ -445,17 +480,27 @@ private struct MindwtrWidgetMetrics {
     let sectionSpacing: CGFloat
     let padding: CGFloat
     let taskRowVPadding: CGFloat
+    var singleLine: Bool = false
 
     var headerHeight: CGFloat {
-        max(actionSize, headerSize + dateSize + 2)
+        if singleLine {
+            return max(actionSize, ceil(UIFont.systemFont(ofSize: headerSize, weight: .semibold).lineHeight))
+        }
+        return max(actionSize, headerSize + dateSize + 2)
     }
 
     var rowHeight: CGFloat {
-        max(actionSize, taskSize + detailSize + 2) + taskRowVPadding * 2 + rowSpacing
+        if singleLine {
+            return max(actionSize, ceil(UIFont.systemFont(ofSize: taskSize, weight: .medium).lineHeight))
+        }
+        return max(actionSize, taskSize + detailSize + 2) + taskRowVPadding * 2 + rowSpacing
     }
 
     var sectionHeaderHeight: CGFloat {
-        sectionSize + sectionSpacing
+        if singleLine {
+            return ceil(UIFont.systemFont(ofSize: sectionSize, weight: .semibold).lineHeight) + rowSpacing
+        }
+        return sectionSize + sectionSpacing
     }
 
     func scaled(by scale: CGFloat) -> MindwtrWidgetMetrics {
@@ -465,11 +510,12 @@ private struct MindwtrWidgetMetrics {
             sectionSize: sectionSize * scale,
             taskSize: taskSize * scale,
             detailSize: detailSize * scale,
-            actionSize: actionSize * min(scale, 1.2),
+            actionSize: actionSize * min(singleLine ? max(1, scale) : scale, 1.2),
             rowSpacing: rowSpacing,
             sectionSpacing: sectionSpacing,
             padding: padding,
-            taskRowVPadding: taskRowVPadding
+            taskRowVPadding: taskRowVPadding,
+            singleLine: singleLine
         )
     }
 
@@ -490,8 +536,9 @@ private struct MindwtrWidgetMetrics {
         case .systemMedium:
             return MindwtrWidgetMetrics(
                 headerSize: 17, dateSize: 11, sectionSize: 11, taskSize: 13,
-                detailSize: 10, actionSize: 34, rowSpacing: 2,
-                sectionSpacing: 6, padding: 12, taskRowVPadding: 1
+                detailSize: 10, actionSize: 34, rowSpacing: 0,
+                sectionSpacing: 4, padding: 8, taskRowVPadding: 0,
+                singleLine: true
             )
         default:
             return MindwtrWidgetMetrics(
@@ -549,6 +596,7 @@ private struct MindwtrTasksWidgetView: View {
                         .accessibilityLabel(Text(payload.captureLabel))
                     }
                 }
+                .frame(minHeight: metrics.singleLine ? metrics.headerHeight : nil)
 
                 if !hasSourceTasks {
                     if widgetFamily == .systemSmall {
@@ -575,7 +623,9 @@ private struct MindwtrTasksWidgetView: View {
                     widgetColumn(columns[0], payload: payload, palette: palette, metrics: metrics)
                 }
 
-                Spacer(minLength: 0)
+                if !metrics.singleLine {
+                    Spacer(minLength: 0)
+                }
             }
             .padding(metrics.padding)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -594,10 +644,12 @@ private struct MindwtrTasksWidgetView: View {
                 .font(.system(size: metrics.headerSize, weight: .semibold))
                 .foregroundColor(hexColor(palette.text))
                 .lineLimit(1)
-            Text(nonEmpty(payload.dateLabel) ?? payload.subtitle)
-                .font(.system(size: metrics.dateSize, weight: .medium))
-                .foregroundColor(hexColor(palette.mutedText))
-                .lineLimit(1)
+            if !metrics.singleLine {
+                Text(nonEmpty(payload.dateLabel) ?? payload.subtitle)
+                    .font(.system(size: metrics.dateSize, weight: .medium))
+                    .foregroundColor(hexColor(palette.mutedText))
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -673,9 +725,12 @@ private struct MindwtrTasksWidgetView: View {
         )
         let columnHeight = remainingHeight
 
-        for (sectionIndex, section) in sourceSections(for: payload).enumerated() {
+        let sections = sourceSections(for: payload)
+        for (sectionIndex, section) in sections.enumerated() {
             var itemIndex = 0
-            let sectionTitle = nonEmpty(section.title)
+            let hidesTitle = metrics.singleLine && sections.count == 1
+                && (section.key == "focus" || section.key == "schedule")
+            let sectionTitle = hidesTitle ? nil : nonEmpty(section.title)
             while itemIndex < section.items.count, columnIndex < columns.count {
                 let headerCost = sectionTitle == nil ? 0 : metrics.sectionHeaderHeight
                 let fittingRows = max(0, Int(floor((remainingHeight - headerCost) / metrics.rowHeight)))
@@ -710,10 +765,7 @@ private struct MindwtrTasksWidgetView: View {
         return columns
     }
 
-    // The payload's palette is already the resolved preset/theme colors (built by
-    // apps/mobile/lib/widget-data.ts); Swift's job is to decode it, not to
-    // re-classify it. Adaptive modes need Swift's own colorScheme because the
-    // JS side can't observe a later system change ahead of render.
+
     private func resolvePalette(_ payload: MindwtrTasksWidgetPayload) -> MindwtrWidgetPalette {
         let mode = (payload.themeMode ?? "system")
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -740,16 +792,24 @@ private struct MindwtrWidgetTaskRow: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 7) {
-            MindwtrWidgetTaskAction(
-                item: item,
-                pendingAction: pendingAction,
-                completeLabel: payload.resolvedCompleteLabel,
-                undoLabel: payload.resolvedUndoLabel,
-                color: item.priorityColor ?? palette.mutedText,
-                size: metrics.actionSize
-            )
+            if !item.isUpcomingPreview {
+                MindwtrWidgetTaskAction(
+                    item: item,
+                    pendingAction: pendingAction,
+                    completeLabel: payload.resolvedCompleteLabel,
+                    undoLabel: payload.resolvedUndoLabel,
+                    color: item.priorityColor ?? palette.mutedText,
+                    size: metrics.actionSize
+                )
+            }
 
-            if linksTaskDirectly {
+            if item.isUpcomingPreview, !linksTaskDirectly,
+               #available(iOSApplicationExtension 17.0, iOS 17.0, *) {
+                Button(intent: MindwtrOpenWidgetTaskIntent(taskId: item.id)) {
+                    rowText
+                }
+                .buttonStyle(.plain)
+            } else if linksTaskDirectly {
                 Link(destination: safeMindwtrURL(item.openUri ?? payload.focusUri)) {
                     rowText
                 }
@@ -764,16 +824,44 @@ private struct MindwtrWidgetTaskRow: View {
             }
         }
         .padding(.vertical, metrics.taskRowVPadding)
+        .frame(minHeight: metrics.singleLine ? metrics.rowHeight : nil)
     }
 
     private var rowText: some View {
+        Group {
+            if metrics.singleLine {
+                HStack(spacing: 4) {
+                    taskTitle
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let dueLabel = nonEmpty(item.dueLabel) {
+                        Text(dueLabel)
+                            .font(.system(size: metrics.detailSize, weight: .medium))
+                            .foregroundColor(dueColor)
+                            .lineLimit(1)
+                    }
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(item.accessibilityLabel))
+            } else {
+                detailedRowText
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+
+    private var taskTitle: some View {
+        Text(item.title)
+            .font(.system(size: metrics.taskSize, weight: .medium))
+            .foregroundColor(hexColor(palette.text))
+            .strikethrough(pendingAction != nil)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    private var detailedRowText: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(item.title)
-                .font(.system(size: metrics.taskSize, weight: .medium))
-                .foregroundColor(hexColor(palette.text))
-                .strikethrough(pendingAction != nil)
-                .lineLimit(1)
-                .truncationMode(.tail)
+            taskTitle
 
             HStack(spacing: 4) {
                 if let detailLabel = item.detailLabel {
@@ -800,8 +888,6 @@ private struct MindwtrWidgetTaskRow: View {
             .font(.system(size: metrics.detailSize, weight: .medium))
             .foregroundColor(hexColor(palette.mutedText))
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 
     private var dueColor: Color {
@@ -891,9 +977,13 @@ func safeMindwtrURL(_ rawValue: String) -> URL {
         let url = URL(string: rawValue),
         url.scheme?.lowercased() == "mindwtr"
     else {
-        return URL(string: MindwtrTasksWidgetPayload.fallback.focusUri)!
+        return safeMindwtrURL(MindwtrTasksWidgetPayload.fallback.focusUri)
     }
+#if MINDWTR_NATIVE_DEV
+    return URL(string: "mindwtr-native-dev" + rawValue.drop(while: { $0 != ":" })) ?? url
+#else
     return url
+#endif
 }
 
 func hexColor(_ hex: String) -> Color {
@@ -914,7 +1004,7 @@ func hexColor(_ hex: String) -> Color {
     case 6:
         (r, g, b, a) = (int >> 16, int >> 8 & 0xFF, int & 0xFF, 255)
     case 8:
-        // Supports CSS-style #RRGGBBAA payload values.
+
         (r, g, b, a) = (int >> 24, int >> 16 & 0xFF, int >> 8 & 0xFF, int & 0xFF)
     default:
         (r, g, b, a) = (15, 23, 42, 255)
@@ -944,14 +1034,14 @@ struct MindwtrTasksWidget: Widget {
         .configurationDisplayName("Mindwtr")
         .description("Focus tasks and quick capture")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge, .systemExtraLarge])
-        // The view already owns its padding and budgets task rows from that space.
-        // System margins otherwise leave medium widgets with no room for a row.
+
+
         .contentMarginsDisabled()
     }
 }
 
 struct MindwtrLegacyTasksWidget: Widget {
-    // Preserve installed widgets when upgrading from the static configuration.
+
     let kind: String = mindwtrWidgetKind
 
     var body: some WidgetConfiguration {

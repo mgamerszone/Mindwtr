@@ -1,22 +1,12 @@
-// Widget list screen check (pass P3, W1b, #1213) for the isolated native Android development app.
-//
-//   node apps/android-native/scripts/check-widget-list-device.mjs <adb-serial> [apk]
-//
-// A Tasks widget showing Next Actions or a saved filter links its header to `mindwtr:///widget-list/<id>` (core's openUri; the
-// development build's scheme is mindwtr-native-dev). The check never touches a placed widget: it sends the widget's link with
-// `am start -d`. Installs the debug APK with `install -r` (development data stays) and writes nothing: (a) `next` opens RN's widget
-// list screen titled with core's title (Next Actions) and core's first rows in core's order, not the Inbox; a row's swipe shows
-// RN's action (not run) and its tap opens the editor; Back returns to the list, and Back again leaves it; (b) the device's first
-// saved filter core opens as a list, when it has one, opens with core's title and rows; (c) a saved filter that is gone (URI-encoded id) shows core's
-// "No results" title and empty line, with no row. Screenshots of (a) and (c) go to the harness folder (MINDWTR_HARNESS_DIR) for
-// the side-by-side with RN. It touches only the development package (it refuses any other APK), never launches over another
-// app, leaves the app on its Inbox tab and restores rotation on exit. Exit 0 = pass, 1 = fail, 2 = refused, 3 = stopped.
+
+
+
 import { execFileSync } from 'node:child_process';
 import { createHash, randomInt } from 'node:crypto';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { box, button, check, connect, evidenced, fail, inEditor, Stopped, tab, tabSelected, tagged, taskRows } from './device.mjs';
+import { box, button, check, chipOn, connect, evidenced, fail, hasText, inEditor, Stopped, tab, tabSelected, tagged, taskRows, withDescription } from './device.mjs';
 
 const [serial, apkArg] = process.argv.slice(2);
 if (!serial) {
@@ -47,8 +37,12 @@ const device = connect({ serial, pkg: PKG, uiFile: UI_FILE, adb: adbBin });
 const { adbRaw, sh, home, front, requireAppFront, screen, waitFor, tapExpecting } = device;
 const runAs = (command) => sh(`run-as ${PKG} ${command}`);
 
-/** Core's widget list screens on a copy of the app's database: each id's found, title, total, first rows' titles and empty line. */
-const core = (ids) => {
+
+const CONTEXT = `@wlc${run}`;
+const FILTER_NAME = `Wlc ${run}`;
+const titles = { b: `Wlc Bravo ${run}`, a: `Wlc Alpha ${run}` };
+
+const core = (ids, contexts = []) => {
     const dir = resolve(work, 'db');
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
@@ -71,20 +65,32 @@ const core = (ids) => {
         const value = (result) => { if (!result.ok) throw new Error(result.error.code + ': ' + result.error.message); return result.value; };
         const views = Object.fromEntries(JSON.parse(process.env.CHECK_IDS).map((id) => {
             const view = value(host.getWidgetListView({ id, offset: 0, limit: 10 }));
-            return [id, { found: view.found, title: view.title, total: view.total, rows: view.rows.map((row) => row.title), empty: view.empty?.message ?? null }];
+            return [id, { found: view.found, contextsFilterId: view.contextsFilterId ?? null, title: view.title, total: view.total, rows: view.rows.map((row) => row.title), empty: view.empty?.message ?? null }];
         }));
-        const filters = (useTaskStore.getState().settings.savedFilters ?? []).map((filter) => filter.id);
-        console.log(JSON.stringify({ views, filters }));
+        const store = useTaskStore.getState();
+        const filters = (store.settings.savedFilters ?? []).map((filter) => filter.id);
+        const contextsFilter = (store.settings.savedFilters ?? []).find((filter) => filter.name === process.env.CHECK_FILTER_NAME && filter.view === 'contexts' && !filter.deletedAt)?.id ?? null;
+        const chips = value(host.getContextsView({ searchQuery: process.env.CHECK_CONTEXT.slice(1), offset: 0, limit: 1 })).chips;
+        const contexts = JSON.parse(process.env.CHECK_CONTEXTS).map((input) => {
+            const view = value(host.getContextsView({ ...input, offset: 0, limit: 20 }));
+            return { rows: view.rows.map((row) => row.title), savedFilterId: view.savedFilterId, sortLabel: view.sort.accessibilityLabel,
+                sort: view.sort.options.map(({ value, label, selected }) => ({ value, label, selected })) };
+        });
+        const more = value(host.getMoreMenu());
+        console.log(JSON.stringify({ views, filters, contextsFilter, contexts, quickAccess: more.quickAccessView,
+            tile: [...more.primary, ...more.utilities].find((item) => item.id === 'contexts')?.label ?? null, chip: chips.find((chip) => chip.id === process.env.CHECK_CONTEXT)?.accessibilityLabel ?? null,
+            taskSortBy: store.settings.taskSortBy ?? 'default' }));
         process.exit(0);
-    `], { encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, CHECK_DB: resolve(dir, DB), CHECK_IDS: JSON.stringify(ids) } })
+    `], { encoding: 'utf8', maxBuffer: 64 << 20, env: { ...process.env, CHECK_DB: resolve(dir, DB), CHECK_IDS: JSON.stringify(ids), CHECK_CONTEXTS: JSON.stringify(contexts),
+        CHECK_CONTEXT: CONTEXT, CHECK_FILTER_NAME: FILTER_NAME } })
         .trim().split('\n').pop());
 };
 
-// ---- UI (core's English) ----
+
 const onInbox = (nodes) => !tagged(nodes, 'menu-screen') && tabSelected(nodes, en['tab.inbox']);
 const header = (nodes, title) => tagged(nodes, 'menu-screen') && nodes.some((node) => node.text === title && node.class !== 'android.widget.EditText');
 const rowTitles = (nodes) => taskRows(nodes).sort((a, b) => box(a)[1] - box(b)[1]).map((node) => node.text);
-/** The widget's link for [id], as core's openUri builds it (encodeURIComponent), sent to this app only, from the app or home. */
+
 const openLink = (id) => {
     const current = front();
     if (!current.includes(`${PKG}/`) && !current.includes(`${home}/`)) throw new Stopped(`another app is in front: ${current.trim()}`);
@@ -96,7 +102,7 @@ const shot = (name) => {
     writeFileSync(file, adbRaw('exec-out', 'screencap', '-p'));
     console.log(`screenshot ${file}`);
 };
-/** The list for [id]: its header title and core's first rows in core's order (as many as the screen shows), and no Inbox. */
+
 const expectList = async (id, view, label) => {
     openLink(id);
     const nodes = await waitFor(`${label}: the widget list "${view.title}"`, (current) => header(current, view.title)
@@ -106,6 +112,47 @@ const expectList = async (id, view, label) => {
     check(shown.length > 0 ? JSON.stringify(shown) === JSON.stringify(view.rows.slice(0, shown.length)) : view.total === 0,
         `(${label}) "${view.title}" shows core's first ${shown.length} of ${view.total} rows in core's order`);
     return nodes;
+};
+const inPopup = (nodes) => Boolean(tagged(nodes, 'quick-capture'));
+const sheetOpen = (nodes) => Boolean(tagged(nodes, 'more-sheet'));
+const onContexts = (nodes) => Boolean(tagged(nodes, 'contexts-list'));
+const capture = async (text, shown) => {
+    let nodes = await screen();
+    if (!inPopup(nodes)) nodes = await device.openCapture();
+    await device.focusAtEnd(tagged(nodes, 'capture-title') ?? fail('no capture field'));
+    requireAppFront();
+    sh(`input text '${text}'`);
+    await waitFor(`"${shown}" in the capture field`, (current) => tagged(current, 'capture-title')?.text === shown, 15_000);
+    await tapExpecting(button(await screen(), en['common.save']) ?? fail('no Save'), onInbox, 'the capture to close the popup');
+};
+const hideKeyboard = async () => {
+    if (!/mInputShown=true/.test(sh('dumpsys input_method'))) return;
+    requireAppFront();
+    sh('input keyevent KEYCODE_BACK');
+    await sleep(600);
+};
+const revealChip = async (name) => {
+    let nodes = await screen();
+    for (let step = 0; step < 40 && !withDescription(nodes, name); step += 1) {
+        const row = nodes.find((node) => /^Wlc \d+$/.test(node['content-desc'] ?? ''));
+        if (!row) break;
+        const [, top, , bottom] = box(row);
+        const y = Math.round((top + bottom) / 2);
+        requireAppFront();
+        sh(`input swipe 900 ${y} 300 ${y} 400`);
+        await sleep(500);
+        nodes = await screen();
+    }
+    return nodes;
+};
+const waitChip = async (on, description) => {
+    const until = Date.now() + 20_000;
+    for (;;) {
+        const nodes = await revealChip(FILTER_NAME);
+        if (Boolean(withDescription(nodes, FILTER_NAME)) && chipOn(nodes, FILTER_NAME) === on) return nodes;
+        if (Date.now() > until) fail(`timed out waiting for ${description}`);
+        await sleep(500);
+    }
 };
 const backTo = async (done, description) => {
     requireAppFront();
@@ -125,11 +172,11 @@ const restore = async () => {
         }
         const nodes = await screen();
         if (front().includes(`${PKG}/`) && tab(nodes, en['tab.inbox']) && !tabSelected(nodes, en['tab.inbox'])) await device.tap(tab(nodes, en['tab.inbox']));
-    } catch { /* the app is gone */ }
+    } catch {                       }
     for (const [name, value] of [['user_rotation', originalRotation], ['accelerometer_rotation', originalAccelerometer]]) {
-        try { sh(value === 'null' ? `settings delete system ${name}` : `settings put system ${name} ${value}`); } catch { /* device gone */ }
+        try { sh(value === 'null' ? `settings delete system ${name}` : `settings put system ${name} ${value}`); } catch {                   }
     }
-    try { sh(`rm -f ${UI_FILE}`); } catch { /* device gone */ }
+    try { sh(`rm -f ${UI_FILE}`); } catch {                   }
 };
 
 try {
@@ -146,14 +193,18 @@ try {
     await waitFor('the Inbox', onInbox, 60_000);
     const gone = `filter:gone-${run}`;
     let seen = core(['next', gone]);
-    // The first saved filter core opens as a widget list (one for another view, or a hidden one, opens nothing, as on RN).
+    if (seen.views.next.total === 0) {
+        console.log('note - core\'s Next Actions list is empty; capturing a Next action for it');
+        await device.capture(`Wlc Next ${run} /next`);
+        seen = core(['next', gone]);
+    }
+
     if (seen.filters.length > 0) seen = core(['next', gone, ...seen.filters.map((id) => `filter:${id}`)]);
-    const filterId = seen.filters.map((id) => `filter:${id}`).find((id) => seen.views[id]?.found) ?? null;
+    const filterId = seen.filters.map((id) => `filter:${id}`).find((id) => seen.views[id]?.found && !seen.views[id].contextsFilterId) ?? null;
     const next = seen.views.next;
     check(next.found && next.title === (en['nav.next'] ?? 'Next Actions') && next.total > 0, `core's Next Actions list holds ${next.total} tasks`);
 
-    // (a) Next Actions, from the home screen as a widget's tap: core's title and rows; a row's swipe shows RN's action; its tap
-    // opens the editor; Back, Back.
+
     sh('input keyevent KEYCODE_HOME');
     await waitFor('the home screen', () => front().includes(`${home}/`), 10_000);
     let nodes = await expectList('next', next, 'a');
@@ -161,20 +212,20 @@ try {
     shot('next');
     const [first] = rowTitles(nodes);
     const action = await device.revealAction(nodes, first);
-    // The action's label is its child text, inside its bounds.
+
     const [al, at, ar, ab] = box(action);
     const label = (await screen()).find((node) => node.text && (() => { const [l, t, r, b] = box(node); return l >= al && t >= at && r <= ar && b <= ab; })())?.text;
     check(Boolean(label), `(a) a row's swipe shows RN's action "${label}" (not run)`);
-    // Dragging back left closes the action without running it.
+
     {
         const row = taskRows(await screen()).find((node) => node.text === first) ?? fail(`no row ${first}`);
         const [x1, y1, x2, y2] = box(row);
         const y = Math.round((y1 + y2) / 2);
         requireAppFront();
-        // From the row's middle, never its right edge: an edge swipe is the system Back gesture.
+
         const from = Math.round((x1 + x2) / 2);
         sh(`input swipe ${from} ${y} ${Math.max(from - 440, 160)} ${y} 300`);
-        await waitFor('the action to close', (current) => !current.some((node) => (node['resource-id'] ?? '').endsWith('swipe-action')), 8_000);
+        await waitFor('the tray to close', (current) => !current.some((node) => /swipe-\w+$/.test(node['resource-id'] ?? '')), 8_000);
     }
     nodes = await tapExpecting(taskRows(await screen()).find((node) => node.text === first) ?? fail(`no row ${first}`), inEditor, `the editor for ${first}`);
     check(nodes.some((node) => node.text === first), `(a) the row's tap opens the editor on ${first}`);
@@ -183,7 +234,7 @@ try {
     await backTo(onInbox, 'the tabs');
     check(true, '(a) Back leaves the widget list');
 
-    // (b) The device's first saved filter, by its id.
+
     if (filterId) {
         const view = seen.views[filterId];
         check(view.found, `core finds the saved filter ${filterId} ("${view.title}", ${view.total} tasks)`);
@@ -193,8 +244,79 @@ try {
         console.log(`skip - (b) none of the device's ${seen.filters.length} saved filters opens as a widget list`);
     }
 
-    // (c) A saved filter that is gone: core's "No results" title and empty line, no row.
-    const missing = seen.views[gone];
+
+    await capture(`${titles.b}%s${CONTEXT}`, `${titles.b} ${CONTEXT}`);
+    await capture(`${titles.a}%s${CONTEXT}`, `${titles.a} ${CONTEXT}`);
+    seen = core([gone]);
+    nodes = await screen();
+    if (seen.quickAccess === 'contexts') await tapExpecting(tab(nodes, en['nav.contexts']) ?? fail('no Contexts tab'), onContexts, 'the Contexts tab');
+    else {
+        if (!sheetOpen(nodes)) nodes = await tapExpecting(tab(nodes, en['tab.menu']) ?? fail('no Menu tab'), sheetOpen, 'the More sheet');
+        nodes = await device.settle(nodes);
+        await tapExpecting(withDescription(nodes, seen.tile) ?? fail(`no ${seen.tile} tile`), onContexts, 'Contexts');
+    }
+    nodes = await waitFor('the chip search', (current) => Boolean(tagged(current, 'list-search')));
+    await device.focusAtEnd(tagged(nodes, 'list-search'));
+    requireAppFront();
+    sh(`input text '${CONTEXT.slice(1)}'`);
+    nodes = await waitFor(`core's chip "${seen.chip}"`, (current) => Boolean(seen.chip && withDescription(current, seen.chip)), 15_000);
+    await hideKeyboard();
+    await tapExpecting(withDescription(await screen(), seen.chip), (current) => chipOn(current, seen.chip), `${CONTEXT} chosen`);
+    await device.focusAtEnd(tagged(await screen(), 'list-search'));
+    requireAppFront();
+    sh(`input keyevent ${Array(CONTEXT.length + 2).fill('KEYCODE_DEL').join(' ')}`);
+    await waitFor('the search to clear', (current) => tagged(current, 'list-search')?.text !== CONTEXT.slice(1) && taskRows(current).length === 2, 15_000);
+    await hideKeyboard();
+    const filterSheet = (current) => Boolean(withDescription(current, en['filters.label'])) && hasText(current, en['filters.label']);
+    await tapExpecting(withDescription(await screen(), en['filters.label']) ?? fail('no Filters control'), filterSheet, 'the filter sheet');
+    requireAppFront();
+    sh('input keyevent KEYCODE_BACK');
+    await waitFor('the Save control', (current) => !filterSheet(current) && Boolean(withDescription(current, en['common.save'])), 15_000);
+    nodes = await tapExpecting(withDescription(await screen(), en['common.save']), (current) => Boolean(tagged(current, 'menu-dialog-field')), 'the Save filter dialog');
+    await device.focusAtEnd(tagged(nodes, 'menu-dialog-field'));
+    requireAppFront();
+    sh(`input text '${FILTER_NAME.replace(' ', '%s')}'`);
+    nodes = await waitFor('the filter name', (current) => tagged(current, 'menu-dialog-field')?.text === FILTER_NAME, 10_000);
+    const dialogSave = nodes.filter((node) => node['content-desc'] === en['common.save']).sort((a, b) => box(b)[1] - box(a)[1])[0];
+    await tapExpecting(dialogSave ?? fail('no Save in the dialog'), (current) => !tagged(current, 'menu-dialog-field'), 'the Save filter dialog to close');
+    nodes = await waitChip(true, 'the saved filter chip');
+    await tapExpecting(withDescription(nodes, FILTER_NAME), (current) => !chipOn(current, FILTER_NAME), 'the saved filter cleared');
+    seen = core([], []);
+    const contextsId = seen.contextsFilter ?? fail(`core stores no Contexts saved filter "${FILTER_NAME}"`);
+    seen = core([`filter:${contextsId}`], [{ savedFilterId: contextsId, sortOverride: null }]);
+    const savedView = seen.contexts[0];
+    check(seen.views[`filter:${contextsId}`].contextsFilterId === contextsId && savedView.rows.length === 2,
+        `core names "${FILTER_NAME}" a Contexts filter with ${savedView.rows.length} rows`);
+    const globalSort = seen.taskSortBy;
+    if (seen.quickAccess === 'contexts') await tapExpecting(tab(await screen(), en['tab.inbox']), onInbox, 'the Inbox');
+    else await backTo(onInbox, 'the tabs');
+    sh('input keyevent KEYCODE_HOME');
+    await waitFor('the home screen', () => front().includes(`${home}/`), 10_000);
+    openLink(`filter:${contextsId}`);
+    nodes = await waitFor(`(d) the Contexts screen with core's rows for "${FILTER_NAME}"`, (current) => onContexts(current)
+        && JSON.stringify(rowTitles(current).filter((title) => Object.values(titles).includes(title))) === JSON.stringify(savedView.rows), 30_000);
+    nodes = await waitChip(true, `(d) the "${FILTER_NAME}" chip selected`);
+    check(true, `(d) the saved Contexts filter link opens the Contexts screen with "${FILTER_NAME}" selected and core's rows ${JSON.stringify(savedView.rows)}`);
+    await sleep(800);
+    shot('contexts-filter');
+    const shownSort = savedView.sort.find((option) => option.selected) ?? fail('core marks no Contexts sort');
+    const others = savedView.sort.filter((option) => option.value !== shownSort.value);
+    seen = core([], others.map((option) => ({ savedFilterId: contextsId, sortOverride: option.value })));
+    const reorders = others.findIndex((option, index) => JSON.stringify(seen.contexts[index].rows) !== JSON.stringify(savedView.rows));
+    if (reorders < 0) fail(`no sort other than "${shownSort.label}" changes core's order ${JSON.stringify(savedView.rows)}`);
+    const pick = others[reorders];
+    const overridden = seen.contexts[reorders];
+    nodes = await tapExpecting(withDescription(await screen(), savedView.sortLabel) ?? fail(`no sort control "${savedView.sortLabel}"`), (current) => hasText(current, pick.label), 'the sort modal');
+    await tapExpecting(nodes.find((node) => node.text === pick.label), (current) => !hasText(current, pick.label) && onContexts(current)
+        && JSON.stringify(rowTitles(current).filter((title) => Object.values(titles).includes(title))) === JSON.stringify(overridden.rows), 'the overridden order');
+    seen = core([], []);
+    check(seen.taskSortBy === globalSort && chipOn(await revealChip(FILTER_NAME), FILTER_NAME) && JSON.stringify(overridden.rows) !== JSON.stringify(savedView.rows),
+        `(d) Sort "${pick.label}" reorders the saved filter to ${JSON.stringify(overridden.rows)} and keeps the global sort "${globalSort}"`);
+    shot('contexts-filter-sorted');
+    await backTo(onInbox, 'the tabs');
+
+
+    const missing = seen.views[gone] ?? core([gone]).views[gone];
     check(!missing.found && missing.title === en['search.noResults'] && missing.empty === en['search.noResults'], 'core answers a gone filter with "No results"');
     nodes = await expectList(gone, missing, 'c');
     check(taskRows(nodes).length === 0 && nodes.filter((node) => node.text === missing.empty).length === 2, '(c) the header and the empty line read "No results", with no row');

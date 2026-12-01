@@ -2,6 +2,7 @@ import { useContext, useEffect, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { TaskEditorPanelContext } from '../../contexts/task-editor-panel-context';
+import { isImeComposing } from '../../lib/ime';
 import { Dialog, DialogBody, getDialogFocusableElements } from '../ui/Dialog';
 
 type TaskItemEditorSurfaceProps = {
@@ -56,6 +57,7 @@ export function TaskItemEditorSurface({
             {isEditing && isSidePanelEditor && createPortal(
                 <section role="region" aria-label={editorAriaLabel} tabIndex={-1} ref={modalEditorRef}
                     onKeyDown={(event) => {
+                        if (isImeComposing(event)) return;
                         if (event.key === 'Tab' && !event.defaultPrevented && window.innerWidth < 1280) {
                             const controls = getDialogFocusableElements(modalEditorRef.current).filter((node) => node.getClientRects().length > 0);
                             const target = event.shiftKey ? controls[controls.length - 1] : controls[0];

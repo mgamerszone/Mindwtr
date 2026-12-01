@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { build } from 'esbuild';
 import {
+    createNativeAttachments, createNativeLocalAttachmentConfiguration,
     createNativeTaskAttachmentPreparation, prepareNativeTaskAttachmentAvailability,
     prepareNativeTaskAttachmentAvailabilityPreflight, type NativeFileChannels,
 } from './host-attachments';
@@ -11,8 +12,8 @@ import { computeSha256Hex, setSha256HexProvider } from '../../../packages/core/s
 import { getAttachmentDownloadIdentity, getAttachmentDownloadFileName } from '../../../packages/core/src/mobile-attachment-availability';
 import { bytesToBase64 } from '../../../packages/core/src/base64-bytes';
 import { defaultSyncCryptoPrimitives, encryptSyncArtifact, SYNC_CRYPTO_DEFAULT_KDF_PARAMS } from '../../../packages/core/src/sync-crypto';
-import { createMemoryFileSystem, CACHE, DOCUMENTS, MANAGED } from '../../../packages/core/src/__fixtures__/mobile-attachment-fakes';
-import type { Attachment } from '../../../packages/core/src/types';
+import { createMemoryFileSystem, createMemoryStorage, createRecordingLog, CACHE, DOCUMENTS, MANAGED } from '../../../packages/core/src/__fixtures__/mobile-attachment-fakes';
+import type { AppData, Attachment } from '../../../packages/core/src/types';
 
 const AT = '2026-10-07T00:00:00.000Z';
 const REQUEST = '00000000-0000-4000-8000-000000000362';
@@ -120,8 +121,10 @@ describe('selected Task Download private JS producer', () => {
         const state = JSON.stringify({ state: posture, discoveredSalt: '01'.repeat(16), discoveredParams: SYNC_CRYPTO_DEFAULT_KDF_PARAMS,
             ...(posture === 'off' ? { partlyEncryptedScope: JSON.stringify(['webdav', 'https://other.invalid', 'synthetic']) } : {}) });
         const captured = cloudConfig({ encryptionStateJSON: state });
-        expect((await f.runConfig(captured)).status).toBe('prepared'); expect(f.bindings.rawConfigJSON).toBe(rawConfig());
-        expect(f.sources[0].base64).toBe(bytesToBase64(BYTES)); expect(f.sources[0].metadata.sha256).toBe(digest(BYTES));
+        const encrypted = posture !== 'off';
+        expect((await f.runConfig(captured)).status).toBe(encrypted ? 'unavailable' : 'prepared'); expect(f.bindings.rawConfigJSON).toBe(rawConfig());
+        if (encrypted) expect(f.sources).toEqual([]);
+        else { expect(f.sources[0].base64).toBe(bytesToBase64(BYTES)); expect(f.sources[0].metadata.sha256).toBe(digest(BYTES)); }
         expect(f.requests).toHaveLength(1); expect(f.legacyCalls).toEqual([]); expect(f.memory.files.size).toBe(0);
     });
 
@@ -186,7 +189,7 @@ describe('selected Task Download private JS producer', () => {
         const f = fixture(); f.secret(null);
         const selected = createNativeTaskAttachmentPreparation(f.bindings, f.channels);
         await selected.prepareAttachmentAvailableDetailed(attachment());
-        await selected.prepareAttachmentAvailableDetailed(attachment()); // second callback is refused; reads remain cached
+        await selected.prepareAttachmentAvailableDetailed(attachment());
         expect(f.secretCalls).toEqual(['mindwtr_webdav_password']); expect(f.legacyCalls).toEqual(['@mindwtr_webdav_password']);
         await f.run(); expect(f.secretCalls).toEqual(['mindwtr_webdav_password', 'mindwtr_webdav_password']);
     });
@@ -204,11 +207,52 @@ describe('selected Task Download private JS producer', () => {
         expect(f.sources).toEqual([]); expect(f.requests).toEqual([]); expect(f.memory.read(MANAGED + 'baseline362.txt')).toEqual(BYTES);
     });
 
-    it('serializes terminal404 lifecycle removals without an installed/source claim', async () => {
-        const f = fixture(); f.status(404); const result = await f.run(attachment({ fileHash: digest(BYTES) }));
-        expect(result.status).toBe('unrecoverable'); const resolved = JSON.parse((result as { attachmentJSON: string }).attachmentJSON);
-        expect(Object.hasOwn(resolved, 'cloudKey')).toBe(false); expect(Object.hasOwn(resolved, 'fileHash')).toBe(false);
-        expect(resolved.localStatus).toBe('missing'); expect(resolved.deletedAt).toBe(resolved.updatedAt); expect(f.sources).toEqual([]);
+    it('the native automatic WebDAV port keeps a 404 live and configuration invalidation releases backoff', async () => {
+        const memory = createMemoryFileSystem(), { storage } = createMemoryStorage(), { log, lines } = createRecordingLog();
+        const requests: string[] = [];
+        globalThis.fetch = (async (url) => { requests.push(String(url)); return new Response(null, { status: 404 }); }) as typeof fetch;
+        const channels: NativeFileChannels = { directories: { document: DOCUMENTS, cache: CACHE },
+            files: async (request) => {
+                const uri = String(request.uri ?? '');
+                if (request.op === 'getInfo') return memory.fs.getInfo(uri);
+                if (request.op === 'makeDirectory') return memory.fs.makeDirectory(uri);
+                if (request.op === 'readDirectory') return memory.fs.readDirectory(uri);
+                throw new Error('Unexpected file mutation');
+            },
+            installer: async () => { throw new Error('No install for a missing response'); },
+            deleteNow: () => { throw new Error('No deletion for a missing response'); },
+        };
+        const native = createNativeAttachments({ ...createNativeLocalAttachmentConfiguration(), storage, log,
+            encryption: { getSyncEncryptionMaterial: async () => null, getSyncEncryptionStatus: async () => ({ state: 'off' }), logSyncEncryptionEvent: () => {} },
+        }, channels);
+        const selected = attachment({ fileHash: digest(BYTES) });
+        const data: AppData = { tasks: [{ id: 'task362', title: 'Fixture', status: 'inbox', tags: [], contexts: [],
+            createdAt: AT, updatedAt: AT, attachments: [selected] }], projects: [], sections: [], areas: [], settings: {} };
+        const before = structuredClone(data), signal = new AbortController().signal;
+        const config = { url: 'https://synthetic.invalid/dav/data.json', username: 'fixture', password: 'synthetic' };
+        expect(await native.syncPort.syncWebdav(data, config, signal, { activationProbe: false })).toBe(false);
+        expect(data).toEqual(before); expect(requests).toHaveLength(1);
+        expect(await native.syncPort.hasPendingWork(data, {})).toBe(false);
+        expect(await native.syncPort.syncWebdav(data, config, signal, { activationProbe: false })).toBe(false);
+        expect(requests).toHaveLength(1);
+        native.syncPort.clearDownloadBackoff?.();
+        expect(await native.syncPort.hasPendingWork(data, {})).toBe(true);
+        expect(await native.syncPort.syncWebdav(data, config, signal, { activationProbe: false })).toBe(false);
+        expect(requests).toHaveLength(2); expect(data).toEqual(before);
+        expect(lines).toContainEqual(expect.objectContaining({
+            level: 'info', extra: { id: selected.id, releaseCheck: 'v1.3.8/attachment-not-found-kept' },
+        }));
+    });
+
+    it.each(['webdav', 'cloud'])('keeps selected %s not-found unavailable and recovers the same row on retry', async (backend) => {
+        const f = fixture(), selected = Object.freeze(attachment({ fileHash: digest(BYTES) }));
+        const before = JSON.stringify(selected), captured = backend === 'webdav' ? rawConfig() : cloudConfig();
+        f.status(404);
+        expect(await f.runConfig(captured, selected)).toEqual({ version: 1, requestId: REQUEST, status: 'unavailable' });
+        expect(JSON.stringify(selected)).toBe(before); expect(f.sources).toEqual([]); expect(f.memory.files.size).toBe(0);
+        f.status(200);
+        expect((await f.runConfig(captured, selected)).status).toBe('prepared');
+        expect(f.requests).toHaveLength(2); expect(f.sources).toHaveLength(1); expect(JSON.stringify(selected)).toBe(before);
     });
 
     it('refuses wrong plaintext integrity before the callback', async () => {
@@ -244,7 +288,7 @@ describe('selected Task Download private JS producer', () => {
 
     it('opens already-unlocked ciphertext and hands off only its plaintext digest/bytes', async () => {
         const f = fixture(); const material = { key: new Uint8Array(32).fill(7), salt: new Uint8Array(16).fill(1), params: SYNC_CRYPTO_DEFAULT_KDF_PARAMS };
-        f.wire(await encryptSyncArtifact(BYTES, material)); f.key(bytesToBase64(material.key));
+        f.wire(await encryptSyncArtifact(BYTES, material, undefined, { kind: 'attachment', cloudKey: 'attachments/baseline362.txt' })); f.key(bytesToBase64(material.key));
         const state = JSON.stringify({ state: 'enabled', discoveredSalt: Buffer.from(material.salt).toString('hex'), discoveredParams: material.params });
         expect((await f.run(attachment(), { encryptionStateJSON: state })).status).toBe('prepared');
         expect(f.sources[0].base64).toBe(bytesToBase64(BYTES)); expect(f.sources[0].metadata.sha256).toBe(digest(BYTES));
@@ -263,14 +307,14 @@ describe('selected Task Download private JS producer', () => {
 
     it('does not pass ciphertext through when no unlocked material is stored', async () => {
         const f = fixture(); const material = { key: new Uint8Array(32).fill(7), salt: new Uint8Array(16).fill(1), params: SYNC_CRYPTO_DEFAULT_KDF_PARAMS };
-        f.wire(await encryptSyncArtifact(BYTES, material));
+        f.wire(await encryptSyncArtifact(BYTES, material, undefined, { kind: 'attachment', cloudKey: 'attachments/baseline362.txt' }));
         expect((await f.run()).status).toBe('unavailable'); expect(f.sources).toEqual([]);
         expect(f.secretCalls).toEqual(['mindwtr_webdav_password']);
     });
 
     it('refuses AES authentication failure without a source or key/credential mutation', async () => {
         const f = fixture(); const material = { key: new Uint8Array(32).fill(7), salt: new Uint8Array(16).fill(1), params: SYNC_CRYPTO_DEFAULT_KDF_PARAMS };
-        f.wire(await encryptSyncArtifact(BYTES, material)); f.key(bytesToBase64(new Uint8Array(32).fill(9)));
+        f.wire(await encryptSyncArtifact(BYTES, material, undefined, { kind: 'attachment', cloudKey: 'attachments/baseline362.txt' })); f.key(bytesToBase64(new Uint8Array(32).fill(9)));
         const state = JSON.stringify({ state: 'enabled', discoveredSalt: Buffer.from(material.salt).toString('hex'), discoveredParams: material.params });
         expect((await f.run(attachment(), { encryptionStateJSON: state })).status).toBe('unavailable'); expect(f.sources).toEqual([]);
         expect(f.secretCalls).toEqual(['mindwtr_webdav_password', 'mindwtr_sync_encryption_key_v1']);

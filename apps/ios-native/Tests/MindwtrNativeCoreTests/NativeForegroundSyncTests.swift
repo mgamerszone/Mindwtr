@@ -89,7 +89,7 @@ final class NativeForegroundSyncTests: XCTestCase {
         let model = try XCTUnwrap(opened["value"] as? [String: Any])
         let backend = try XCTUnwrap(model["backend"] as? [String: Any])
         let options = try XCTUnwrap(backend["options"] as? [[String: Any]])
-        XCTAssertEqual(options.compactMap { $0["option"] as? String }, ["off", "webdav", "selfhosted"])
+        XCTAssertEqual(options.compactMap { $0["option"] as? String }, ["off", "file", "webdav", "selfhosted"])
         XCTAssertFalse(state.recorded.isEmpty, "Shared settings read the existing secret adapter")
         XCTAssertTrue(state.recorded.allSatisfy { $0 == "get" })
         XCTAssertEqual(try Data(contentsOf: manifest), before)
@@ -125,7 +125,7 @@ final class NativeForegroundSyncTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("core.sqlite.pending.json").path))
         await host.close()
 
-        // Recreate against the existing bytes, without reseeding the manifest.
+
         let (cold, coldState) = makeHost()
         _ = try await cold.start()
         let coldReply = try object(await cold.foregroundSync(command: command, requestJSON: "{}"))
@@ -133,6 +133,26 @@ final class NativeForegroundSyncTests: XCTestCase {
         XCTAssertTrue(coldState.recorded.isEmpty)
         XCTAssertEqual(try Data(contentsOf: manifest), before)
         await cold.close()
+    }
+
+    func testBackgroundSyncBackendReadsOnlyTheStoredBackendAndProvider() async throws {
+        let cases: [(String?, String?, String?)] = [("webdav", nil, "webdav"), ("cloud", nil, "selfhosted"), ("cloud", "selfhosted", "selfhosted"),
+            ("cloud", "dropbox", nil), ("cloudkit", nil, nil), ("off", nil, nil), (nil, nil, nil)]
+        for (backend, provider, expected) in cases {
+            try FileManager.default.createDirectory(at: manifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            var values = ["unknown": "preserve 🧠"]
+            if let backend { values["@mindwtr_sync_backend"] = backend }
+            if let provider { values["@mindwtr_cloud_provider"] = provider }
+            try Data(json(values).utf8).write(to: manifest)
+            let before = try Data(contentsOf: manifest)
+            let (host, state) = makeHost()
+            _ = try await host.start()
+            let actual = try await host.backgroundSyncBackend()
+            XCTAssertEqual(actual, expected, "backend=\(backend ?? "absent") provider=\(provider ?? "absent")")
+            XCTAssertTrue(state.recorded.isEmpty, "Deciding the schedule never reads a secret")
+            XCTAssertEqual(try Data(contentsOf: manifest), before, "Deciding the schedule writes nothing")
+            await host.close()
+        }
     }
 
     func testStoredOffSkipsWithoutNetworkSecretsOrConfigurationWritesAcrossColdOpen() async throws {
@@ -151,11 +171,55 @@ final class NativeForegroundSyncTests: XCTestCase {
         try await assertStoredSkip(backend: nil, command: "syncResume")
     }
 
+    func testPullOffSkipsWithoutNetworkSecretsOrConfigurationWritesAcrossColdOpen() async throws {
+        try await assertStoredSkip(backend: "off", command: "syncPull")
+    }
+
+    func testLeaveAbsentBackendSkipsWithoutCreatingConfigurationAcrossColdOpen() async throws {
+        try await assertStoredSkip(backend: nil, command: "syncLeave")
+    }
+
+    func testChangeOffSkipsWithoutNetworkSecretsOrConfigurationWritesAcrossColdOpen() async throws {
+        try await assertStoredSkip(backend: "off", command: "syncChange")
+    }
+
+    func testPushOffSkipsWithoutNetworkSecretsOrConfigurationWritesAcrossColdOpen() async throws {
+        try await assertStoredSkip(backend: "off", command: "syncPush")
+    }
+
+    func testSyncChangeScheduleWithoutARemoteBackendSchedulesNothing() async throws {
+        let (host, state) = try host(backend: "off")
+        let before = try Data(contentsOf: manifest)
+        _ = try await host.start()
+        let initial = try await host.syncChangeSchedule()
+        XCTAssertNil(initial.delayMs)
+        _ = try await host.foregroundSync(command: "syncChange", requestJSON: "{}")
+        let after = try await host.syncChangeSchedule()
+        XCTAssertNil(after.delayMs, "Sync off never schedules a local change sync")
+        XCTAssertTrue(state.recorded.isEmpty, "Scheduling a local change sync never reads a secret")
+        XCTAssertEqual(try Data(contentsOf: manifest), before, "Scheduling a local change sync writes nothing")
+        await host.close()
+    }
+
+    func testSyncChangeObservationWithoutARemoteBackendReportsNothingPending() async throws {
+        let (host, state) = try host(backend: "off")
+        let before = try Data(contentsOf: manifest)
+        _ = try await host.start()
+        let initial = try await host.syncChangeObservation()
+        XCTAssertFalse(initial.pending)
+        _ = try await host.foregroundSync(command: "syncLeave", requestJSON: "{}")
+        let after = try await host.syncChangeObservation()
+        XCTAssertFalse(after.pending, "A skipped leave sync leaves nothing pending")
+        XCTAssertTrue(state.recorded.isEmpty, "Observing local changes never reads a secret")
+        XCTAssertEqual(try Data(contentsOf: manifest), before, "Observing local changes writes nothing")
+        await host.close()
+    }
+
     func testStoredRequestRejectsSuppliedFieldsBeforeWork() async throws {
         let (host, state) = try host(backend: "webdav")
         _ = try await host.start()
         let before = try Data(contentsOf: manifest)
-        for command in ["syncStored", "syncResume"] {
+        for command in ["syncStored", "syncResume", "syncLeave", "syncChange", "syncPush", "syncPull"] {
             for input in ["[]", "null", "{\"manual\":false}", "{\"revision\":\"synthetic\"}",
                           "{\"webdav\":{\"url\":\"https://native-fixture.invalid/data.json\",\"password\":\"synthetic-only\"}}"] {
                 do {
@@ -175,7 +239,7 @@ final class NativeForegroundSyncTests: XCTestCase {
         let (host, state) = try host(backend: "cloudkit")
         let before = try Data(contentsOf: manifest)
         _ = try await host.start()
-        for command in ["syncStored", "syncResume"] {
+        for command in ["syncStored", "syncResume", "syncLeave", "syncChange", "syncPush", "syncPull"] {
             let response = try object(await host.foregroundSync(command: command, requestJSON: "{}"))
             XCTAssertEqual(response["ok"] as? Bool, false)
             XCTAssertEqual((response["error"] as? [String: Any])?["code"] as? String, "ACTION_FAILED")

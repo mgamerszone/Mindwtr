@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as nodeCrypto from 'node:crypto';
 import { argon2id } from '@noble/hashes/argon2.js';
-import type { AppData } from '@mindwtr/core';
+import type { AppData, SyncKeyMaterial } from '@mindwtr/core';
 
 const asyncStorage = vi.hoisted(() => new Map<string, string>());
 vi.mock('@react-native-async-storage/async-storage', () => ({
@@ -111,17 +111,46 @@ beforeEach(() => {
   setSyncCryptoNativeModuleForTests(nodeQuickCrypto);
 });
 
+const storeAttachmentMaterial = async (material: SyncKeyMaterial): Promise<void> => {
+  await syncEncryptionKeyCache.setKey(material.key);
+  await syncEncryptionLocalState.write({
+    state: 'enabled',
+    discoveredSalt: Buffer.from(material.salt).toString('hex'),
+    discoveredParams: material.params,
+  });
+};
+
 describe('attachment byte seam', () => {
+  it.each([
+    { state: { state: 'off' }, failure: 'SYNC_ENCRYPTION_ATTACHMENT_POSTURE' },
+    { state: { state: 'remote-encrypted-no-key' }, failure: 'SYNC_ENCRYPTION_ATTACHMENT_POSTURE' },
+    { state: { state: 'enabled', incompleteTransition: 'enable' }, failure: 'SYNC_ENCRYPTION_TRANSITION_INCOMPLETE' },
+  ] as const)('refuses supplied material when the actual stored posture is $state', async ({ state, failure }) => {
+    const material = await deriveSyncKeyMaterial(
+      PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
+    );
+    await storeAttachmentMaterial(material);
+    await syncEncryptionLocalState.write(state);
+    const bytes = new Uint8Array([1, 2, 3]);
+    await expect(sealAttachmentBytesForUpload(bytes, material, 'attachments/held.bin'))
+      .rejects.toThrow(failure);
+    await expect(openAttachmentBytesFromDownload(bytes, material, 'attachments/held.bin'))
+      .rejects.toThrow(failure);
+  });
+
   it('round-trips attachment bytes through seal/open', async () => {
     const material = await deriveSyncKeyMaterial(
       PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
+    await storeAttachmentMaterial(material);
     const plaintext = new Uint8Array([0, 1, 2, 250, 251, 255]);
-    const sealed = await sealAttachmentBytesForUpload(plaintext, material);
+    const sealed = await sealAttachmentBytesForUpload(plaintext, material, 'attachments/roundtrip.bin');
     expect(inspectSyncArtifact(sealed).kind).toBe('encrypted');
-    expect(sealed.length).toBe(plaintext.length + 70); // fixed MWENC1 overhead
-    expect(Array.from(await openAttachmentBytesFromDownload(sealed, material)))
+    expect(sealed.length).toBe(plaintext.length + 70);
+    expect(Array.from(await openAttachmentBytesFromDownload(sealed, material, 'attachments/roundtrip.bin')))
       .toEqual(Array.from(plaintext));
+    await expect(openAttachmentBytesFromDownload(sealed, material, 'attachments/substituted.bin'))
+      .rejects.toBeInstanceOf(SyncEncryptionTerminalError);
   });
 
   it('is a byte-for-byte no-op when encryption is off', async () => {
@@ -134,42 +163,45 @@ describe('attachment byte seam', () => {
     const material = await deriveSyncKeyMaterial(
       PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
-    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([4, 5, 6]), material);
-    const refused = await openAttachmentBytesFromDownload(sealed, null).then(() => null, (error: unknown) => error);
+    await storeAttachmentMaterial(material);
+    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([4, 5, 6]), material, 'attachments/off.bin');
+    await syncEncryptionLocalState.write({ state: 'off' });
+    await syncEncryptionKeyCache.clearKey();
+    const refused = await openAttachmentBytesFromDownload(sealed, null, 'attachments/off.bin').then(() => null, (error: unknown) => error);
     expect(refused).toBeInstanceOf(SyncEncryptionPartlyEncryptedError);
     expect(classifySyncFailure(refused)).toBe('encryption');
   });
 
-  it('passes an unmigrated plaintext attachment through (interrupted enable)', async () => {
+  it('refuses unmigrated plaintext while encryption is enabled', async () => {
     const material = await deriveSyncKeyMaterial(
       PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
+    await storeAttachmentMaterial(material);
     const plaintext = new Uint8Array([7, 7, 7]);
-    expect(Array.from(await openAttachmentBytesFromDownload(plaintext, material)))
-      .toEqual([7, 7, 7]);
+    await expect(openAttachmentBytesFromDownload(plaintext, material, 'attachments/legacy.bin'))
+      .rejects.toThrow('SYNC_ENCRYPTION_PLAINTEXT_ATTACHMENT');
   });
 
   it('fails closed on a corrupt MWENC1 container rather than returning the raw bytes', async () => {
     const material = await deriveSyncKeyMaterial(
       PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
-    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([1, 2, 3]), material);
-    sealed[6] = 0x09; // unknown format_version -> 'unsupported'
-    await expect(openAttachmentBytesFromDownload(sealed, material))
+    await storeAttachmentMaterial(material);
+    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([1, 2, 3]), material, 'attachments/roundtrip.bin');
+    sealed[6] = 0x09;
+    await expect(openAttachmentBytesFromDownload(sealed, material, 'attachments/roundtrip.bin'))
       .rejects.toBeInstanceOf(SyncEncryptionTerminalError);
   });
 
-  // fresh-join-attachment-posture packet -10 (correction pass, item 2): the attachment-byte
-  // decrypt/encrypt seams get their own `remote-read` line — same event/builder as the
-  // document-read seams — so a support log can explain an attachment refusal without a
-  // second round-trip. Shown here to precede BOTH ways this seam can throw.
+
   describe('remote-read diagnostics', () => {
     it('logs a remote-read line before a decrypt failure on a corrupt container', async () => {
       const material = await deriveSyncKeyMaterial(
         PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
       );
+      await storeAttachmentMaterial(material);
       const sealed = await sealAttachmentBytesForUpload(new Uint8Array([1, 2, 3]), material, 'attachments/corrupt.bin');
-      sealed[6] = 0x09; // unknown format_version -> 'unsupported'
+      sealed[6] = 0x09;
       vi.mocked(logInfo).mockClear();
 
       await expect(openAttachmentBytesFromDownload(sealed, material, 'attachments/corrupt.bin'))
@@ -195,16 +227,15 @@ describe('attachment byte seam', () => {
       const material = await deriveSyncKeyMaterial(
         PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
       );
+      await storeAttachmentMaterial(material);
       const sealedEncrypted = await sealAttachmentBytesForUpload(new Uint8Array([9, 9]), material, 'attachments/secret.bin');
       await openAttachmentBytesFromDownload(sealedEncrypted, material, 'attachments/secret.bin');
 
       const remoteReadCalls = vi.mocked(logInfo).mock.calls
         .filter(([message]) => message === '[sync-encryption] remote-read')
         .map(([, context]) => (context as { extra?: Record<string, string> }).extra);
-      // seal(off) -> plaintext/seal, seal(material) -> encrypted/seal, open(material,
-      // decrypts) -> encrypted/decrypt. `artifact` (review finding S1) carries the cloudKey's
-      // leaf name through `syncEncryptionArtifactLabel`, never the absent marker when a name
-      // is available.
+
+
       expect(remoteReadCalls).toEqual([
         expect.objectContaining({ artifact: 'plain.bin', kind: 'plaintext', decision: 'seal' }),
         expect.objectContaining({ artifact: 'secret.bin', kind: 'encrypted', decision: 'seal' }),
@@ -217,11 +248,12 @@ describe('attachment byte seam', () => {
     const material = await deriveSyncKeyMaterial(
       PASSPHRASE, new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
+    await storeAttachmentMaterial(material);
     const other = await deriveSyncKeyMaterial(
       'other', new Uint8Array(16).fill(3), FAST_PARAMS, mobileSyncCryptoPrimitives,
     );
-    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([1, 2, 3]), material);
-    await expect(openAttachmentBytesFromDownload(sealed, other))
+    const sealed = await sealAttachmentBytesForUpload(new Uint8Array([1, 2, 3]), material, 'attachments/roundtrip.bin');
+    await expect(openAttachmentBytesFromDownload(sealed, other, 'attachments/roundtrip.bin'))
       .rejects.toBeInstanceOf(SyncEncryptionTerminalError);
   });
 });
@@ -234,7 +266,7 @@ describe('transition entry derivation', () => {
     expect(entries.filter((e) => e.kind === 'document').map((e) => e.name)).toEqual([
       'data.json', 'data.json.enc', 'data.json.bak', 'data.json.enc.bak',
     ]);
-    // Deduplicated, and attachments keep their exact cloudKey name.
+
     expect(entries.filter((e) => e.kind === 'attachment').map((e) => e.name)).toEqual([
       'attachments/a0.png', 'attachments/a1.png',
     ]);
@@ -307,7 +339,7 @@ describe('WebDAV remote port error boundaries', () => {
   });
 
   it.each([403, 404])('fails closed on an HTTP %s collection response', async (status) => {
-    // 404 stays fatal when the collection still cannot be listed after creating it.
+
     const fetcher = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => (
       new Response(null, { status: init?.method === 'MKCOL' ? 201 : status })
     ));
@@ -507,9 +539,7 @@ describe('WebDAV remote port error boundaries', () => {
     expect(fetcher.mock.calls.every(([, init]) => ['GET', 'PROPFIND'].includes(init?.method ?? 'GET'))).toBe(true);
   });
 
-  // A server without strong ETags must be refused as the transition's own check refuses it, before the remote mutation fence
-  // is written: the fence's read-back has no version there, so it failed as "fence lost" (the card's "safe to try again"),
-  // and the fence file it wrote stayed on the server.
+
   it.each([
     ['missing', undefined],
     ['weak', 'W/"v1"'],
@@ -682,7 +712,7 @@ describe('Dropbox remote port + core transition round trip', () => {
 
     const key = await syncEncryptionKeyCache.getKey();
     expect(key).not.toBeNull();
-    const opened = await decryptSyncArtifact(remote.get('/data.json.enc')!, key!, mobileSyncCryptoPrimitives);
+    const opened = await decryptSyncArtifact(remote.get('/data.json.enc')!, key!, mobileSyncCryptoPrimitives, { kind: 'document' });
     expect(JSON.parse(new TextDecoder().decode(opened))).toEqual(data);
 
     await runDisableSyncEncryptionOverRemote(
@@ -717,7 +747,7 @@ describe('Dropbox remote port + core transition round trip', () => {
     expect(rotatedKey).not.toBeNull();
     await expect(decryptSyncArtifact(
       remote.get(`/${peerAttachmentName}`)!, rotatedKey!, mobileSyncCryptoPrimitives,
-    )).resolves.toEqual(peerAttachmentBytes);
+      { kind: 'attachment', cloudKey: peerAttachmentName })).resolves.toEqual(peerAttachmentBytes);
 
     await runDisableSyncEncryptionOverRemote(
       port, syncEncryptionKeyCache, syncEncryptionLocalState, undefined, mobileSyncCryptoPrimitives,
@@ -748,7 +778,7 @@ describe('Dropbox remote port + core transition round trip', () => {
     expect(changedKey).not.toBeNull();
     await expect(decryptSyncArtifact(
       remote.get(`/${attachmentName}`)!, changedKey!, mobileSyncCryptoPrimitives,
-    )).resolves.toEqual(attachmentBytes);
+      { kind: 'attachment', cloudKey: attachmentName })).resolves.toEqual(attachmentBytes);
 
     await runDisableSyncEncryptionOverRemote(
       port, syncEncryptionKeyCache, syncEncryptionLocalState, undefined, mobileSyncCryptoPrimitives,
@@ -822,8 +852,7 @@ describe('Dropbox remote port + core transition round trip', () => {
       undefined, mobileSyncCryptoPrimitives,
     );
 
-    // Resume re-derives the SAME key from the existing header and skips artifacts whose
-    // current bytes already decrypt — no double encryption, no orphaned second salt.
+
     expect(Buffer.from(remote.get('/data.json.enc')!).toString('base64')).toBe(sealedDoc);
     expect(Buffer.from(remote.get('/attachments/a0.png')!).toString('base64')).toBe(sealedAttachment);
   }, 30_000);

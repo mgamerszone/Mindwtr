@@ -11,8 +11,7 @@ import { cn } from '../../../lib/utils';
 import { ModalPortal } from '../../ModalPortal';
 import { useDropdownPosition } from '../../ui/use-dropdown-position';
 
-// A themed, portaled listbox shared by list toolbars and task status pills.
-// The toolbar trigger keeps the old icon/caption/value frame (#861).
+
 const TOOLBAR_SELECT_TRIGGER =
     'relative flex h-9 items-center rounded-lg border pl-2 text-xs transition-colors focus:outline-none focus:ring-2 focus:ring-primary/40';
 const TOOLBAR_SELECT_LABEL = 'text-[10px] font-medium uppercase tracking-wide text-muted-foreground';
@@ -32,11 +31,12 @@ type ToolbarSelectProps = {
     options: ToolbarSelectOption[];
     onChange: (value: string) => void;
     className?: string;
+    compact?: boolean;
     pill?: boolean;
     triggerClassName?: string;
 };
 
-export function ToolbarSelect({ active = false, label, icon, value, options, onChange, className, pill = false, triggerClassName }: ToolbarSelectProps) {
+export function ToolbarSelect({ active = false, label, icon, value, options, onChange, className, compact = false, pill = false, triggerClassName }: ToolbarSelectProps) {
     const [open, setOpen] = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
     const dropdownRef = useRef<HTMLDivElement>(null);
@@ -46,8 +46,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
 
     const selected = options.find((option) => option.value === value);
 
-    // Read the current value at open time without re-running the focus effect on
-    // every value change (an external change mid-navigation must not steal focus).
+
     const valueRef = useRef(value);
     valueRef.current = value;
 
@@ -63,10 +62,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
         return () => document.removeEventListener('mousedown', handleClick);
     }, [open]);
 
-    // Only on the closed→open transition, move focus to the selected option (or
-    // the first enabled one), so arrow keys start from the current value like a
-    // native select. Depending on `open` alone keeps a value change while the
-    // popup is open from yanking focus off the option the user navigated to.
+
     useEffect(() => {
         if (!open) return;
         const dropdown = dropdownRef.current;
@@ -76,8 +72,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
         active?.focus();
     }, [open]);
 
-    // Return focus to the trigger on keyboard/selection close so the user is not
-    // stranded on the removed portal node (outside clicks bypass this on purpose).
+
     const closeDropdown = () => {
         setOpen(false);
         triggerRef.current?.focus();
@@ -100,9 +95,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
         optionEls[nextIndex]?.focus();
     };
 
-    // stopPropagation keeps the enclosing View popover and app-wide shortcut
-    // handlers (some registered at the capture phase) from reacting to keys the
-    // open listbox consumes — the listbox is portaled outside any ancestor.
+
     const handleDropdownKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
         if (event.key === 'Escape') {
             event.preventDefault();
@@ -111,9 +104,8 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
             return;
         }
         if (event.key === 'Tab') {
-            // Close and hand focus back to the trigger, then let the browser move
-            // focus naturally from there — no preventDefault, so Tab/Shift+Tab
-            // don't leave the listbox visibly open while focus walks the portal.
+
+
             closeDropdown();
             return;
         }
@@ -141,7 +133,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
     };
 
     return (
-        <div ref={containerRef} className={cn('relative', pill && 'inline-flex shrink-0', className)}>
+        <div ref={containerRef} className={cn('relative', pill && 'inline-flex shrink-0', className, compact && !pill && 'min-w-0 max-w-[min(100%,16rem)]')}>
             <button
                 ref={triggerRef}
                 type="button"
@@ -150,6 +142,7 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
                 aria-expanded={open}
                 aria-controls={open ? listboxId : undefined}
                 aria-label={label}
+                title={compact && !pill ? `${label}: ${selected?.label ?? ''}` : undefined}
                 onClick={() => setOpen((prev) => !prev)}
                 onKeyDown={(event) => {
                     if (event.key === 'Escape' && open) {
@@ -178,12 +171,20 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
                         ? 'border-primary bg-primary/10 text-primary hover:bg-primary/15'
                         : 'border-border bg-card text-foreground hover:bg-muted/70'),
                     triggerClassName ?? className,
+                    compact && !pill && 'w-full min-w-0 max-w-full',
                 )}
             >
                 {pill ? <span className="truncate">{selected?.label ?? ''}</span> : <>
                     {icon}
-                    <span className={TOOLBAR_SELECT_LABEL}>{label}</span>
-                    <span className={TOOLBAR_SELECT_VALUE}>{selected?.label ?? ''}</span>
+                    {compact ? (
+                        <span className="min-w-0 flex-1 truncate pr-8 text-left">
+                            <span className="text-muted-foreground">{label}</span>
+                            <span className="pl-2">{selected?.label ?? ''}</span>
+                        </span>
+                    ) : <>
+                        <span className={TOOLBAR_SELECT_LABEL}>{label}</span>
+                        <span className={TOOLBAR_SELECT_VALUE}>{selected?.label ?? ''}</span>
+                    </>}
                     <ChevronDown
                         className={cn(
                             'pointer-events-none absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground transition-transform',
@@ -218,8 +219,8 @@ export function ToolbarSelect({ active = false, label, icon, value, options, onC
                                         selectValue(option.value);
                                     }}
                                     className={cn(
-                                        // `block` matters: inline-block buttons with percentage width
-                                        // blow up the popup's max-content width in Chromium.
+
+
                                         'block w-full text-left px-2 py-1 rounded focus:outline-none',
                                         option.disabled
                                             ? 'cursor-default text-muted-foreground opacity-50'

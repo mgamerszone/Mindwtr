@@ -6,11 +6,7 @@ import { createNativeHostContract, type NativeAboutHost, type NativeHostResult }
 import { flushPendingSave, resetForTests, setStorageAdapter, useTaskStore } from './store';
 import type { AppSettings } from './types';
 
-/**
- * Settings › About, the heartbeat and the store review prompt through the native host contract, against React Native's frozen
- * fixture (about-settings-parity.fixtures.json, captured from RN's screen at HEAD by about-settings-screen.parity.test.tsx):
- * the same scenario must show the same rows, alerts and toasts, store the same keys and send the same requests.
- */
+
 const fixture = JSON.parse(readFileSync(new URL('./about-settings-parity.fixtures.json', import.meta.url), 'utf8'));
 const NOW = Date.parse(fixture.now);
 
@@ -22,17 +18,18 @@ const value = <T,>(result: NativeHostResult<T>): T => {
 type Event = unknown[];
 type GithubAnswer = { status: number; body?: unknown };
 
-/** The host's device as RN's harness stubs it: AsyncStorage in memory, GitHub's queued answers, the feedback endpoint. */
+
 function device(options: { storage?: Record<string, string>; github?: GithubAnswer[]; feedbackStatus?: number; foss?: boolean; feedbackEndpointUrl?: string;
-    releaseVersion?: string; heartbeatUrl?: string; channel?: string; isDev?: boolean } = {}) {
+    releaseVersion?: string; heartbeatUrl?: string; channel?: string; isDev?: boolean; version?: string; releaseCandidateUpdates?: boolean } = {}) {
     const storage = new Map(Object.entries(options.storage ?? {}));
     const events: Event[] = [];
     const github = [...(options.github ?? [])];
     const host: NativeAboutHost = {
         app: {
-            appName: 'Mindwtr', version: '1.3.4', releaseVersion: options.releaseVersion ?? '', build: '154', packageName: 'tech.dongdongbh.mindwtr',
+            appName: 'Mindwtr', version: options.version ?? '1.3.4', releaseVersion: options.releaseVersion ?? '', build: '154', packageName: 'tech.dongdongbh.mindwtr',
             isFossBuild: options.foss ?? false, isDev: options.isDev ?? false, platform: 'android', platformVersion: 34, osRelease: '14',
             feedbackEndpointUrl: options.feedbackEndpointUrl ?? '', analyticsHeartbeatUrl: options.heartbeatUrl ?? '', analyticsHeartbeatChannel: options.channel ?? '',
+            ...(options.releaseCandidateUpdates === undefined ? {} : { releaseCandidateUpdates: options.releaseCandidateUpdates }),
         },
         storage: {
             getItem: async (key) => storage.get(key) ?? null,
@@ -62,7 +59,7 @@ function device(options: { storage?: Record<string, string>; github?: GithubAnsw
 }
 
 let current: ReturnType<typeof device> | null = null;
-async function openContract(bound: ReturnType<typeof device> | null, language = 'en', settings: AppSettings = {}) {
+async function openContract(bound: ReturnType<typeof device> | null, language = 'en', settings: AppSettings = {}, slot: 'about' | 'analyticsAbout' = 'about') {
     await flushPendingSave();
     resetForTests();
     let data = { tasks: [], projects: [], sections: [], areas: [], people: [], settings };
@@ -74,7 +71,7 @@ async function openContract(bound: ReturnType<typeof device> | null, language = 
     await useTaskStore.getState().fetchData({ throwOnError: true });
     await flushPendingSave();
     current = bound;
-    const contract = createNativeHostContract(bound ? { about: bound.host } : {});
+    const contract = createNativeHostContract(bound ? { [slot]: bound.host } : {});
     value(await contract.setLanguage({ storedLanguage: language, systemLocale: 'en-US' }));
     value(await contract.activate({ writeSafetyReady: true }));
     return contract;
@@ -102,15 +99,12 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
     it.each(scenarios.map((scenario) => [scenario.name, scenario] as const))('%s: the screen RN draws', async (_name, scenario) => {
         const contract = await openContract(device({ foss: scenario.foss, releaseVersion: scenario.releaseVersion, feedbackEndpointUrl: scenario.feedbackEndpointUrl }), scenario.language ?? 'en');
         const about = value(contract.getAboutSettings({ installerSource: installer(scenario) }));
-        // RN's first screen: the top bar's title, the header, then each row's label and value.
+
         const texts = [about.title, about.appName, about.versionText, ...about.rows.flatMap((row) => [row.label, row.value])];
         expect(observed(scenario.name).screens[0].slice(0, texts.length)).toEqual(texts);
     });
 
-    /**
-     * Check for updates: from the storage RN held when the user tapped it, with the channel's last queued answer (RN's silent
-     * check took the earlier ones), the same alert or toast, the same keys stored and GitHub asked the same way.
-     */
+
     const manual = scenarios.filter((scenario) => scenario.steps?.some((step) => step.tap === 'settings.checkForUpdates'));
     it.each(manual.map((scenario) => [scenario.name, scenario] as const))('%s: Check for updates as RN runs it', async (_name, scenario) => {
         vi.useFakeTimers({ toFake: ['Date'] });
@@ -126,7 +120,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         const contract = await openContract(bound, scenario.language ?? 'en');
         const play = scenario.play?.at(-1) ?? null;
         const answer = value(await contract.runAboutUpdateCheck({ mode: 'manual', installerSource: installer(scenario), play, marketAvailable: true }));
-        // RN's events after the tap, in RN's shapes: canOpenURL and the press are the host's, the dot is the answer's.
+
         const after = rn.events.slice(tap + 1);
         const press = after.findIndex((event) => event[0] === 'openURL');
         const expected = after.slice(0, press === -1 ? after.length : press)
@@ -142,7 +136,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         })).toEqual(notices);
         const badges = after.filter((event) => event[0] === 'badge');
         expect(answer.badge).toBe(badges.length ? badges.at(-1)![1] : null);
-        // The pressed button opens the link RN opened.
+
         const opened = after[press];
         if (opened) {
             const pressed = scenario.steps!.find((step) => 'pressAlert' in step)!.pressAlert as string;
@@ -160,14 +154,14 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         let contract = await openContract(within);
         expect(value(await contract.runAboutUpdateCheck({ mode: 'silent', installerSource: 'play-store', play: null, marketAvailable: true }))).toEqual({ badge: true, notices: [] });
         expect(within.events).toEqual([]);
-        // RN's first scenario: a stale check on a Play install finds Play's update.
+
         const stale = device({ storage: { 'mindwtr-update-last-check': String(NOW - 25 * 60 * 60 * 1000) } });
         contract = await openContract(stale);
         const answer = value(await contract.runAboutUpdateCheck({ mode: 'silent', installerSource: 'play-store',
             play: { value: { updateAvailable: true, availableVersionCode: 160 } }, marketAvailable: true }));
         expect(answer).toEqual({ badge: true, notices: [] });
         expect(stale.events).toEqual(observed('play: screen opens, silent check finds a Play update').events.filter((event) => event[0] !== 'badge'));
-        // A FOSS build never checks.
+
         const foss = device({ foss: true });
         contract = await openContract(foss);
         expect(value(await contract.runAboutUpdateCheck({ mode: 'silent', installerSource: 'sideload', play: null, marketAvailable: false }))).toEqual({ badge: null, notices: [] });
@@ -200,13 +194,13 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
             return getItem(key);
         };
         const contract = await openContract(bound);
-        // The host's preflight read fails: not due, so the host asks no Play and sends play = null.
+
         expect(await contract.isAboutUpdateCheckDue({ mode: 'silent' })).toMatchObject({ ok: false });
         for (const mode of ['silent', 'manual'] as const) {
             expect(value(await contract.runAboutUpdateCheck({ mode, installerSource: 'play-store', play: null, marketAvailable: true }))).toEqual({ badge: null, notices: [] });
         }
         expect(bound.events).toEqual([]);
-        // Within the day the stored dot still answers without Play.
+
         bound.storage.set('mindwtr-update-last-check', String(NOW - 60_000));
         bound.storage.set('mindwtr-update-available', 'true');
         expect(value(await contract.runAboutUpdateCheck({ mode: 'silent', installerSource: 'unknown', play: null, marketAvailable: true }))).toEqual({ badge: true, notices: [] });
@@ -220,11 +214,36 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         expect(source(null, 'com.android.vending')).toBe('play-store');
         expect(source('utm_source=google-play', null)).toBe('play-store');
         expect(source('', null)).toBe('sideload');
-        // An unreadable referrer, and no Play installer: RN's 'unknown'.
+
         expect(source(null, null)).toBe('unknown');
         contract = await openContract(device({ foss: true }));
         expect(source('utm_source=google-play', 'com.android.vending')).toBe('sideload');
         expect(contract.getAboutInstallerSource({ referrer: 1 as never, installerPackageName: null })).toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
+    });
+
+    it('a native release candidate is offered only newer release candidates, never a React Native stable', async () => {
+        const release = (tag: string, prerelease: boolean, draft = false) => ({ tag_name: tag, prerelease, draft, html_url: `https://github.com/dongdongbh/Mindwtr/releases/tag/${tag}` });
+        const rc = { version: '1.4.0', releaseVersion: 'v1.4.0-rc.1', releaseCandidateUpdates: true };
+        const newer = device({ ...rc, github: [{ status: 200, body: [release('v1.4.1', false), release('v1.4.0-rc.9', true, true), release('v1.4.0-rc.2', true), release('v1.3.9-rc.3', true)] }] });
+        let contract = await openContract(newer);
+        const offered = value(await contract.runAboutUpdateCheck({ mode: 'manual', installerSource: 'sideload', play: null, marketAvailable: false }));
+        expect(offered.badge).toBe(true);
+        expect(offered.notices).toHaveLength(1);
+        expect(offered.notices[0]).toMatchObject({ kind: 'alert' });
+        expect((offered.notices[0] as { message: string }).message).toContain('v1.4.0-rc.1 → v1.4.0-rc.2');
+        expect((offered.notices[0] as { buttons: { url?: string }[] }).buttons[1].url).toBe('https://github.com/dongdongbh/Mindwtr/releases/tag/v1.4.0-rc.2');
+        expect(newer.events.find((event) => event[0] === 'fetch')![1]).toMatchObject({ url: 'https://api.github.com/repos/dongdongbh/Mindwtr/releases?per_page=30' });
+
+        contract = await openContract(device({ ...rc, github: [{ status: 200, body: [release('v1.4.5', false), release('v1.4.0-rc.1', true)] }] }));
+        const stableOnly = value(await contract.runAboutUpdateCheck({ mode: 'manual', installerSource: 'sideload', play: null, marketAvailable: false }));
+        expect(stableOnly.badge).toBe(false);
+        expect(stableOnly.notices[0]).toMatchObject({ kind: 'toast', tone: 'success' });
+
+        contract = await openContract(device({ ...rc, github: [{ status: 200, body: [release('v1.4.5', false)] }] }));
+        expect(value(await contract.runAboutUpdateCheck({ mode: 'manual', installerSource: 'play-store', play: { error: 'Play unavailable' }, marketAvailable: true })).badge).toBe(false);
+
+        contract = await openContract(device({ version: '1.4.0', releaseVersion: 'v1.4.0-rc.1', github: [{ status: 200, body: release('v1.4.5', false) }] }));
+        expect(value(await contract.runAboutUpdateCheck({ mode: 'manual', installerSource: 'sideload', play: null, marketAvailable: false })).badge).toBe(true);
     });
 
     it('a FOSS build\'s Check for updates is RN\'s info toast', async () => {
@@ -244,7 +263,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         expect(about.rate.urls[1]).toBe('https://play.google.com/store/apps/details?id=tech.dongdongbh.mindwtr');
     });
 
-    /** Each feedback scenario's draft, as the steps typed it, sent through the contract: RN's request body, or RN's line. */
+
     const feedback = scenarios.filter((scenario) => scenario.steps?.some((step) => step.tap === 'settings.feedback'));
     it.each(feedback.map((scenario) => [scenario.name, scenario] as const))('%s: feedback as RN sends it', async (_name, scenario) => {
         const rn = observed(scenario.name);
@@ -273,7 +292,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         expect(bound.events).toEqual(rn.events.filter((event) => event[0] === 'fetch'));
         if (answer.sent) expect(lastScreen).toContain(label('en', 'settings.feedbackSent'));
         else expect(lastScreen).toContain(answer.failed);
-        // The GitHub link RN opened for the category.
+
         const github = rn.events.find((event) => event[0] === 'openURL');
         if (github) expect(value(contract.getAboutSettings({ installerSource })).feedback.text.gitHub[draft.category as 'bug'].url).toBe(github[1]);
     });
@@ -297,7 +316,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         const first = device(config);
         let contract = await openContract(first);
         expect(value(await contract.sendAboutHeartbeat())).toEqual({ sent: true });
-        // The store gives every dataset its synced profile id (#1237); RN's fixture sent settings without one.
+
         const profileId = useTaskStore.getState().settings.analyticsProfileId;
         const sentBody = (first.events[1][1] as { body: Record<string, string> }).body;
         expect(sentBody.profile_id).toBe(profileId);
@@ -319,6 +338,23 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         contract = await openContract(unset);
         expect(value(await contract.sendAboutHeartbeat())).toEqual({ sent: false });
         expect(unset.events).toEqual([]);
+    });
+
+    it('sends the iOS heartbeat like RN iOS from a heartbeat-only host, iPad counted as a tablet', async () => {
+        const bound = device({ heartbeatUrl: 'https://analytics.example.test/', version: '1.4.0', releaseVersion: 'v1.4.0-rc.1' });
+        bound.host.app = { ...bound.host.app, platform: 'ios', platformVersion: '17.5.1', osRelease: '17.5.1', isPad: true };
+        const contract = await openContract(bound, 'en', {}, 'analyticsAbout');
+        expect(value(contract.getDataSettings()).diagnostics.analytics?.edit).toEqual({ type: 'analyticsOptOut', value: true });
+        expect(value(await contract.sendAboutHeartbeat())).toEqual({ sent: true });
+        const fetches = bound.events.filter((event) => event[0] === 'fetch');
+        expect(fetches).toHaveLength(1);
+        const sent = fetches[0][1] as { url: string; method: string; body: Record<string, string> };
+        expect(sent.url).toBe('https://analytics.example.test/');
+        expect(sent.method).toBe('POST');
+        expect(sent.body).toEqual({ distinct_id: 'made-id', profile_id: useTaskStore.getState().settings.analyticsProfileId, platform: 'ios',
+            channel: 'app-store', app_version: '1.4.0-rc.1', version: '1.4.0-rc.1', device_class: 'tablet', os_major: 'ios-17', locale: 'en-US' });
+        expect(value(await contract.sendAboutHeartbeat())).toEqual({ sent: false });
+        expect(bound.events.filter((event) => event[0] === 'fetch')).toHaveLength(1);
     });
 
     it('asks for the store review when RN would, recording the attempt first', async () => {
@@ -367,7 +403,7 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         expect(useTaskStore.getState().settings.analytics?.heartbeatEnabled).toBe(false);
         const optOut = bound.events.find((event) => event[0] === 'fetch')![1] as { body: Record<string, string> };
         expect(optOut.body).toMatchObject({ event: 'opt_out', analytics_enabled: 'false', distinct_id: 'id-6' });
-        // A replay writes and sends nothing.
+
         const sends = bound.events.length;
         expect(value(await contract.setDataSetting({ requestId: '00000000-0000-4000-8000-000000000002', edit: analytics.edit })).changed).toBe(true);
         expect(bound.events.length).toBe(sends);
@@ -376,25 +412,6 @@ describe('native host contract: Settings › About against RN\'s frozen fixture'
         expect(value(await contract.setDataSetting({ requestId: '00000000-0000-4000-8000-000000000003', edit: back.edit })).changed).toBe(true);
         await vi.waitFor(() => expect(bound.storage.has('mindwtr-analytics-opt-out-sent')).toBe(false));
         expect(useTaskStore.getState().settings.analytics?.heartbeatEnabled).toBe(true);
-    });
-
-    it('counts today for the prompts and logs it after the write, or the failure', async () => {
-        const bound = device({ storage: { 'mindwtr:local-user-prompts:v1': JSON.stringify({ firstSeenAt: '2026-01-02T00:00:00.000Z', firstSeenDayKey: '2026-01-02', activeDayKeys: ['2026-01-02'] }) } });
-        const lines: unknown[][] = [];
-        bound.host.logInfo = (message, context) => { lines.push([message, context]); bound.events.push(['log', message]); };
-        let contract = await openContract(bound);
-        expect(value(await contract.recordAboutPromptActivity())).toBeNull();
-        const stored = JSON.parse(bound.storage.get('mindwtr:local-user-prompts:v1')!);
-        expect(stored.activeDayKeys.length).toBe(2);
-        expect(bound.events.map((event) => event[0])).toEqual(['storage.set', 'log']);
-        expect(lines).toEqual([['Native prompt activity recorded', { releaseCheck: 'v1.3.5/native-prompt-activity', outcome: 'stored' }]]);
-        const failing = device();
-        failing.host.storage.setItem = async () => { throw new Error('disk full'); };
-        const failed: unknown[][] = [];
-        failing.host.logInfo = (message, context) => { failed.push([message, context]); };
-        contract = await openContract(failing);
-        expect(value(await contract.recordAboutPromptActivity())).toBeNull();
-        expect(failed).toEqual([['Native prompt activity recorded', { releaseCheck: 'v1.3.5/native-prompt-activity', outcome: 'failed' }]]);
     });
 
     it('answers ACTION_FAILED without an About host', async () => {

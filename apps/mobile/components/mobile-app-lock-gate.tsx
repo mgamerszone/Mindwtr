@@ -1,30 +1,43 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AppState, type AppStateStatus, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { AppState, type AppStateStatus, Modal, Platform, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { LockKeyhole } from 'lucide-react-native';
-import { translateWithFallback } from '@mindwtr/core';
+import { resolveMobileAppLockRelockDelayMinutes, translateWithFallback, useTaskStore } from '@mindwtr/core';
 
 import { useLanguage } from '@/contexts/language-context';
 import { useThemeColors } from '@/hooks/use-theme-colors';
 import { useFilledButtonColors } from '@/hooks/use-filled-button-colors';
+import { logInfo } from '@/lib/app-log';
 import {
   authenticateWithDeviceLock,
   getMobileAppLockErrorKey,
+  isWithinMobileAppLockRelockDelay,
+  MobileAppLockEnableContext,
   shouldAttemptMobileAppLockAuthentication,
 } from '@/lib/mobile-app-lock';
 
 type MobileAppLockGateProps = {
   enabled: boolean;
+  securityReady: boolean;
+  startupLoadFailed?: boolean;
+  onRetryStartup?: () => void;
   children: React.ReactNode;
+
+  onLockedChange?: (locked: boolean) => void;
 };
 
 const AUTHENTICATE_AFTER_ACTIVE_DELAY_MS = 250;
 
-export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps) {
+export function MobileAppLockGate({ enabled, securityReady, startupLoadFailed = false, onRetryStartup, children, onLockedChange }: MobileAppLockGateProps) {
+
+  const relockDelayMinutes = useTaskStore((state) => (
+    resolveMobileAppLockRelockDelayMinutes(state.settings?.security?.mobileAppLockRelockDelayMinutes)
+  ));
   const tc = useThemeColors();
   const filledButton = useFilledButtonColors();
   const { t } = useLanguage();
   const [locked, setLocked] = useState(enabled);
+  const [contentAuthorized, setContentAuthorized] = useState(false);
   const [authenticating, setAuthenticating] = useState(false);
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const [lockNonce, setLockNonce] = useState(0);
@@ -32,15 +45,56 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
   const [appState, setAppState] = useState<AppStateStatus>(AppState.currentState);
   const appStateRef = useRef<AppStateStatus>(AppState.currentState);
   const authInFlightRef = useRef(false);
+  const authEpochRef = useRef(0);
   const wasEnabledRef = useRef(enabled);
+  const securityReadyRef = useRef(securityReady);
+  securityReadyRef.current = securityReady;
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
+
+  const leftUnlockedAtRef = useRef<number | null>(null);
+
+  const needsEnableAuthentication = enabled && !wasEnabledRef.current;
+  const isLocked = locked || needsEnableAuthentication;
+  const coversApp = !securityReady || (enabled && isLocked);
+  useEffect(() => {
+    onLockedChange?.(coversApp);
+  }, [coversApp, onLockedChange]);
+
+  useEffect(() => {
+    if (securityReady) return;
+    setContentAuthorized(false);
+    setLocked(true);
+    wasEnabledRef.current = false;
+    setLockNonce((value) => value + 1);
+    void logInfo('App lock waiting for canonical security settings', {
+      scope: 'app-lock',
+      extra: { releaseCheck: 'v1.3.9/app-lock-canonical-startup', outcome: 'held' },
+      force: true,
+    }).catch(() => undefined);
+  }, [securityReady]);
+
+  const confirmAuthenticatedEnable = useCallback(() => {
+    if (!securityReadyRef.current || AppState.currentState !== 'active'
+      || useTaskStore.getState().settings.security?.mobileAppLockEnabled !== true) return;
+    wasEnabledRef.current = true;
+    setLocked(false);
+    setContentAuthorized(true);
+    setErrorKey(null);
+  }, []);
+
+  useEffect(() => {
+    authEpochRef.current += 1;
+  }, [enabled, securityReady]);
 
   const resolveText = useCallback((key: string, fallback: string) => (
     translateWithFallback(t, key, fallback)
   ), [t]);
 
   const authenticate = useCallback(async () => {
-    if (!enabled || authInFlightRef.current) return;
+    if (!securityReady || !enabled || authInFlightRef.current) return;
     authInFlightRef.current = true;
+    const authEpoch = authEpochRef.current;
     setAuthenticating(true);
     setErrorKey(null);
     try {
@@ -49,8 +103,11 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
         cancelLabel: resolveText('common.cancel', 'Cancel'),
         fallbackLabel: resolveText('appLock.useDevicePasscode', 'Use device passcode'),
       });
+      if (authEpoch !== authEpochRef.current) return;
       if (result.success) {
+        wasEnabledRef.current = true;
         setLocked(false);
+        setContentAuthorized(true);
         setErrorKey(null);
         return;
       }
@@ -61,7 +118,7 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
       authInFlightRef.current = false;
       setAuthenticating(false);
     }
-  }, [enabled, resolveText]);
+  }, [enabled, resolveText, securityReady]);
 
   useEffect(() => {
     if (!enabled) {
@@ -73,7 +130,8 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
 
     if (!wasEnabledRef.current) {
       wasEnabledRef.current = true;
-      setLocked(false);
+      setLocked(true);
+      setLockNonce((value) => value + 1);
       setErrorKey(null);
       return;
     }
@@ -97,18 +155,33 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
       const previous = appStateRef.current;
       appStateRef.current = nextAppState;
       if (previous === 'active' && (nextAppState === 'inactive' || nextAppState === 'background')) {
+
+        leftUnlockedAtRef.current = lockedRef.current ? null : Date.now();
         lockApp();
+      } else if (nextAppState === 'active') {
+        const leftUnlockedAt = leftUnlockedAtRef.current;
+        leftUnlockedAtRef.current = null;
+        if (isWithinMobileAppLockRelockDelay({ delayMinutes: relockDelayMinutes, leftUnlockedAt, now: Date.now() })) {
+          setLocked(false);
+          if (Platform.OS === 'android') {
+            void logInfo('App lock grace return cleared privacy cover', {
+              scope: 'app-lock',
+              extra: { releaseCheck: 'v1.3.9/app-lock-resume-cover', outcome: 'grace-return' },
+              force: true,
+            }).catch(() => undefined);
+          }
+        }
       }
     });
     return () => subscription.remove();
-  }, [enabled]);
+  }, [enabled, relockDelayMinutes]);
 
   useEffect(() => {
     if (!shouldAttemptMobileAppLockAuthentication({
       appState,
       authenticating,
-      enabled,
-      locked,
+      enabled: enabled && securityReady,
+      locked: isLocked,
       lockNonce,
       promptedNonce,
     })) {
@@ -120,10 +193,35 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
       void authenticate();
     }, AUTHENTICATE_AFTER_ACTIVE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [appState, authenticate, authenticating, enabled, locked, lockNonce, promptedNonce]);
+  }, [appState, authenticate, authenticating, enabled, isLocked, lockNonce, promptedNonce, securityReady]);
 
-  if (!enabled || !locked) {
-    return <>{children}</>;
+  if (!securityReady) {
+    return (
+      <SafeAreaView style={[styles.container, styles.content, { backgroundColor: tc.bg }]}>
+        <Text style={[styles.description, { color: tc.text }]} accessibilityLiveRegion="polite">
+          {startupLoadFailed
+            ? resolveText('appLock.loadFailed', 'Mindwtr could not load your data. Try again.')
+            : resolveText('common.loading', 'Loading...')}
+        </Text>
+        {startupLoadFailed && onRetryStartup && (
+          <TouchableOpacity onPress={onRetryStartup} style={[styles.unlockButton, { backgroundColor: filledButton.backgroundColor }]}>
+            <Text style={[styles.unlockText, { color: filledButton.textColor ?? tc.onTint }]}>
+              {resolveText('common.retry', 'Try again')}
+            </Text>
+          </TouchableOpacity>
+        )}
+      </SafeAreaView>
+    );
+  }
+
+  const content = (
+    <MobileAppLockEnableContext.Provider value={confirmAuthenticatedEnable}>
+      {children}
+    </MobileAppLockEnableContext.Provider>
+  );
+
+  if (!enabled) {
+    return content;
   }
 
   const message = errorKey
@@ -134,7 +232,7 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
         : 'Authentication failed. Try again.')
     : resolveText('appLock.description', 'Use your device lock to open Mindwtr. This protects the app view, not the on-device database.');
 
-  return (
+  const lockScreen = (
     <SafeAreaView style={[styles.container, { backgroundColor: tc.bg }]} edges={['top', 'right', 'bottom', 'left']}>
       <View style={styles.content}>
         <View style={[styles.iconWrap, { borderColor: tc.border, backgroundColor: tc.filterBg }]}>
@@ -143,7 +241,7 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
         <Text style={[styles.title, { color: tc.text }]} accessibilityRole="header">
           {resolveText('appLock.title', 'Mindwtr is locked')}
         </Text>
-        {/* A live region, so TalkBack reads a failed or cancelled unlock. */}
+        {                                                                    }
         <Text style={[styles.description, { color: tc.secondaryText }]} accessibilityLiveRegion="polite">{message}</Text>
         <TouchableOpacity
           activeOpacity={0.85}
@@ -163,6 +261,28 @@ export function MobileAppLockGate({ enabled, children }: MobileAppLockGateProps)
       </View>
     </SafeAreaView>
   );
+
+
+  if (Platform.OS === 'android') {
+    return (
+      <>
+        {contentAuthorized && content}
+        <Modal
+          visible={isLocked}
+          animationType="none"
+          statusBarTranslucent
+          navigationBarTranslucent
+          onRequestClose={() => {}}
+        >
+          {isLocked && (appState === 'active' ? lockScreen : (
+            <View testID="app-lock-privacy-cover" style={{ flex: 1, backgroundColor: tc.bg }} />
+          ))}
+        </Modal>
+      </>
+    );
+  }
+
+  return isLocked ? lockScreen : content;
 }
 
 const styles = StyleSheet.create({

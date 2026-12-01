@@ -1,11 +1,6 @@
 package tech.dongdongbh.mindwtr.pilot
 
-/*
- * The icons Settings and the editor's View tab and checklist draw in RN, built as Icons.kt builds its own (see its license
- * notes): lucide-react-native 0.556.0's path data at RN's stroke, and the Ionicons glyph outlines of @expo/vector-icons 15.0.3.
- */
 
-/** RN's lucide icons for the Settings menu (settings.tsx MENU_ICONS), the editor's tabs, and the View tab's checklist. */
 object SettingsLucide {
     val Monitor = lucide("Monitor", "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z", "M8 21h8", "M12 17v4")
     val Bell = lucide("Bell", "M10.268 21a2 2 0 0 0 3.464 0",
@@ -18,15 +13,15 @@ object SettingsLucide {
     val Pencil = lucide("Pencil", "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z",
         "m15 5 4 4")
     val Square = lucide("Square", "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z")
-    /** RN's CheckSquare (lucide's SquareCheckBig). */
+
     val CheckSquare = lucide("CheckSquare", "M21 10.656V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h12.344", "m9 11 3 3L22 4")
 
-    /** Core's menu icon names (SettingsMenuIcon) to RN's icons. */
+
     val byName = mapOf("Monitor" to Monitor, "ListChecks" to Lucide.ListChecks, "Layers" to Lucide.Layers, "Bell" to Bell, "RefreshCw" to RefreshCw,
         "Database" to Database, "Settings2" to Settings2, "Info" to Info, "Sparkles" to Lucide.Sparkles, "CalendarDays" to Lucide.CalendarDays)
 }
 
-/** The Ionicons RN's settings screens, the Manage rows, the GTD layout sheet, and the Markdown code block draw. */
+
 object SettingsIonicons {
     val ChevronDown = ionicon("ChevronDown",
         "M102 162Q102 162 102 162Q113 157 123 163Q127 165 191 229Q191 229 256 294L321 229Q385 165 389 163" +
@@ -36,6 +31,7 @@ object SettingsIonicons {
         "M246 163Q246 163 246 163Q250 160 256 160Q264 160 274 168.5Q284 177 345 239Q405 299 414 309Q423 319 424 326" +
         "Q425 335 419 342.5Q413 350 404 351Q396 353 389 349Q386 348 321 283Q321 283 256 218L191 283Q126 348 123 349" +
         "Q116 353 108 351Q99 350 93 342.5Q87 335 88 326Q89 319 98 309Q107 299 167 239Q241 165 246 163Z")
+    val ReorderTwo = ionicon("ReorderTwo", "M118 192h276a16 16 0 0 1 0 32H118a16 16 0 0 1 0-32ZM118 288h276a16 16 0 0 1 0 32H118a16 16 0 0 1 0-32Z")
     val ChevronForward = ionicon("ChevronForward",
         "M179 89Q179 89 179 89Q187 87 195 91Q198 92 273 167Q335 228 343.5 238Q352 248 352 256Q352 264 343.5 274" +
         "Q335 284 273 345Q213 405 203 414Q193 423 186 424Q177 425 169.5 419Q162 413 161 404Q159 396 163 389" +
@@ -62,7 +58,7 @@ object SettingsIonicons {
         "Q244 165 248 163ZM320 162Q320 162 320 162Q323 160 329 161Q339 161 342 170Q342 170 344 174L340 288" +
         "Q336 401 335 404Q333 410 328 414Q321 418 313 414.5Q305 411 304 402Q304 398 308 285Q312 172 313 170" +
         "Q315 165 320 162Z")
-    // Settings › Calendar: a feed's Auto swatch (ban-outline) and the push card's Refresh calendars (refresh-outline).
+
     val BanOutline = ionicon("BanOutline",
         "M231 33Q239 33 255 33Q271 33 280 33Q289 34 300 36Q355 47 399 83.5Q443 120 464 172Q491 241 472.5 312.5Q454 384 " +
         "397 430Q344 472 278 478.5Q212 485 152 454Q94 424 61.5 366.5Q29 309 32 243Q35 195 58 152Q79 111 115 82Q143 59 1" +
@@ -275,7 +271,7 @@ object SettingsIonicons {
         "Q154 437 165 443Q168 445 174 446.5Q180 448 295.5 448Q411 448 416 447Q427 445 436 435.5Q445 426 447 415" +
         "Q448 410 448 295.5Q448 181 447 176Q445 166 436.5 157Q428 148 418 146Z")
 
-    /** Core's Ionicons names for the theme and capture choices (general-settings-model.ts, gtd-settings-model.ts). */
+
     val byName = mapOf(
         "phone-portrait-outline" to PhonePortraitOutline, "contrast-outline" to ContrastOutline, "sunny-outline" to SunnyOutline,
         "moon-outline" to MoonOutline, "color-palette-outline" to ColorPaletteOutline, "document-text-outline" to DocumentTextOutline,

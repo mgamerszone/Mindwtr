@@ -6,22 +6,32 @@ private struct SavedSearchTaskRow: Identifiable {
 }
 
 struct SavedSearchScreen: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         VStack(spacing: 0) {
+            HStack(spacing: 16) {
+            Spacer()
+            if model.savedSearch.flag("found") {
+                Button { Task { await model.openSavedSearchSort() } } label: {
+                    Label(model.label("sort.label"), systemImage: "arrow.up.arrow.down")
+                        .rnFont(14, .semibold).frame(minHeight: 44)
+                }
+                .buttonStyle(.plain).foregroundStyle(palette.text)
+                .disabled(!model.savedSearchActionsEnabled).accessibilityIdentifier("saved-search-sort")
+            }
             if !model.savedSearch.object("delete").isEmpty {
                 Button { Task { await model.openSavedSearchDelete() } } label: {
                     Text(model.savedSearch.object("delete").text("label")).rnFont(14, .semibold)
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
                     .buttonStyle(.plain).foregroundStyle(palette.danger)
-                    .frame(maxWidth: .infinity, alignment: .trailing).padding(.horizontal, 16)
                     .disabled(!model.savedSearchActionsEnabled).accessibilityIdentifier("saved-search-delete")
             }
+            }.padding(.horizontal, 16)
             if !model.savedSearch.text("query").isEmpty {
                 Text(model.savedSearch.text("query"))
                     .rnFont(12).foregroundStyle(palette.secondary)
@@ -42,7 +52,7 @@ struct SavedSearchScreen: View {
                             .disabled(model.busy || model.retryNeeded)
                             .accessibilityIdentifier("saved-search-retry")
                     }
-                    // Keep the published rows mounted while a new read is staged.
+
                     let rows = model.savedSearch.objects("rows")
                     ForEach(rows.map(SavedSearchTaskRow.init)) { entry in
                         let row = entry.row
@@ -89,7 +99,7 @@ struct SavedSearchScreen: View {
             }
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("saved-search-scroll")
-            .refreshable { await model.refresh() }
+            .refreshable { await model.pullToRefresh() }
         }
         .task(id: scenePhase == .active) {
             guard scenePhase == .active else { return }
@@ -126,13 +136,67 @@ struct SavedSearchScreen: View {
     }
 }
 
+struct WidgetListScreen: View {
+    let model: CoreModel
+    let palette: AppPalette
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 8) {
+                if let error = model.widgetListError {
+                    Text(error).rnFont(13).foregroundStyle(palette.danger).textSelection(.enabled)
+                        .accessibilityIdentifier("widget-list-error")
+                    Button(model.label("common.retry")) { Task { await model.retryWidgetList() } }
+                        .rnFont(14, .semibold).frame(minHeight: 44)
+                        .disabled(model.busy || model.retryNeeded)
+                        .accessibilityIdentifier("widget-list-retry")
+                }
+                let rows = model.widgetList.objects("rows")
+                ForEach(rows.map(SavedSearchTaskRow.init)) { entry in
+                    TaskCard(row: entry.row, model: model, palette: palette,
+                             onProject: { project in Task { await model.openProject(project) } },
+                             onToken: { model.focusWidgetListToken($0) })
+                        .disabled(!model.widgetListCurrent || !model.widgetListActionsEnabled)
+                }
+                if rows.count < model.widgetList.number("total") {
+                    Button { Task { await model.loadMoreWidgetList() } } label: {
+                        Text(model.label("common.more")).rnFont(13, .semibold)
+                            .padding(.horizontal, 16).frame(minHeight: 44)
+                            .background(palette.filter, in: Capsule()).contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.widgetListCurrent || !model.widgetListActionsEnabled)
+                    .accessibilityIdentifier("widget-list-more")
+                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                let empty = model.widgetList.object("empty")
+                if model.widgetListCurrent && rows.isEmpty && !empty.isEmpty {
+                    Text(empty.text("message")).rnFont(16).foregroundStyle(palette.secondary)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity).padding(24)
+                        .accessibilityIdentifier("widget-list-empty")
+                }
+                if model.busy || (!model.widgetListCurrent && model.widgetListError == nil) {
+                    ProgressView().frame(maxWidth: .infinity).padding(12)
+                        .accessibilityLabel(model.label("common.loading"))
+                }
+            }
+            .padding(16)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("widget-list-scroll")
+        .refreshable { await model.pullToRefresh() }
+    }
+}
+
 struct SavedSearchWriteDialog: View {
-    @ObservedObject var model: CoreModel
+    @Bindable var model: CoreModel
     let palette: AppPalette
     @FocusState private var nameFocused: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private var labels: CoreObject { model.savedSearchWriteDialog }
     private var saving: Bool { model.savedSearchWriteOperation.text("type") == "save" }
+    private var sorting: Bool { model.savedSearchWriteOperation.text("type") == "sort" }
 
     var body: some View {
         GeometryReader { geometry in
@@ -173,6 +237,23 @@ struct SavedSearchWriteDialog: View {
                 .contentShape(Rectangle()).onTapGesture { nameFocused = true }
                 .disabled(model.busy || model.retryNeeded)
                 .accessibilityLabel(labels.text("placeholder")).accessibilityIdentifier("saved-search-write-name")
+        } else if sorting {
+            let choices = model.savedSearchWriteOptions.objects("choices")
+            ForEach(choices.indices, id: \.self) { index in
+                let choice = choices[index]
+                Button { Task { await model.chooseSavedSearchSort(choice) } } label: {
+                    HStack {
+                        Text(choice.text("label")).rnFont(15, .semibold)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if choice.flag("selected") { Image(systemName: "checkmark").foregroundStyle(palette.tint) }
+                    }
+                    .padding(.horizontal, 8).frame(minHeight: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).disabled(!model.savedSearchWriteCanConfirm)
+                .accessibilityAddTraits(choice.flag("selected") ? .isSelected : [])
+                .accessibilityIdentifier("saved-search-sort-" + (choice["value"] is NSNull ? "global" : choice.text("value")))
+            }
+            if model.busy { ProgressView().frame(maxWidth: .infinity) }
         } else {
             Text(labels.text("message")).rnFont(15).foregroundStyle(palette.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -181,7 +262,7 @@ struct SavedSearchWriteDialog: View {
             Text(error).rnFont(14).foregroundStyle(palette.danger)
                 .fixedSize(horizontal: false, vertical: true).accessibilityIdentifier("saved-search-write-error")
             Button { endInput(); Task { await model.retrySavedSearchWrite() } } label: {
-                Text(model.label("common.retry")).rnFont(14, .semibold).frame(minWidth: 44, minHeight: 44)
+                Text(model.label("common.retry")).rnFont(14, .semibold).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain).foregroundStyle(palette.tint).disabled(model.busy)
             .accessibilityIdentifier("saved-search-write-retry")
@@ -198,6 +279,7 @@ struct SavedSearchWriteDialog: View {
         }
         .buttonStyle(.plain).foregroundStyle(palette.secondary).disabled(model.busy || model.retryNeeded)
         .accessibilityIdentifier("saved-search-write-cancel")
+        if !sorting {
         Button { submit() } label: {
             Text(labels.text(saving ? "saveLabel" : "confirmLabel")).rnFont(14, .semibold)
                 .padding(.horizontal, 20).frame(minHeight: 44)
@@ -207,6 +289,7 @@ struct SavedSearchWriteDialog: View {
         }
         .buttonStyle(.plain).disabled(!model.savedSearchWriteCanConfirm)
         .opacity(model.savedSearchWriteCanConfirm ? 1 : 0.5).accessibilityIdentifier("saved-search-write-confirm")
+        }
     }
 
     private func submit() { endInput(); Task { await model.confirmSavedSearchWrite() } }

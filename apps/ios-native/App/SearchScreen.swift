@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct SearchScreen: View {
-    @ObservedObject var model: CoreModel
+    let model: CoreModel
     let palette: AppPalette
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -178,8 +178,8 @@ struct SearchScreen: View {
                         }
                         .buttonStyle(.plain).disabled(!model.searchActionsEnabled).accessibilityIdentifier("search-hidden-completed")
                     }
-                    // Core follows RN's flat order: projects, then tasks.
-                    // Sibling lazy rows need distinct identities across both result types.
+
+
                     ForEach(projects.map { (id: "project-" + $0.text("id"), row: $0) }, id: \.id) { projectResult($0.row) }
                     ForEach(tasks.map { (id: "task-" + $0.text("id"), row: $0) }, id: \.id) { taskResult($0.row) }
                     if hasSearch && projects.isEmpty && tasks.isEmpty {
@@ -225,7 +225,7 @@ struct SearchScreen: View {
                     inputFocused = false
                     Task { await model.completeSearchTask(row.text("id")) }
                 } label: {
-                    taskGlyph(cancelled: row.flag("cancelled")).foregroundStyle(palette.secondary).frame(width: 44, height: 44)
+                    taskGlyph(cancelled: row.flag("cancelled")).foregroundStyle(palette.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(!model.searchActionsEnabled)
                 .accessibilityLabel(model.label("review.markDone"))
@@ -306,7 +306,7 @@ struct SearchScreen: View {
                         .disabled(!filtersEnabled).accessibilityIdentifier("search-filters-clear")
                 }
                 Button { closeFilters() } label: {
-                    AppIcon(name: "x", size: 18).foregroundStyle(palette.secondary).frame(width: 44, height: 44)
+                    AppIcon(name: "x", size: 18).foregroundStyle(palette.secondary).frame(width: 44, height: 44).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain).disabled(model.busy || model.retryNeeded)
                 .accessibilityLabel(model.label("common.close")).accessibilityIdentifier("search-filters-close")
@@ -354,8 +354,7 @@ struct SearchScreen: View {
         VStack(alignment: .leading, spacing: 12) {
             sectionLabel(label)
             AppChipFlow {
-                ForEach(options.objects(key).indices, id: \.self) { index in
-                    let option = options.objects(key)[index]
+                ForEach(Array(options.objects(key).enumerated()), id: \.offset) { _, option in
                     let value = option.text("value")
                     chipButton(option.text("label"), selected: multiple ? selectedValues(field).contains(value) : model.searchFilters.text(field) == value,
                                identifier: "search-filter-" + field + "-" + value, enabled: filtersEnabled) {
@@ -411,7 +410,7 @@ struct SearchScreen: View {
     }
 }
 
-/// RN's wrapping chip row, with intrinsic widths and accessible multiline labels.
+
 struct AppChipFlow: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         let sizes = arrangement(width: proposal.width ?? 320, subviews: subviews)
@@ -430,14 +429,19 @@ struct AppChipFlow: Layout {
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
-        return subviews.map { view in
+        var rows: [Int] = []
+        var rowHeights: [CGFloat] = []
+        let frames = subviews.map { view in
             let ideal = view.sizeThatFits(.unspecified)
             let size = view.sizeThatFits(ProposedViewSize(width: min(ideal.width, width), height: nil))
-            if x > 0 && x + size.width > width { x = 0; y += rowHeight + 8; rowHeight = 0 }
+            if x > 0 && x + size.width > width { x = 0; y += rowHeight + 8; rowHeights.append(rowHeight); rowHeight = 0 }
             let frame = CGRect(x: x, y: y, width: size.width, height: size.height)
             x += size.width + 8
             rowHeight = max(rowHeight, size.height)
+            rows.append(rowHeights.count)
             return frame
         }
+        rowHeights.append(rowHeight)
+        return zip(frames, rows).map { frame, row in frame.offsetBy(dx: 0, dy: (rowHeights[row] - frame.height) / 2) }
     }
 }

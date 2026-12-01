@@ -57,12 +57,22 @@ describe('native editor resume opening-base check', () => {
         for (const touchedBase of [
             { contexts: 'home' }, { timeEstimate: '' }, { assignedTo: '' }, { timeSpentMinutes: 5 },
         ]) {
-            // The user's eventual raw text may normalize to either the opening or the current value.
+
             expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase })).toMatchObject({
                 ok: false, error: { code: 'STALE_REVISION' },
             });
         }
         expect(env.writes()).toBe(writes);
+    });
+
+    it('checks reminder policy and absent or set advance reminder bases', async () => {
+        const env = await open(task({ reminderPolicy: 'inherit', dueReminderLeadMinutes: 60 }));
+        const touchedBase = { reminderPolicy: 'inherit', dueReminderLeadMinutes: 60, startReminderLeadMinutes: null };
+        expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase })).toMatchObject({ ok: true, value: { kind: 'ready' } });
+        env.external({ dueReminderLeadMinutes: 30 });
+        expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase })).toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
+        expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase: { startReminderLeadMinutes: 13 } }))
+            .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
     });
 
     it('preserves complete schedule and checklist witnesses, including duplicate legacy IDs and order', async () => {
@@ -176,6 +186,28 @@ describe('native editor resume opening-base check', () => {
         expect(await locked.host.checkTaskEditorResume({ id: 'resume', touchedBase: { title: 'Opening' } }))
             .toMatchObject({ ok: false, error: { code: 'INVALID_INPUT' } });
         expect(env.writes()).toBe(writes);
+    });
+
+    it('accepts a draft rebased onto a committed checklist reset and refuses its pre-reset bases', async () => {
+        const completedAt = new Date().toISOString();
+        const checked = [item('first', 'One', true), item('second', 'Two')];
+        const env = await open(task({ status: 'done', completedAt, isFocusedToday: false, checklist: checked }));
+        const doneBase = { title: 'Opening', status: 'done', focusedToday: false, completedAt };
+        expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase: doneBase, checklistBase: checked }))
+            .toMatchObject({ ok: true, value: { kind: 'ready' } });
+        const request = { id: 'resume', requestId: '8f14e45f-ceea-4e7a-9c0e-6d3c7a1b2c3d', checklistBase: checked };
+        const prepared = env.host.prepareTaskChecklistReset(request);
+        expect(prepared).toMatchObject({ ok: true, value: { kind: 'prepared' } });
+        if (!prepared.ok || prepared.value.kind !== 'prepared') return;
+        const result = await env.host.commitPreparedTaskChecklistWrite({ request, prepared: prepared.value.prepared });
+        expect(result).toMatchObject({ ok: true, value: { status: 'next', completedAt: null, isFocusedToday: false,
+            checklistBase: checked.map((entry) => ({ ...entry, isCompleted: false })) } });
+        expect(await env.host.checkTaskEditorResume({ id: 'resume', touchedBase: doneBase, checklistBase: checked }))
+            .toMatchObject({ ok: false, error: { code: 'STALE_REVISION' } });
+        expect(await env.host.checkTaskEditorResume({ id: 'resume',
+            touchedBase: { title: 'Opening', status: 'next', focusedToday: false, completedAt: '' },
+            checklistBase: checked.map((entry) => ({ ...entry, isCompleted: false })) }))
+            .toMatchObject({ ok: true, value: { kind: 'ready' } });
     });
 
     it('returns retryable failure while persistence is queued, without flushing it', async () => {

@@ -1,6 +1,7 @@
 import React from 'react';
 import renderer from 'react-test-renderer';
 import { Text } from 'react-native';
+import { FALLBACK_THEME_COLORS } from '../../hooks/use-theme-colors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { TaskEditViewTab } from './TaskEditViewTab';
@@ -32,6 +33,31 @@ const flattenStyle = (value: any): Record<string, unknown> => (
 describe('TaskEditViewTab', () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('renders a wrapping labelled completion target with busy and persistence Retry states', () => {
+    const complete = vi.fn();
+    const props: React.ComponentProps<typeof TaskEditViewTab> = {
+      t: (key) => ({ 'review.markDone': 'Mark done', 'common.retry': 'Retry' }[key] ?? key), tc: FALLBACK_THEME_COLORS,
+      styles: taskEditStyles, mergedTask: { id: 'task', status: 'next' }, projects: [], sections: [], areas: [],
+      prioritiesEnabled: false, timeEstimatesEnabled: false, formatTimeEstimateLabel: String, formatDate: String, formatDueDate: String,
+      getRecurrenceRuleValue: () => '', getRecurrenceStrategyValue: () => 'strict', applyChecklistUpdate: vi.fn(),
+      visibleAttachments: [], openAttachment: vi.fn(), isImageAttachment: () => false, textDirectionStyle: {}, resolvedDirection: 'rtl', onComplete: complete,
+    };
+    let tree!: renderer.ReactTestRenderer;
+    renderer.act(() => { tree = renderer.create(<TaskEditViewTab {...props} />); });
+    const button = () => tree.root.findByProps({ testID: 'task-preview-mark-done' });
+    expect(button().props.accessibilityLabel).toBe('Mark done');
+    expect(flattenStyle(button().props.style)).toMatchObject({ minHeight: 44, maxWidth: '100%' });
+    renderer.act(() => { button().props.onPress(); }); expect(complete).toHaveBeenCalledOnce();
+    renderer.act(() => { tree.update(<TaskEditViewTab {...props} completionPending />); });
+    expect(button().props.disabled).toBe(true); expect(button().props.accessibilityState.busy).toBe(true);
+    renderer.act(() => { tree.update(<TaskEditViewTab {...props} mergedTask={{ id: 'task', status: 'done' }} readOnly completionRetryPending completionError="SQLite unavailable" />); });
+    expect(button().props.accessibilityLabel).toBe('Retry'); expect(button().props.disabled).toBe(false);
+    expect(tree.root.findByProps({ accessibilityRole: 'alert' }).props.children).toBe('SQLite unavailable');
+    renderer.act(() => { tree.update(<TaskEditViewTab {...props} showStatusField={false} />); });
+    expect(tree.root.findAllByProps({ testID: 'task-preview-mark-done' })).toHaveLength(0);
+    renderer.act(() => tree.unmount());
   });
 
   it('lets preview metadata values wrap across the full row width', () => {
@@ -234,8 +260,8 @@ describe('TaskEditViewTab', () => {
   });
 
   it('shows the projected recurrence date in the read-only preview', () => {
-    // The projected date is computed from "now"; freeze it so the
-    // hardcoded 2026-07-09 expectation stays valid after that date passes.
+
+
     vi.useFakeTimers();
     vi.setSystemTime(new Date(2026, 6, 3, 12, 0, 0));
     let tree!: renderer.ReactTestRenderer;
@@ -403,7 +429,7 @@ describe('TaskEditViewTab', () => {
     }
   });
 
-  // #1055: the read-only preview can grow the checklist it already renders.
+
   it('adds checklist items from the preview without opening the form tab', () => {
     const applyChecklistUpdate = vi.fn();
     const renderPreview = (checklist: any[], onApply = applyChecklistUpdate, readOnly = false) => {
@@ -460,7 +486,7 @@ describe('TaskEditViewTab', () => {
       && typeof node.props.onSubmitEditing === 'function'
     ));
 
-    // A task with no checklist must not grow a new field.
+
     expect(findAddInputs(renderPreview([]))).toHaveLength(0);
 
     const tree = renderPreview([{ id: 'item-1', title: 'Bread', isCompleted: false }]);
@@ -481,7 +507,7 @@ describe('TaskEditViewTab', () => {
     expect(findAddInputs(tree)[0].props.value).toBe('');
     expect(findAddInputs(tree)[0].props.blurOnSubmit).toBe(false);
 
-    // Empty submit is a no-op, not an empty item.
+
     renderer.act(() => {
       findAddInputs(tree)[0].props.onSubmitEditing();
     });
@@ -552,8 +578,7 @@ describe('TaskEditViewTab', () => {
     ]);
   });
 
-  // The Save button lives outside this tab, so typed-but-not-submitted text has
-  // to be readable from the save path without waiting for a blur.
+
   it('mirrors unsubmitted add-item text into the pending draft ref', () => {
     const applyChecklistUpdate = vi.fn();
     const pendingChecklistDraftRef = { current: '' };
@@ -613,8 +638,7 @@ describe('TaskEditViewTab', () => {
     });
     expect(pendingChecklistDraftRef.current).toBe('Milk');
 
-    // Return commits the item, so the ref must not keep a copy that the save
-    // path would then add a second time.
+
     renderer.act(() => {
       addInput().props.onSubmitEditing();
     });
@@ -792,19 +816,24 @@ describe('TaskEditViewTab', () => {
       );
     });
 
-    ['Launch research', 'Assigned To', 'Alex', 'Finished launch', 'Sources', 'Area', 'Work', 'Tags', '#research', 'Description', 'List', 'Attachments', 'Source link']
+    ['Launch research', 'Assigned To', 'Alex', 'Finished launch', 'Sources', 'Area', 'Work', 'Contexts', '@private', 'Tags', '#research', 'Description', 'List', 'Attachments', 'Source link']
       .forEach((text) => expect(tree.root.findAllByProps({ children: text }).length).toBeGreaterThan(0));
     expect(tree.root.find((node) => node.props.markdown === 'Reference body')).toBeTruthy();
     expect(tree.root.findAll((node) => String(node.type) === 'MarkdownInlineText').map((node) => node.props.markdown)).toEqual([
       'Completed **source**',
       '[Pending link](https://example.com)\nwrapped detail',
     ]);
-    expect(tree.root.findAllByType(Text).filter((node) => node.props.children === '•')).toHaveLength(2);
-    expect(tree.root.findAll((node) => node.props.accessibilityRole === 'checkbox')).toHaveLength(0);
-    expect(tree.root.findAll((node) => node.props.accessibilityState?.checked !== undefined)).toHaveLength(0);
-    expect(tree.root.findAll((node) => node.props.accessibilityLabel === 'taskEdit.addItem')).toHaveLength(0);
-    expect(applyChecklistUpdate).not.toHaveBeenCalled();
-    ['Status', 'Priority', 'Energy', 'Start', 'Due', 'Review', 'Estimate', 'Contexts', '@private', 'Location', 'Archive room', 'Recurrence', 'Checklist']
+
+    expect(tree.root.findAllByType(Text).filter((node) => node.props.children === '•')).toHaveLength(0);
+    const boxes = tree.root.findAll((node) => node.props.accessibilityRole === 'checkbox' && typeof node.type !== 'string');
+    expect(boxes.map((node) => node.props.accessibilityState)).toEqual([{ checked: true }, { checked: false }]);
+    expect(tree.root.findAll((node) => node.props.accessibilityLabel === 'taskEdit.addItem' && typeof node.type !== 'string')).toHaveLength(1);
+    renderer.act(() => boxes[1].props.onPress());
+    expect(applyChecklistUpdate).toHaveBeenCalledWith([
+      { id: 'step-1', title: 'Completed **source**', isCompleted: true },
+      { id: 'step-2', title: '[Pending link](https://example.com)\nwrapped detail', isCompleted: true },
+    ]);
+    ['Status', 'Priority', 'Energy', 'Start', 'Due', 'Review', 'Estimate', 'Location', 'Archive room', 'Recurrence', 'Checklist']
       .forEach((text) => expect(tree.root.findAllByProps({ children: text })).toHaveLength(0));
     expect(tree.root.findAllByType(MockTaskStatusBadge)).toHaveLength(0);
   });

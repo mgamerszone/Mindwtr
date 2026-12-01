@@ -3,7 +3,7 @@ import { dismissOnboarding, localDateKey, seedAppData } from './seed';
 
 test('timed deadlines stay separate from work blocks and open the same task', async ({ page }) => {
     const day = localDateKey();
-    // Put the current-time line across the deadline button, as in the CI failure.
+
     await page.clock.setFixedTime(new Date(`${day}T17:18:00`));
     await dismissOnboarding(page);
     await seedAppData(page, {
@@ -73,9 +73,9 @@ test('dense deadline labels stay separate and scroll within their group', async 
     await expect(markers).toHaveCount(10);
     await markers.first().scrollIntoViewIfNeeded();
     const gutter = page.locator('[data-calendar-hour-gutter]');
-    const gutterBox = await gutter.boundingBox();
-    expect(gutterBox).not.toBeNull();
-    expect(gutterBox!.x).toBeGreaterThanOrEqual(0);
-    expect(gutterBox!.x + gutterBox!.width).toBeLessThan(1280);
+    await expect.poll(async () => {
+        const gutterBox = await gutter.boundingBox();
+        return gutterBox !== null && gutterBox.x >= 0 && gutterBox.x + gutterBox.width < 1280;
+    }).toBe(true);
     await page.screenshot({ path: testInfo.outputPath('deadline-stack-week.png') });
 });

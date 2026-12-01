@@ -26,8 +26,8 @@ import { CollapsibleSection } from './CollapsibleSection';
 import { FieldHeading } from './FieldHeading';
 import type { CopilotPart } from './use-task-edit-copilot';
 import { SomedaySectionPicker } from '../someday-section-picker';
-import { ContextualHelp } from '../ContextualHelp';
 import { FocusStarIcon } from '../FocusStarIcon';
+import { ChecklistDragScrollContext, type ChecklistDragScroll } from './use-checklist-handle-drag';
 
 type TaskEditFormTabProps = {
     t: (key: string) => string;
@@ -72,6 +72,7 @@ type TaskEditFormTabProps = {
     onTitleSelectionChange?: (selection: { start: number; end: number }) => void;
     onInputFocusTracked?: (targetInput?: number | string) => void;
     onTitleInputFocusChange?: (focused: boolean) => void;
+    onChecklistDragChange?: (dragging: boolean) => void;
     registerScrollToEnd?: (handler: ((targetInput?: number | string) => void) | null) => void;
     formResetKey?: string;
     suspendKeyboardHandling?: boolean;
@@ -79,7 +80,7 @@ type TaskEditFormTabProps = {
 };
 
 const TASK_FORM_BASE_BOTTOM_PADDING = 32;
-// Fraction of the space above the keyboard to reveal from a focused input's top edge.
+
 const DESCRIPTION_REVEAL_FRACTION = 0.4;
 
 function TaskEditFormTabComponent({
@@ -125,6 +126,7 @@ function TaskEditFormTabComponent({
     onTitleSelectionChange,
     onInputFocusTracked,
     onTitleInputFocusChange,
+    onChecklistDragChange,
     registerScrollToEnd,
     formResetKey,
     suspendKeyboardHandling = false,
@@ -133,10 +135,33 @@ function TaskEditFormTabComponent({
     const [titleFocused, setTitleFocused] = React.useState(false);
     const formScrollRef = React.useRef<ScrollView | null>(null);
     const formScrollOffsetRef = React.useRef(0);
+    const [checklistDragging, setChecklistDragging] = React.useState(false);
+    const formViewportRef = React.useRef({ top: 0, bottom: 0 });
+    const formContentHeightRef = React.useRef(0);
+    const measureDragViewport = React.useCallback(() => {
+        const handle = findNodeHandle(formScrollRef.current);
+        if (handle == null) return;
+        UIManager.measureInWindow(handle, (_x, y, _width, height) => {
+            formViewportRef.current = { top: y, bottom: y + height };
+        });
+    }, []);
+    const checklistDragScroll = React.useMemo<ChecklistDragScroll>(() => ({
+        begin: () => { measureDragViewport(); setChecklistDragging(true); onChecklistDragChange?.(true); },
+        end: () => { setChecklistDragging(false); onChecklistDragChange?.(false); },
+        offset: () => formScrollOffsetRef.current,
+        viewport: () => formViewportRef.current,
+        scrollBy: (delta) => {
+            const viewport = formViewportRef.current;
+            const maximum = Math.max(0, formContentHeightRef.current - (viewport.bottom - viewport.top));
+            const y = Math.max(0, Math.min(maximum, formScrollOffsetRef.current + delta));
+            formScrollOffsetRef.current = y;
+            formScrollRef.current?.scrollTo({ y, animated: false });
+        },
+    }), [measureDragViewport, onChecklistDragChange]);
     const keyboardTopRef = React.useRef(Dimensions.get('window').height);
     const keyboardVisibleRef = React.useRef(false);
-    // Android focuses before `keyboardDidShow`, so a focus scroll requested with no
-    // keyboard metrics yet is stashed here and replayed once the keyboard opens (#921).
+
+
     const pendingScrollHandleRef = React.useRef<number | null>(null);
     const [keyboardBottomInset, setKeyboardBottomInset] = React.useState(0);
     const androidScrollViewFocusProps: Partial<ScrollViewProps> & { scrollsChildToFocus?: boolean } = (
@@ -185,21 +210,16 @@ function TaskEditFormTabComponent({
                 const bottomClearance = visibleHeight * 0.18;
                 const effectiveVisibleBottom = visibleBottom - bottomClearance;
                 const targetTop = targetY;
-                // Reveal at most this much of the target measured from its TOP. A tall input
-                // (the description block) would otherwise scroll its whole height into view and
-                // push its own top edge + caret line off the top; capping keeps the input's top
-                // and first lines visible. No-op for short targets (label/checklist/title), where
-                // targetH is already below the cap, so their behaviour is unchanged (#921).
+
+
                 const maxReveal = visibleHeight * DESCRIPTION_REVEAL_FRACTION;
                 const targetBottom = targetY + Math.min(targetH, maxReveal);
 
                 if (targetBottom > effectiveVisibleBottom) {
                     const delta = targetBottom - effectiveVisibleBottom;
                     const nextOffset = Math.max(0, formScrollOffsetRef.current + delta);
-                    // Android scrolls without animation: the settle retries below re-fire this,
-                    // and animated scrolls cancel each other mid-flight (leaving the input short
-                    // of clearing the keyboard) while an instant scroll keeps the tracked offset
-                    // in sync via onScroll so the retries converge (#921).
+
+
                     formScrollRef.current?.scrollTo({ y: nextOffset, animated: Platform.OS !== 'android' });
                     return;
                 }
@@ -215,7 +235,7 @@ function TaskEditFormTabComponent({
 
     const scheduleScrollHandleIntoView = React.useCallback((targetHandle: number) => {
         if (Platform.OS === 'android' && !keyboardVisibleRef.current) {
-            // Keyboard not up yet; replay this once `keyboardDidShow` gives us real metrics (#921).
+
             pendingScrollHandleRef.current = targetHandle;
             return;
         }
@@ -230,10 +250,8 @@ function TaskEditFormTabComponent({
         } else {
             setTimeout(scrollIntoView, 0);
         }
-        // Re-measure after the keyboard/height animation settles. A single immediate scroll
-        // under-applies while the KeyboardAvoidingView is still shrinking, leaving the input
-        // behind the keyboard; these retries converge (Android only ever scrolls downward, so
-        // they can't jump the view upward). Runs for both platforms (#921).
+
+
         setTimeout(scrollIntoView, 180);
         setTimeout(scrollIntoView, 360);
     }, [scrollHandleIntoView]);
@@ -344,14 +362,18 @@ function TaskEditFormTabComponent({
                     ]}
                     keyboardDismissMode={Platform.OS === 'ios' ? 'interactive' : 'none'}
                     keyboardShouldPersistTaps="handled"
-                    scrollEnabled={!suspendKeyboardHandling}
+                    scrollEnabled={!suspendKeyboardHandling && !checklistDragging}
+                    onLayout={measureDragViewport}
+                    onContentSizeChange={(_width, height) => { formContentHeightRef.current = height; }}
                     {...androidScrollViewFocusProps}
                     onScroll={(event) => {
                         formScrollOffsetRef.current = event.nativeEvent.contentOffset.y;
                     }}
                     scrollEventThrottle={16}
+                    removeClippedSubviews={false}
                     nestedScrollEnabled
                 >
+                    <ChecklistDragScrollContext.Provider value={checklistDragScroll}>
                         <View style={styles.formGroup}>
                             <View style={styles.labelRow}>
                                 <FieldHeading
@@ -522,8 +544,8 @@ function TaskEditFormTabComponent({
                             title={t('taskEdit.scheduling')}
                             badge={schedulingFilledCount}
                             defaultExpanded={sectionOpenDefaults.scheduling || schedulingFilledCount > 0}
+                            help={{ topic: 'scheduling', t }}
                         >
-                            <ContextualHelp topic="scheduling" t={t} tc={tc} />
                             {schedulingFields.map((fieldId) => (
                                 <React.Fragment key={fieldId}>{renderField(fieldId)}</React.Fragment>
                             ))}
@@ -549,8 +571,8 @@ function TaskEditFormTabComponent({
                             title={t('taskEdit.details')}
                             badge={detailsFilledCount}
                             defaultExpanded={sectionOpenDefaults.details || detailsFilledCount > 0}
+                            help={{ topic: 'details', t }}
                         >
-                            <ContextualHelp topic="details" t={t} tc={tc} autoReveal={false} />
                             {detailsFields.map((fieldId) => (
                                 <React.Fragment key={fieldId}>{renderField(fieldId)}</React.Fragment>
                             ))}
@@ -565,7 +587,7 @@ function TaskEditFormTabComponent({
                                 value={(() => {
                                     if (showDatePicker === 'start') return getSafePickerDateValue(draft?.startTime);
                                     if (showDatePicker === 'start-time') return pendingStartDate ?? getSafePickerDateValue(draft?.startTime);
-                                    if (showDatePicker === 'review') return getSafePickerDateValue(draft?.reviewAt);
+                                    if (showDatePicker === 'review' || showDatePicker === 'review-time') return getSafePickerDateValue(draft?.reviewAt);
                                     if (showDatePicker === 'recurrence-end') {
                                         return getSafePickerDateValue(parseRRuleString(draft?.recurrenceRRule ?? '').until);
                                     }
@@ -573,7 +595,7 @@ function TaskEditFormTabComponent({
                                     return getSafePickerDateValue(draft?.dueDate);
                                 })()}
                                 mode={
-                                    showDatePicker === 'start-time' || showDatePicker === 'due-time'
+                                    showDatePicker === 'start-time' || showDatePicker === 'due-time' || showDatePicker === 'review-time'
                                         ? 'time'
                                         : 'date'
                                 }
@@ -582,6 +604,7 @@ function TaskEditFormTabComponent({
                             />
                         </View>
                     )}
+                    </ChecklistDragScrollContext.Provider>
                 </ScrollView>
             </KeyboardAvoidingView>
         </View>

@@ -9,10 +9,18 @@ import { SettingRow } from './SettingRow';
 type Labels = {
     notificationsDesc: string;
     notificationsEnable: string;
+    taskReminderDefault: string;
+    taskReminderDefaultDesc: string;
+    taskReminderDefaultSend: string;
+    taskReminderDefaultSkip: string;
     startDateNotifications: string;
     startDateNotificationsDesc: string;
     dueDateNotifications: string;
     dueDateNotificationsDesc: string;
+    dateOnlyStartReminders: string;
+    dateOnlyDueReminders: string;
+    dateOnlyRemindersDesc: string;
+    dateOnlyReminderOff: string;
     reviewAtNotifications: string;
     reviewAtNotificationsDesc: string;
     weeklyReview: string;
@@ -30,9 +38,12 @@ type WeekdayOption = { value: number; label: string };
 export type SettingsNotificationsPageProps = {
     t: Labels;
     notificationsEnabled: boolean;
+    taskReminderDefault?: 'send' | 'skip';
     startDateNotificationsEnabled: boolean;
     dueDateNotificationsEnabled: boolean;
     reviewAtNotificationsEnabled: boolean;
+    dateOnlyStartReminderTime?: string;
+    dateOnlyDueReminderTime?: string;
     weeklyReviewEnabled: boolean;
     weeklyReviewDay: number;
     weeklyReviewTime: string;
@@ -48,9 +59,12 @@ export type SettingsNotificationsPageProps = {
 export function SettingsNotificationsPage({
     t,
     notificationsEnabled,
+    taskReminderDefault = 'send',
     startDateNotificationsEnabled,
     dueDateNotificationsEnabled,
     reviewAtNotificationsEnabled,
+    dateOnlyStartReminderTime = '',
+    dateOnlyDueReminderTime = '',
     weeklyReviewEnabled,
     weeklyReviewDay,
     weeklyReviewTime,
@@ -87,6 +101,18 @@ export function SettingsNotificationsPage({
                 />
             </SettingRow>
 
+            <SettingRow settingsKey="taskReminderDefault" title={t.taskReminderDefault} description={t.taskReminderDefaultDesc}>
+                <select
+                    aria-label={t.taskReminderDefault}
+                    value={taskReminderDefault}
+                    onChange={(event) => handleUpdate({ taskReminderDefault: event.target.value as 'send' | 'skip' })}
+                    className="bg-muted px-2 py-1 rounded text-sm border border-border"
+                >
+                    <option value="send">{t.taskReminderDefaultSend}</option>
+                    <option value="skip">{t.taskReminderDefaultSkip}</option>
+                </select>
+            </SettingRow>
+
             <SettingRow
                 settingsKey="startDateNotifications"
                 title={t.startDateNotifications}
@@ -113,6 +139,31 @@ export function SettingsNotificationsPage({
                 />
             </SettingRow>
 
+            {([
+                ['dateOnlyStartReminderTime', t.dateOnlyStartReminders, dateOnlyStartReminderTime, startDateNotificationsEnabled],
+                ['dateOnlyDueReminderTime', t.dateOnlyDueReminders, dateOnlyDueReminderTime, dueDateNotificationsEnabled],
+            ] as const).map(([field, label, value, enabled]) => (
+                <SettingRow key={field} settingsKey={field} title={label} description={t.dateOnlyRemindersDesc}>
+                    <TimeInput
+                        aria-label={label}
+                        value={value}
+                        placeholder={t.dateOnlyReminderOff}
+                        disabled={!notificationsEnabled || !enabled}
+                        onChange={(time) => handleUpdate({ [field]: time })}
+                        className="bg-muted px-2 py-1 rounded text-sm border border-border disabled:opacity-50 disabled:cursor-not-allowed"
+                    />
+                    <button
+                        type="button"
+                        onClick={() => handleUpdate({ [field]: '' })}
+                        aria-label={`${label}: ${t.dateOnlyReminderOff}`}
+                        disabled={!notificationsEnabled || !enabled || !value}
+                        className="text-sm text-muted-foreground disabled:opacity-50"
+                    >
+                        {t.dateOnlyReminderOff}
+                    </button>
+                </SettingRow>
+            ))}
+
             <SettingRow
                 settingsKey="reviewAtNotifications"
                 title={t.reviewAtNotifications}
@@ -134,10 +185,10 @@ export function SettingsNotificationsPage({
                     <p className="text-xs text-muted-foreground mt-1">{t.weeklyReviewDesc}</p>
                 </div>
 
-                {/* The group above carries the `weeklyReview` search key. */}
-                {/* Not gated on notificationsEnabled: the weekly review nudge fires
-                    independent of the task-reminder master switch, so its own toggle must
-                    stay operable even when that switch is off (matches mobile). */}
+                {                                                            }
+                {
+
+                                                                                   }
                 <SettingRow settingsKey={null} title={t.weeklyReview}>
                     <Switch
                         checked={weeklyReviewEnabled}

@@ -1,23 +1,27 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FlatList, RefreshControl, Text, View } from 'react-native';
 import { Stack, useLocalSearchParams } from 'expo-router';
-import { shallow, useTaskStore, type Task, type TaskStatus } from '@mindwtr/core';
+import { normalizeSavedFilters, shallow, useTaskStore, type Task, type TaskStatus } from '@mindwtr/core';
 import { SwipeableTaskItem, type TaskRowActions } from '@/components/swipeable-task-item';
 import { TaskEditModal } from '@/components/task-edit-modal';
 import { TASK_LIST_WINDOWING_PROPS } from '@/components/task-list-windowing';
 import { useLanguage } from '@/contexts/language-context';
 import { useTheme } from '@/contexts/theme-context';
 import { useThemeColors } from '@/hooks/use-theme-colors';
-import { resolveWidgetListDestination } from '@/lib/widget-list-destination';
+import { useLocalDayKey } from '@/hooks/use-local-day-key';
+import { normalizeWidgetListDestinationId, resolveWidgetListDestination } from '@/lib/widget-list-destination';
+import { ContextsView } from '@/components/views/contexts-view';
+import FocusScreen from '../(tabs)/focus';
 import { logInfo } from '@/lib/app-log';
 import { openContextsScreen, openProjectScreen } from '@/lib/task-meta-navigation';
+import { WidgetLaunchDestination } from '@/hooks/use-widget-launch';
 
-/** An exact widget list destination, not an additional main navigation item. */
+
 export default function WidgetListScreen() {
   const { id, source } = useLocalSearchParams<{ id?: string | string[]; source?: string }>();
   const data = useTaskStore((state) => ({
-    // Match widget publication's canonical pools: parent tombstones must remain
-    // present so the shared visibility predicate can exclude their children.
+
+
     tasks: state._allTasks?.length ? state._allTasks : state.tasks,
     projects: state._allProjects?.length ? state._allProjects : state.projects,
     sections: state._allSections?.length ? state._allSections : state.sections,
@@ -27,9 +31,17 @@ export default function WidgetListScreen() {
   const { language, t } = useLanguage();
   const { isDark } = useTheme();
   const tc = useThemeColors();
-  const list = useMemo(() => resolveWidgetListDestination(data, language, id), [data, id, language]);
+  const dayKey = useLocalDayKey(id === 'upcoming');
+
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const list = useMemo(() => resolveWidgetListDestination(data, language, id), [data, id, language, dayKey]);
   const title = list?.title ?? t('search.noResults');
   const available = Boolean(list);
+  const destinationId = normalizeWidgetListDestinationId(id);
+  const savedFilter = useMemo(() => destinationId?.startsWith('filter:')
+    ? normalizeSavedFilters(data.settings.savedFilters).find((filter) =>
+      filter.id === destinationId.slice('filter:'.length) && !filter.deletedAt)
+    : undefined, [data.settings.savedFilters, destinationId]);
   useEffect(() => {
     if (source !== 'shortcut') return;
     void logInfo('Saved list shortcut destination resolved', {
@@ -37,7 +49,6 @@ export default function WidgetListScreen() {
       extra: { releaseCheck: 'v1.3.3/saved-list-shortcut', available },
     });
   }, [source, id, available]);
-  const listKind = id === 'next' ? 'next' : typeof id === 'string' && id.startsWith('project:') ? 'project' : 'filter';
   const { updateTask, deleteTask, fetchData } = useTaskStore((state) => ({
     updateTask: state.updateTask,
     deleteTask: state.deleteTask,
@@ -69,9 +80,12 @@ export default function WidgetListScreen() {
   }, [fetchData]);
   return (
     <View style={{ flex: 1, backgroundColor: tc.bg }}>
+      <WidgetLaunchDestination path={`/widget-list/${typeof id === 'string' ? id : ''}`} />
       <Stack.Screen options={{ title }} />
-      {/* This pool is already filtered and ordered by the widget's shared core
-          projection. Do not apply unrelated in-app area/filter selections again. */}
+      {savedFilter?.view === 'contexts' ? <ContextsView key={savedFilter.id} initialSavedFilterId={savedFilter.id} />
+        : savedFilter?.view === 'focus' ? <FocusScreen key={savedFilter.id} initialSavedFilterId={savedFilter.id} /> : <>
+      {
+                                                                                    }
       <FlatList
         data={list?.tasks ?? []}
         renderItem={renderTask}
@@ -95,6 +109,7 @@ export default function WidgetListScreen() {
         onContextNavigate={openContextsScreen}
         onTagNavigate={openContextsScreen}
       />
+      </>}
     </View>
   );
 }

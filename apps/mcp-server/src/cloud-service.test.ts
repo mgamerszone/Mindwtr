@@ -5,6 +5,15 @@ import { createCloudService } from './cloud-service.js';
 
 const iso = '2026-01-01T00:00:00.000Z';
 
+test('conditional completion is refused before contacting the Cloud backend', async () => {
+  let requests = 0;
+  const service = createCloudService({ url: 'https://mindwtr.example.com', token: 'fixture-token',
+    fetcher: async () => { requests++; throw new Error('Unexpected request'); },
+  });
+  await expect(service.completeTask('task', { expectedVersion: `sha256-${'a'.repeat(64)}` })).rejects.toThrow('requires the desktop Local API backend');
+  expect(requests).toBe(0);
+});
+
 const cloudData: AppData = {
   tasks: [
     {
@@ -28,10 +37,8 @@ const cloudData: AppData = {
       createdAt: '2026-01-02T00:00:00.000Z',
       updatedAt: '2026-01-02T00:00:00.000Z',
     },
-    // BUG-13: cloud search now runs core's filterTasksBySearch, the same operator language the
-    // local adapter and every app surface use - a free-text term matches assignedTo (among
-    // other fields) even though the title/description don't contain it, unlike the literal
-    // title/description-only substring check this used to run.
+
+
     {
       id: 'task-token-only',
       title: 'Call finance',
@@ -151,8 +158,8 @@ describe('cloud-backed MCP service', () => {
       url: 'https://mindwtr.example.com/v1/data',
       authorization: 'Bearer cloud-token',
     });
-    // 'task-token-only' matches via assignedTo ('Quote Owner'); sorted title asc,
-    // 'Call finance' < 'Call supplier'.
+
+
     expect(tasks.map((item) => item.id)).toEqual(['task-token-only', 'task-next']);
     expect(task.title).toBe('Call supplier');
     expect(projects.map((item) => item.id)).toEqual(['project-1']);

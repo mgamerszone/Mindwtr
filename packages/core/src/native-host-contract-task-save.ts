@@ -3,8 +3,9 @@ import type { PreparedTaskEdit } from './store-types';
 import type { Area, Attachment, Project, Section, Task } from './types';
 import { getPersistenceStatus, getStorageAdapter, useTaskStore } from './store';
 import { applyTaskUpdates, createProjectOrderReserver, ensureDeviceId, findTaskProjectReactivationTarget,
-    getNextProjectOrder, nextRevision, normalizeTaskUpdate } from './store-helpers';
-import { applyPreparedTaskEditChanges, buildPreparedTaskEditChanges, prepareTaskUpdatesForStore, taskEditValuesEqual } from './store-tasks';
+    getNextProjectOrder, getReferenceTaskFieldClears, nextRevision, normalizeTaskUpdate } from './store-helpers';
+import { applyPreparedTaskEditChanges, buildPreparedTaskEditChanges, prepareTaskUpdatesForStore } from './store-tasks';
+import { taskEditValuesEqual } from './json-value-equality';
 import { createTaskDraft, resolveTaskDraftTitle, taskDraftToUpdatePatch, type TaskDraft, type TaskDraftField } from './task-draft';
 import { applyTaskDraftPatch, buildTaskEditUpdatePatch } from './task-editor-model';
 import { isStatusListTaskReadOnly } from './menu-views-model';
@@ -36,19 +37,21 @@ export type NativeTaskRecurrenceBase = {
 type SaveField = 'title' | 'description' | 'location' | 'assignedTo' | 'priority' | 'energyLevel' | 'timeEstimate' | 'contexts' | 'tags' | 'status'
     | 'focusedToday' | 'completedAt' | 'timeSpentMinutes'
     | 'projectId' | 'areaId' | 'sectionId' | 'startTime' | 'dueDate' | 'reviewAt' | 'relativeStartOffset'
-    | 'recurrence' | 'recurrenceStrategy' | 'recurrenceRRule' | 'showFutureRecurrence';
+    | 'recurrence' | 'preserveChecklistOnRepeat' | 'recurrenceStrategy' | 'recurrenceRRule' | 'showFutureRecurrence'
+    | 'reminderPolicy' | 'dueReminderLeadMinutes' | 'startReminderLeadMinutes';
+type NullableSaveField = 'relativeStartOffset' | 'timeSpentMinutes' | 'dueReminderLeadMinutes' | 'startReminderLeadMinutes';
 type SaveFields = Partial<{ [K in SaveField]: Exclude<TaskDraft[K], undefined>
-    | (K extends 'relativeStartOffset' | 'timeSpentMinutes' ? null : never) }>;
+    | (K extends NullableSaveField ? null : never) }>;
 export type NativeTaskDraftSaveRequest = {
     id: string;
     base: SaveFields;
     patch: SaveFields;
     scheduleBase: NativeTaskScheduleBase;
-    /** Required exactly when the complete recurrence draft tuple is supplied. */
+
     recurrenceBase?: NativeTaskRecurrenceBase;
     attachments?: { base: Attachment[]; value: Attachment[] };
 };
-/** Private journal payload. The host persists this exact result before commit. */
+
 export type NativePreparedTaskDraftSave = PreparedTaskEdit & { version: 1; request: NativeTaskDraftSaveRequest };
 type ProjectEligibilityWitness = { id: string; status: Project['status']; deletedAt: string | null;
     purgedAt: string | null; rev: number | null; revBy: string | null; updatedAt: string };
@@ -68,7 +71,7 @@ export type NativePreparedTaskDraftSaveV2 = {
     effect: { task: { before: Task; after: Task } };
 };
 export type NativePreparedTaskDraftSaveAny = NativePreparedTaskDraftSave | NativePreparedTaskDraftSaveV2;
-/** Private selected-file authority only; legacy prepared V2 remains change-only. */
+
 export type NativeOwnedTaskDraftNoopDecision = {
     kind: 'noop'; preparedAt: string; deviceIdBefore: string | null;
     scope: NativePreparedTaskDraftSaveV2['scope'];
@@ -78,10 +81,14 @@ export type NativeReviewTaskWriteInput = Extract<NativeReviewAction, { type: 'ma
 
 const FIELDS: readonly SaveField[] = ['title', 'description', 'location', 'assignedTo', 'priority', 'energyLevel', 'timeEstimate', 'contexts', 'tags', 'status', 'focusedToday', 'completedAt', 'timeSpentMinutes',
     'projectId', 'areaId', 'sectionId', 'startTime', 'dueDate', 'reviewAt', 'relativeStartOffset',
-    'recurrence', 'recurrenceStrategy', 'recurrenceRRule', 'showFutureRecurrence'];
-const STORED_FIELDS = FIELDS.filter((field) => field !== 'recurrenceStrategy' && field !== 'recurrenceRRule' && field !== 'focusedToday');
+    'recurrence', 'preserveChecklistOnRepeat', 'recurrenceStrategy', 'recurrenceRRule', 'showFutureRecurrence',
+    'reminderPolicy', 'dueReminderLeadMinutes', 'startReminderLeadMinutes'];
+export const NATIVE_NULLABLE_DRAFT_FIELDS: readonly string[] = ['relativeStartOffset', 'timeSpentMinutes', 'dueReminderLeadMinutes', 'startReminderLeadMinutes'];
+const REMINDER_FIELDS: readonly string[] = ['reminderPolicy', 'dueReminderLeadMinutes', 'startReminderLeadMinutes'];
+const REMINDER_LEAD_FIELDS: readonly string[] = ['dueReminderLeadMinutes', 'startReminderLeadMinutes'];
+const STORED_FIELDS = FIELDS.filter((field) => field !== 'preserveChecklistOnRepeat' && field !== 'recurrenceStrategy' && field !== 'recurrenceRRule' && field !== 'focusedToday');
 export const SCHEDULE = ['startTime', 'dueDate', 'relativeStartOffset', 'reviewAt'] as const;
-export const RECURRENCE = ['recurrence', 'recurrenceStrategy', 'recurrenceRRule', 'showFutureRecurrence'] as const;
+export const RECURRENCE = ['recurrence', 'preserveChecklistOnRepeat', 'recurrenceStrategy', 'recurrenceRRule', 'showFutureRecurrence'] as const;
 export const ASSOCIATIONS = ['projectId', 'areaId', 'sectionId'] as const;
 export const LIFECYCLE = ['status', 'focusedToday', 'completedAt'] as const;
 const REFERENCE_FIELDS = new Set<SaveField>(['title', 'description', 'location', 'assignedTo', 'contexts', 'tags', 'energyLevel',
@@ -89,8 +96,10 @@ const REFERENCE_FIELDS = new Set<SaveField>(['title', 'description', 'location',
 const referenceEditable = (request: NativeTaskDraftSaveRequest): boolean => Object.keys(request.patch)
     .every((field) => REFERENCE_FIELDS.has(field as SaveField)
         || (field === 'priority' || field === 'timeEstimate') && request.patch[field] === '');
+const REFERENCE_CLEARED_FIELDS: readonly string[] = Object.keys(getReferenceTaskFieldClears());
+const referenceClearedFields = (before: Task): readonly string[] => before.status === 'reference' ? REFERENCE_CLEARED_FIELDS : [];
 const recurrenceRuleEdited = (request: NativeTaskDraftSaveRequest): boolean =>
-    (['recurrence', 'recurrenceStrategy', 'recurrenceRRule'] as const)
+    (['recurrence', 'preserveChecklistOnRepeat', 'recurrenceStrategy', 'recurrenceRRule'] as const)
         .some((field) => own(request.patch, field) && !taskEditValuesEqual(request.patch[field], request.base[field]));
 const recurrenceFlagEdited = (request: NativeTaskDraftSaveRequest): boolean =>
     own(request.patch, 'showFutureRecurrence')
@@ -103,8 +112,7 @@ const record = (value: unknown): value is Record<string, unknown> => Boolean(val
 const keys = (value: Record<string, unknown>, expected: readonly string[]) => Object.keys(value).length === expected.length && expected.every((field) => own(value, field));
 const fail = (code: 'INVALID_INPUT' | 'STALE_REVISION' | 'TASK_NOT_FOUND' | 'SAVE_FAILED', message: string): NativeHostResult<never> => ({ ok: false, error: { code, message } });
 
-// Strict JSON, including explicit null clears. Do not silently lose undefined,
-// non-finite numbers, prototypes, or cyclic/oversized journal content.
+
 const detach = (value: unknown, limit: number): unknown => {
     const check = (item: unknown, depth: number): boolean => {
         if (depth > 30) return false;
@@ -120,7 +128,7 @@ const detach = (value: unknown, limit: number): unknown => {
     return text.length <= limit ? JSON.parse(text) : null;
 };
 
-/** Raw saved representation, detached from the task. Retain the opening model's baseline. */
+
 export const getNativeTaskScheduleBase = (task: Task): NativeTaskScheduleBase => JSON.parse(JSON.stringify({
     startTime: task.startTime ?? null, dueDate: task.dueDate ?? null,
     relativeStartOffset: task.relativeStartOffset ?? null, reviewAt: task.reviewAt ?? null,
@@ -146,8 +154,8 @@ export const readNativeTaskDraftSaveRequest = (input: unknown, validateField: (f
         || (!allowChecklist && !allowPlain && !(editsRecurrence || fields.some((field) => (SCHEDULE as readonly string[]).includes(field))))
         || !keys(value.base, fields) || fields.some((field) => !(FIELDS as readonly string[]).includes(field)
             || (!allowChecklist && ['status', 'focusedToday', 'completedAt'].includes(field))
-            || (field === 'timeSpentMinutes' && !allowChecklist && !allowPlain))) return null;
-    if (editsRecurrence && (!RECURRENCE.every((field) => own(value.patch as object, field))
+            || ((field === 'timeSpentMinutes' || REMINDER_FIELDS.includes(field)) && !allowChecklist && !allowPlain))) return null;
+    if (editsRecurrence && (!RECURRENCE.every((field) => field === 'preserveChecklistOnRepeat' || own(value.patch as object, field))
         || !record(value.recurrenceBase) || !keys(value.recurrenceBase, ['recurrence', 'showFutureRecurrence'])
         || !(value.recurrenceBase.recurrence === null || typeof value.recurrenceBase.recurrence === 'string' || record(value.recurrenceBase.recurrence))
         || !(value.recurrenceBase.showFutureRecurrence === null || typeof value.recurrenceBase.showFutureRecurrence === 'boolean'))) return null;
@@ -164,9 +172,9 @@ export const readNativeTaskDraftSaveRequest = (input: unknown, validateField: (f
             ? !validateField(field, base)
             : field === 'focusedToday' ? typeof base !== 'boolean'
             : field === 'completedAt' ? !validateField(field, base)
-            : field === 'timeSpentMinutes' ? !(base === null || validateField(field, base))
+            : field === 'timeSpentMinutes' || REMINDER_LEAD_FIELDS.includes(field) ? !(base === null || validateField(field, base))
             : field === 'relativeStartOffset' ? !(base === null || record(base)) : typeof base !== 'string') return null;
-        if (!validateField(field, next === null && ['relativeStartOffset', 'timeSpentMinutes'].includes(field) ? undefined : next)) return null;
+        if (!validateField(field, next === null && NATIVE_NULLABLE_DRAFT_FIELDS.includes(field) ? undefined : next)) return null;
     }
     return { ...value, ...(attachments ? { attachments } : {}) } as unknown as NativeTaskDraftSaveRequest;
 };
@@ -177,9 +185,8 @@ export const serializeNativeTaskDraftDirect = (before: Task, request: NativeTask
 export const validNativeTaskDraftBases = (before: Task, request: NativeTaskDraftSaveRequest,
     savedRaw = false): boolean => {
     if (!taskEditValuesEqual(getNativeTaskScheduleBase(before), request.scheduleBase)) return false;
-    // Native opens the editor from the load projection. The v2 authority is
-    // raw saved SQLite, so compare the frozen visible recurrence baseline to
-    // that same projection while retaining the raw row for the write receipt.
+
+
     const displayed = savedRaw ? { ...before, timeSpentMinutes: normalizeTimeSpentMinutes(before.timeSpentMinutes) } : before;
     const projected = savedRaw ? { ...displayed, recurrence: normalizeRecurrenceForLoad(before.recurrence) } : before;
     const openingTask = savedRaw && request.recurrenceBase
@@ -195,9 +202,13 @@ export const validNativeTaskDraftBases = (before: Task, request: NativeTaskDraft
 };
 
 
-/** Bind direct dates and frozen linked-start shape without reparsing in a new zone. */
+export type NativeTaskDraftWriter = 'store' | 'rawOwnedFields';
 export const validNativeTaskDraftScheduleEffect = (before: Task, request: NativeTaskDraftSaveRequest, after: Task,
-    validateField: (field: TaskDraftField, value: unknown) => boolean): boolean => {
+    validateField: (field: TaskDraftField, value: unknown) => boolean, writer: NativeTaskDraftWriter): boolean => {
+    if (writer === 'store' && (own(request.patch, 'status') ? request.patch.status : before.status) === 'reference') {
+        const referenceClears = getReferenceTaskFieldClears();
+        return SCHEDULE.every((field) => taskEditValuesEqual(after[field], referenceClears[field]));
+    }
     for (const field of ['dueDate', 'reviewAt'] as const) {
         const expected = own(request.patch, field) ? request.patch[field] || undefined : before[field];
         if (!taskEditValuesEqual(after[field], expected)) return false;
@@ -211,13 +222,13 @@ export const validNativeTaskDraftScheduleEffect = (before: Task, request: Native
     } else {
         if (mustClearOffset && after.relativeStartOffset != null) return false;
         if (after.relativeStartOffset != null && !taskEditValuesEqual(after.relativeStartOffset, offset)) return false;
-        // A due-only edit retains a usable existing link. Only an explicit
-        // start edit can break it without one of the deterministic clears.
+
+
         const retainsOffset = own(request.patch, 'relativeStartOffset') || !own(request.patch, 'startTime');
         if (!mustClearOffset && retainsOffset && offset && !taskEditValuesEqual(after.relativeStartOffset, offset)) return false;
         if (after.relativeStartOffset) {
-            // Frozen derived output: validate shape/representation, not a
-            // second calculation in the recovery process's timezone.
+
+
             if (!after.startTime || !validateField('startTime', after.startTime)
                 || hasTimeComponent(after.startTime) !== hasTimeComponent(after.dueDate)
                 || (/Z$|[+-]\d{2}:?\d{2}$/.test(after.startTime) !== /Z$|[+-]\d{2}:?\d{2}$/.test(after.dueDate!))) return false;
@@ -297,7 +308,7 @@ const draftSaveScope = (before: Task, request: NativeTaskDraftSaveRequest,
     };
 };
 
-/** Project/Area/Section stubs contain exactly the policy inputs frozen in scope. */
+
 const scopeRows = (scope: NativePreparedTaskDraftSaveV2['scope']) => ({
     projects: [...new Map([scope.sourceProject, scope.targetProject].filter((value): value is ProjectEligibilityWitness => !!value)
         .map((value) => [value.id, { ...value, deletedAt: value.deletedAt ?? undefined,
@@ -326,9 +337,8 @@ const draftSaveEffect = (before: Task, request: NativeTaskDraftSaveRequest,
     for (const field of SCHEDULE) {
         if (own(request.patch, field)) Object.assign(updates, { [field]: draft[field] || undefined });
     }
-    // The editor helper also tidies legacy checklist rows and inconsistent
-    // containers. This writer owns only the requested fields and their shared
-    // schedule/recurrence effects, not that unrelated cleanup.
+
+
     const requested = new Set<string>(Object.keys(request.patch));
     if (request.attachments) requested.add('attachments');
     if (SCHEDULE.some((field) => own(request.patch, field))) SCHEDULE.forEach((field) => requested.add(field));
@@ -355,8 +365,8 @@ const draftSaveEffect = (before: Task, request: NativeTaskDraftSaveRequest,
     if (dependent) ['status', 'startTime', 'dueDate', 'relativeStartOffset', 'reviewAt',
         'isFocusedToday', 'focusOrder', 'pushCount', 'boardOrder'].forEach((field) => owned.add(field));
     if (moves) ['projectId', 'sectionId', 'areaId', 'order', 'orderNum'].forEach((field) => owned.add(field));
-    // The shared update computes dependent fields, but a title-only edit must
-    // not copy its unrelated legacy lifecycle normalization into the raw row.
+    if (own(request.patch, 'reminderPolicy')) owned.add('suppressMindwtrReminders');
+    referenceClearedFields(before).forEach((field) => owned.add(field));
     const unstamped = { ...before } as Task;
     for (const field of owned) {
         const value = applied.updatedTask[field as keyof Task];
@@ -378,33 +388,40 @@ type TaskDraftAttachmentStrategy = {
     detachPrepared: (input: unknown) => unknown;
 };
 
-// Only factory code selects this strategy. Legacy contract entry points never
-// accept a strategy, a caller permission flag, or a file-aware journal version.
+
 function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strategy?: TaskDraftAttachmentStrategy) {
     const mergeAttachments = strategy?.mergeAttachments ?? mergeNativeTaskLinkHalf;
     const patchValues = nativeTaskDraftPatchValues;
     const readRequest = (input: unknown, allowPlain = false, allowAttachments = false) => {
         if (strategy) return strategy.readRequest(input);
         const request = readNativeTaskDraftSaveRequest(input, deps.validateField, false, allowPlain, allowAttachments);
-        // V1 was sealed before Location and Assigned To were offered. Checklist
-        // has its own parser, but old prepared journal grammar must not widen.
+
+
         return request && (!allowPlain && (own(request.patch, 'location') || own(request.patch, 'assignedTo')) ? null : request);
     };
     const serializedDirect = serializeNativeTaskDraftDirect;
     const validBases = validNativeTaskDraftBases;
     const saves = createAreaSaveGuard(deps.save);
 
-    /** Check semantic authority without rerunning calendar or clock-dependent effects. */
+
     const validPrepared = (prepared: NativePreparedTaskDraftSave, preserveRaw = false, allowAttachments = false): boolean => {
         const { before, changes, request } = prepared;
         if (before.id !== request.id || typeof before.title !== 'string' || typeof before.createdAt !== 'string'
             || typeof before.updatedAt !== 'string' || !['inbox', 'next', 'waiting', 'someday', 'done', 'archived',
                 ...(preserveRaw ? ['reference'] : [])].includes(before.status)
             || before.deletedAt || before.purgedAt || !validBases(before, request, preserveRaw)) return false;
+        const policyEdited = own(request.patch, 'reminderPolicy');
+        const referenceCleared = preserveRaw ? referenceClearedFields(before) : [];
+        const clearedForReference = (field: string): boolean => referenceCleared.includes(field);
         if (Object.keys(changes).some((field) => !(STORED_FIELDS as readonly string[]).includes(field)
-            && !EFFECTS.includes(field) && !(allowAttachments && field === 'attachments'))) return false;
+            && !EFFECTS.includes(field) && !(allowAttachments && field === 'attachments')
+            && !(policyEdited && field === 'suppressMindwtrReminders') && !clearedForReference(field))) return false;
         const after = applyPreparedTaskEditChanges(prepared);
         if (!taskEditValuesEqual(changes, buildPreparedTaskEditChanges(before, after))) return false;
+        if (referenceCleared.length > 0) {
+            const storeReference = applyTaskUpdates(before, {}, after.updatedAt).updatedTask;
+            if (!referenceCleared.every((field) => taskEditValuesEqual(after[field as keyof Task], storeReference[field as keyof Task]))) return false;
+        }
         const direct = serializedDirect(before, request);
         if (!direct) return false;
         if (allowAttachments) {
@@ -413,15 +430,14 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
             if (attachments === null || !taskEditValuesEqual(after.attachments ?? [], attachments ?? [])) return false;
         }
         for (const field of FIELDS) {
-            if (field === 'status') continue; // The older date route may induce status promotion, but cannot request it.
+            if (field === 'status' || clearedForReference(field)) continue;
             if ((SCHEDULE as readonly string[]).includes(field) || (ASSOCIATIONS as readonly string[]).includes(field)
                 || (RECURRENCE as readonly string[]).includes(field)) continue;
             if (own(changes, field) && !own(request.patch, field)) return false;
             if (own(request.patch, field) && !taskEditValuesEqual(after[field as keyof Task], direct[field as keyof Task])) return false;
         }
-        // Match RN's narrowed recurrence write, preserving untouched legacy raw
-        // values. Only the recurrence projection is normalized here; clock and
-        // timezone-dependent schedule/focus effects remain frozen in changes.
+        if (policyEdited && !taskEditValuesEqual(after.suppressMindwtrReminders,
+            normalizeTaskUpdate(before, { reminderPolicy: request.patch.reminderPolicy }).suppressMindwtrReminders)) return false;
         const recurrenceUpdates = request.recurrenceBase ? buildTaskEditUpdatePatch({
             draft: applyTaskDraftPatch(createTaskDraft(before), patchValues(request)),
             checklist: before.checklist, attachments: before.attachments,
@@ -435,8 +451,10 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
         const showFutureRecurrence = recurrenceUpdates && own(recurrenceUpdates, 'showFutureRecurrence')
             && (!preserveRaw || recurrenceFlagEdited(request) || recurrenceRuleEdited(request))
             ? recurrenceUpdates.showFutureRecurrence : before.showFutureRecurrence;
-        if (!taskEditValuesEqual(after.recurrence, recurrence) || !taskEditValuesEqual(after.showFutureRecurrence, showFutureRecurrence)) return false;
-        if (!validNativeTaskDraftScheduleEffect(before, request, after, deps.validateField)) return false;
+        if (!clearedForReference('recurrence') && !taskEditValuesEqual(after.recurrence, recurrence)
+            || !clearedForReference('showFutureRecurrence') && !taskEditValuesEqual(after.showFutureRecurrence, showFutureRecurrence)) return false;
+        if (!validNativeTaskDraftScheduleEffect(before, request, after, deps.validateField,
+            preserveRaw && before.status !== 'reference' ? 'rawOwnedFields' : 'store')) return false;
         const moves = ASSOCIATIONS.some((field) => own(request.patch, field));
         const projectId = moves ? request.patch.projectId || undefined : before.projectId;
         const sectionId = moves ? (projectId ? request.patch.sectionId || undefined : undefined) : before.sectionId;
@@ -447,7 +465,7 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
         if (after.status !== (promotes ? 'next' : before.status)) return false;
         if (own(changes, 'isFocusedToday') && after.isFocusedToday !== false) return false;
         if (own(changes, 'focusOrder') && after.focusOrder !== undefined) return false;
-        if (own(changes, 'boardOrder') && (after.boardOrder !== undefined || after.status === before.status)) return false;
+        if (own(changes, 'boardOrder') && !clearedForReference('boardOrder') && (after.boardOrder !== undefined || after.status === before.status)) return false;
         if (['done', 'archived'].includes(after.status) && (!preserveRaw || before.status !== after.status
             || SCHEDULE.some((field) => own(request.patch, field)) || RECURRENCE.some((field) => own(request.patch, field)))
             && (after.isFocusedToday !== false || after.focusOrder !== undefined)) return false;
@@ -457,7 +475,7 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
                 ? typeof after[field] !== 'number' || !Number.isFinite(after[field]) || !taskEditValuesEqual(after.order, after.orderNum)
                 : after[field] !== undefined)) return false;
         }
-        if (own(changes, 'pushCount') && (!own(request.patch, 'dueDate') || after.pushCount !== (before.pushCount ?? 0) + 1)) return false;
+        if (own(changes, 'pushCount') && !clearedForReference('pushCount') && (!own(request.patch, 'dueDate') || after.pushCount !== (before.pushCount ?? 0) + 1)) return false;
         const cancelledAt = preserveRaw ? before.cancelledAt
             : after.status === 'archived' ? normalizeCancellationTimestamp(before.cancelledAt) : undefined;
         if (!taskEditValuesEqual(after.cancelledAt, cancelledAt)) return false;
@@ -481,8 +499,8 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
         try {
             return validPrepared(prepared) ? prepared : null;
         } catch {
-            // A journal is untrusted JSON; typed draft helpers may reject a
-            // malformed raw before value by throwing. Refuse it without writes.
+
+
             return null;
         }
     };
@@ -533,13 +551,15 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
             const scheduleEdited = SCHEDULE.some((field) => own(request.patch, field));
             const recurrenceEdited = RECURRENCE.some((field) => own(request.patch, field));
             const allowed = new Set<string>(Object.keys(request.patch).filter((field) =>
-                field !== 'recurrenceStrategy' && field !== 'recurrenceRRule'));
+                field !== 'preserveChecklistOnRepeat' && field !== 'recurrenceStrategy' && field !== 'recurrenceRRule'));
             if (moves) ['projectId', 'areaId', 'sectionId', 'order', 'orderNum'].forEach((field) => allowed.add(field));
             if (scheduleEdited || recurrenceEdited) {
                 ['startTime', 'relativeStartOffset', 'status', 'isFocusedToday', 'focusOrder', 'boardOrder'].forEach((field) => allowed.add(field));
             }
             if (own(request.patch, 'dueDate')) allowed.add('pushCount');
             if (request.attachments) allowed.add('attachments');
+            if (own(request.patch, 'reminderPolicy')) allowed.add('suppressMindwtrReminders');
+            referenceClearedFields(before).forEach((field) => allowed.add(field));
             const changedKeys = [...new Set([...Object.keys(before), ...Object.keys(after)])]
                 .filter((field) => !['rev', 'revBy', 'updatedAt'].includes(field)
                     && !sameSectionDeleteJson(before[field as keyof Task], after[field as keyof Task]));
@@ -577,7 +597,7 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
             if (before.deletedAt || before.purgedAt || before.status === 'reference' && !referenceEditable(request)
                 || !rawTaskEqual(before, noop.effect.task.after)
                 || !taskEditValuesEqual(draftSaveScope(before, request, { tasks: [before], ...scopeRows(noop.scope) }), noop.scope)) return null;
-            // This transient calculation value never becomes a device witness or a write.
+
             const after = draftSaveEffect(before, request, noop.scope, noop.preparedAt,
                 noop.deviceIdBefore ?? 'native-noop-calculation', mergeAttachments);
             return after && rawTaskEqual(before, after) ? noop : null;
@@ -706,7 +726,7 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
     };
 
     const methods = {
-        /** Legacy v1 date/recurrence preparation remains strict for old callers and journals. */
+
         prepareTaskDraftSave(input: NativeTaskDraftSaveRequest): NativeHostResult<NativePreparedTaskDraftSave> {
             const ready = deps.readiness();
             if (!ready.ok) return ready;
@@ -791,13 +811,13 @@ function createTaskDraftSaveFactory(deps: NativeTaskDraftSaveDependencies, strat
                         outcome: result.outcome,
                     },
                 });
-            } catch { /* Diagnostics cannot invalidate a durable acknowledgment. */ }
+            } catch {                                                               }
             return { ok: true, value: { id: request.id, draft: createTaskDraft(task) } };
         },
     };
     const publicMethods = {
         ...methods,
-        /** Reuse the exact Task Draft V2 journal for one Review row's saved Task action. */
+
         async prepareReviewTaskWrite(input: NativeReviewTaskWriteInput): Promise<NativeHostResult<
             { kind: 'noop'; result: { id: string; draft: TaskDraft } }
             | { kind: 'prepared'; prepared: NativePreparedTaskDraftSaveV2 }>> {
@@ -853,7 +873,7 @@ export function createTaskDraftSaveMethods(deps: NativeTaskDraftSaveDependencies
     return createTaskDraftSaveFactory(deps).publicMethods;
 }
 
-/** Internal factory seam: no legacy contract method can select file authority. */
+
 export function createOwnedFileTaskDraftSaveAuthority(deps: NativeTaskDraftSaveDependencies, strategy: TaskDraftAttachmentStrategy) {
     return createTaskDraftSaveFactory(deps, strategy).authority;
 }

@@ -9,6 +9,7 @@ import {
     getTaskReminderNotificationTag,
     getTaskReminderPlan,
     resolveDueReminders,
+    shouldRescheduleReminderAlarms,
     type Language,
     type NotificationSettings,
     type Task,
@@ -23,8 +24,10 @@ import { useTaskStore } from '@mindwtr/core';
 import { isFlatpakRuntime, isLinuxRuntime, isMacRuntime, isTauriRuntime, isWindowsRuntime } from './runtime';
 import { invokeNative } from './tauri-invoke';
 import { logInfo, logWarn } from './app-log';
+import { isAppLocked } from './app-lock';
 
 const notifiedAtByTask = new Map<string, string>();
+const advanceObservedByTask = new Set<string>();
 const repeatNotifiedByTask = new Map<string, string>();
 const notifiedAtByProject = new Map<string, string>();
 const digestSentOnByKind = new Map<'morning' | 'evening', string>();
@@ -58,45 +61,42 @@ const LINUX_NOTIFICATION_ERROR_TYPES = [
     'unsupported_install',
     'unsupported_platform',
 ] as const;
-/**
- * Furthest back a poll will look for reminders it slept through. Browsers throttle
- * a hidden tab's timers to roughly one a minute, and a laptop that suspends stops
- * them altogether, so consecutive polls are not reliably CHECK_INTERVAL_MS apart
- * and a reminder can land between two of them (#962). Capped, because a window
- * reopened after hours should not empty a queue of stale reminders at once.
- */
+
+
 const MAX_CATCH_UP_MS = 5 * 60_000;
 let lastPollAt: number | null = null;
+const dateOnlyPreferences = new Map<'start' | 'due', { signature: string; sinceMs: number }>();
 
-/**
- * How far back a poll should look for reminders it slept through, given when the
- * previous poll ran. Floors at one poll window so a debounce-triggered check never
- * narrows the normal window, and caps at MAX_CATCH_UP_MS. A first poll gets the
- * plain window: reminders reached before the app was open stay skipped, which is
- * the same limitation repeats already document.
- */
+function observeDateOnlyPreferences(settings: NotificationSettings, nowMs: number): void {
+    for (const kind of ['start', 'due'] as const) {
+        const signature = JSON.stringify([
+            settings.notificationsEnabled,
+            settings.taskReminderDefault,
+            kind === 'start' ? settings.startDateNotificationsEnabled : settings.dueDateNotificationsEnabled,
+            kind === 'start' ? settings.dateOnlyStartReminderTime : settings.dateOnlyDueReminderTime,
+        ]);
+        if (dateOnlyPreferences.get(kind)?.signature !== signature) dateOnlyPreferences.set(kind, { signature, sinceMs: nowMs });
+    }
+}
+
+
 export function resolvePollCatchUpMs(nowMs: number, lastPollAtMs: number | null): number {
     if (lastPollAtMs === null) return CHECK_INTERVAL_MS;
     return Math.min(Math.max(nowMs - lastPollAtMs, CHECK_INTERVAL_MS), MAX_CATCH_UP_MS);
 }
-/**
- * Picks the due-time repeat occurrence to fire on this poll tick, or null.
- *
- * Repeat occurrences are in the past (the due time already fired the single reminder), so they are
- * resolved here rather than via the future-only `getNextScheduledAt`. Only an occurrence reached
- * within the last poll window fires; one missed while the app was not polling is skipped, which is
- * how desktop repeats inherit the "only fires while the app is open" limitation. Dedup key embeds
- * the due ISO, so editing the due time invalidates prior-occurrence keys automatically.
- */
+
+
 export function resolveDueRepeatToFire(
     task: Task,
     now: Date,
     alreadyNotifiedKey: string | undefined,
-    options: { includeDueDate: boolean; catchUpMs?: number },
-): { key: string; index: number; scheduledAt: Date } | null {
+    options: Pick<NotificationSettings, 'taskReminderDefault' | 'dateOnlyDueReminderTime'> & { includeDueDate: boolean; catchUpMs?: number; dateOnlyNotBeforeMs?: number },
+): { key: string; index: number; scheduledAt: Date; dateOnly?: boolean } | null {
     const catchUpMs = options.catchUpMs ?? REPEAT_CATCH_UP_MS;
     const repeats = getTaskReminderPlan(task, now, {
         includeDueDate: options.includeDueDate,
+        taskReminderDefault: options.taskReminderDefault,
+        dateOnlyDueReminderTime: options.dateOnlyDueReminderTime,
     }).repeats;
     if (repeats.length === 0) return null;
     const nowMs = now.getTime();
@@ -108,8 +108,9 @@ export function resolveDueRepeatToFire(
         }
     }
     if (!chosen || chosen.repeatIndex === undefined) return null;
+    if (chosen.dateOnly && chosen.scheduledAt.getTime() < (options.dateOnlyNotBeforeMs ?? -Infinity)) return null;
     if (alreadyNotifiedKey === chosen.dedupeKey) return null;
-    return { key: chosen.dedupeKey, index: chosen.repeatIndex, scheduledAt: chosen.scheduledAt };
+    return { key: chosen.dedupeKey, index: chosen.repeatIndex, scheduledAt: chosen.scheduledAt, ...(chosen.dateOnly ? { dateOnly: true } : {}) };
 }
 
 function getCurrentLanguage(): Language {
@@ -124,15 +125,14 @@ function localDateKey(date: Date): string {
     return `${year}-${month}-${day}`;
 }
 
-// Moved to core (`buildReminderNotificationBody`) so mobile can share the same labelled,
-// markdown-stripped body instead of showing raw description text (#reminder-schedule).
+
 export const buildDesktopTaskNotificationBody = buildReminderNotificationBody;
 
 async function loadTauriNotificationApi(): Promise<TauriNotificationApi | null> {
     if (!isTauriRuntime()) return null;
     if (tauriNotificationApi) return tauriNotificationApi;
     try {
-        // Optional dependency. If unavailable, we fall back to Web Notifications.
+
         const mod = await import('@tauri-apps/plugin-notification');
         tauriNotificationApi = mod as unknown as TauriNotificationApi;
         return tauriNotificationApi;
@@ -151,7 +151,7 @@ async function ensurePermission() {
             }
             return;
         } catch {
-            // Ignore and fall through to web notifications.
+
         }
     }
 
@@ -164,7 +164,7 @@ async function ensurePermission() {
         try {
             await Notification.requestPermission();
         } catch {
-            // ignore
+
         }
     }
 }
@@ -182,7 +182,7 @@ export async function sendDesktopImmediateNotification(title: string, body?: str
     await sendNotification(title, body);
 }
 
-/** Never carries the title or body: a reminder's text is the user's own task content. */
+
 function logNotificationSent(path: string): void {
     void logInfo('Desktop notification sent', {
         scope: 'notification',
@@ -211,13 +211,9 @@ function classifyLinuxNotificationError(error: unknown): string {
     return LINUX_NOTIFICATION_ERROR_TYPES.find((candidate) => detail.includes(candidate)) ?? 'unknown';
 }
 
-/**
- * Linux never reaches the notification plugin: its sync notify-rust call can nest a Tokio
- * runtime and panic after IPC already reported success (#1232). Flatpak keeps the portal;
- * native packages await org.freedesktop.Notifications.Notify on the existing runtime.
- */
-async function handleLinuxNotification(title: string, body?: string, tag?: string): Promise<boolean> {
-    if (!isTauriRuntime() || (!isLinuxRuntime() && !isFlatpakRuntime())) return false;
+
+async function handleLinuxNotification(title: string, body?: string, tag?: string): Promise<boolean | null> {
+    if (!isTauriRuntime() || (!isLinuxRuntime() && !isFlatpakRuntime())) return null;
 
     const flatpak = isFlatpakRuntime();
     const backend = flatpak ? 'linux-portal' : 'linux-dbus';
@@ -236,6 +232,7 @@ async function handleLinuxNotification(title: string, body?: string, tag?: strin
                 outcome: 'submitted',
             },
         });
+        return true;
     } catch (error) {
         void logWarn('Linux desktop notification delivery failed', {
             scope: 'notification',
@@ -247,18 +244,11 @@ async function handleLinuxNotification(title: string, body?: string, tag?: strin
         });
     }
 
-    // A timeout may mean the daemon accepted Notify but its reply was lost. Never resend through
-    // the plugin (or the web API) after any Linux native attempt.
-    return true;
+
+    return false;
 }
 
-/**
- * Sends through the Windows package identity, which is the only notifier an MSIX (Microsoft
- * Store) install can use. `tauri-plugin-notification` always passes the Tauri identifier as an
- * application id; Windows rejects that id in a packaged process and the plugin swallows the
- * error, so Store users saw no reminder toasts at all (#1146). The command reports "not
- * packaged" on every other Windows install, and those fall through to the plugin as before.
- */
+
 async function sendWindowsPackagedNotification(title: string, body?: string, tag?: string): Promise<boolean> {
     if (!isTauriRuntime() || !isWindowsRuntime()) return false;
 
@@ -275,9 +265,7 @@ async function sendWindowsPackagedNotification(title: string, body?: string, tag
     }
 }
 
-/**
- * A macOS or unpackaged Windows reminder that replaces its task's notification. On any error the plugin shows it instead, as one more notification.
- */
+
 async function sendReplacingNotification(title: string, body: string | undefined, tag: string): Promise<boolean> {
     if (!isTauriRuntime() || (!isMacRuntime() && !isWindowsRuntime())) return false;
 
@@ -294,54 +282,53 @@ async function sendReplacingNotification(title: string, body: string | undefined
     }
 }
 
-/**
- * `tag` names the notification a reminder replaces: one per task (core's getReminderNotificationTag),
- * so a task's start, due and every due-time repeat show as one notification that alerts again,
- * instead of one more notification per occurrence.
- */
-async function sendNotification(title: string, body?: string, tag?: string) {
-    if (await handleLinuxNotification(title, body, tag)) {
-        return;
+
+async function sendNotification(title: string, body?: string, tag?: string): Promise<boolean> {
+
+
+    if (isAppLocked()) {
+        title = resolveI18nText(getTranslator(getCurrentLanguage()), 'appLock.lockedReminder', { fallback: 'Mindwtr reminder' });
+        body = undefined;
     }
+    const linuxSent = await handleLinuxNotification(title, body, tag);
+    if (linuxSent !== null) return linuxSent;
 
     if (await sendWindowsPackagedNotification(title, body, tag)) {
         logNotificationSent('windows-packaged');
-        return;
+        return true;
     }
 
     if (tag && await sendReplacingNotification(title, body, tag)) {
         logNotificationSent('replacing');
-        return;
+        return true;
     }
 
     if (tauriNotificationApi?.sendNotification) {
         try {
             tauriNotificationApi.sendNotification({ title, body });
             logNotificationSent('plugin');
-            return;
+            return true;
         } catch (error) {
             logNotificationFailed('plugin', error);
-            // Fall back to Web Notifications below.
+
         }
     }
 
     if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         try {
-            // `renotify` alerts again when the tag replaces a shown notification.
+
             const options = { ...(body ? { body } : {}), ...(tag ? { tag, renotify: true } : {}) } as NotificationOptions;
             new Notification(title, Object.keys(options).length > 0 ? options : undefined);
             logNotificationSent('web');
+            return true;
         } catch (error) {
             logNotificationFailed('web', error);
         }
     }
+    return false;
 }
 
-/**
- * One line per reminder the desktop poll loop actually fires, so a log from a user who sees no
- * toast separates "the scheduler never fired" from "the send path failed" (#1146). Task text is
- * never logged.
- */
+
 function logReminderFired(kind: 'due-repeat' | 'task' | 'project', fireAt: string): void {
     void logInfo('Desktop reminder fired', {
         scope: 'notification',
@@ -364,12 +351,7 @@ export type DesktopReminderGates = {
     eveningDigestEnabled: boolean;
 };
 
-/**
- * Which reminder categories are live for this poll, mirroring core's `buildReminderSchedule`
- * gating (the module mobile pre-arms alarms from): the weekly review nudge is deliberately
- * independent of the task-reminder master switch, as are explicitly enabled morning/evening
- * digests. Start/due/review task reminders and project reviews still require the master switch.
- */
+
 export function resolveDesktopReminderGates(
     settings: NotificationSettings,
     digest: DigestSchedule = getDigestSchedule(settings),
@@ -386,20 +368,18 @@ export function resolveDesktopReminderGates(
 function checkDueAndNotify() {
     const now = new Date();
     const { tasks, projects, settings } = useTaskStore.getState();
+    observeDateOnlyPreferences(settings, now.getTime());
 
     const dateKey = localDateKey(now);
     const lang = getCurrentLanguage();
     void loadTranslations(lang);
     const tr = getTranslationsSync(lang);
-    // resolveI18nText, not a raw `tr[key]`: an override locale legitimately omits any key whose
-    // translation equals English (digest.focus in nl and it), and the raw read renders those as
-    // "undefined" in the notification title.
+
+
     const translator = getTranslator(lang);
     const text = (key: string, fallback: string) => resolveI18nText(translator, key, { fallback });
 
-    // How much of the past this poll is answerable for. Anchoring the reminder lookup at that
-    // moment instead of `now` is what keeps a just-missed reminder visible. notifiedAtByTask/
-    // repeatNotifiedByTask/notifiedAtByProject dedupe, so a late fire is never a second fire.
+
     const catchUpMs = resolvePollCatchUpMs(now.getTime(), lastPollAt);
     lastPollAt = now.getTime();
     const lookbackFrom = new Date(now.getTime() - catchUpMs);
@@ -409,32 +389,55 @@ function checkDueAndNotify() {
     const gates = resolveDesktopReminderGates(settings, digest);
     const includeDueDate = areDueDateRemindersEnabled(settings);
 
-    // Due-time repeats resolve on their own bounded chain, independent of the "next" occurrence
-    // below: a task whose due time already passed has no future "next", but its remaining
-    // repeat occurrences must still fire (#905).
+
     tasks.forEach((task: Task) => {
-        const repeat = resolveDueRepeatToFire(task, now, repeatNotifiedByTask.get(task.id), { includeDueDate, catchUpMs });
+        const repeat = resolveDueRepeatToFire(task, now, repeatNotifiedByTask.get(task.id), { includeDueDate, catchUpMs, taskReminderDefault: settings.taskReminderDefault,
+            dateOnlyDueReminderTime: settings.dateOnlyDueReminderTime, dateOnlyNotBeforeMs: dateOnlyPreferences.get('due')?.sinceMs });
         if (!repeat) return;
         logReminderFired('due-repeat', repeat.scheduledAt.toISOString());
-        void sendNotification(task.title, buildDesktopTaskNotificationBody(task, 'due-repeat', tr), getTaskReminderNotificationTag(task.id));
+        void sendNotification(task.title, buildDesktopTaskNotificationBody(task, 'due-repeat', tr), getTaskReminderNotificationTag(task.id)).then(sent => {
+            if (sent && repeat.dateOnly) void logInfo('Date-only reminder delivered', { scope: 'notifications', force: true,
+                extra: { releaseCheck: 'v1.3.9/date-only-reminders', outcome: 'delivered' } });
+        });
         repeatNotifiedByTask.set(task.id, repeat.key);
     });
 
-    // Everything else -- each task's next start/due/review reminder, each project's review
-    // reminder -- comes from core's buildReminderSchedule (the same module mobile pre-arms
-    // alarms from), windowed to what this poll is answerable for (#962).
+
     const dueReminders = resolveDueReminders(
         { settings, tasks, projects, translations: tr },
         { from: lookbackFrom, to: lookaheadTo },
     );
     for (const request of dueReminders) {
+        if (request.data.dateOnly === 'true') {
+            const kind = request.data.dateOnlyKind === 'start' ? 'start' : 'due';
+            if (request.fireAt.getTime() < (dateOnlyPreferences.get(kind)?.sinceMs ?? now.getTime())
+                || request.fireAt.getTime() > now.getTime()) continue;
+        }
         const fireIso = request.fireAt.toISOString();
         const taskId = request.data.taskId;
         const projectId = request.data.projectId;
         if (taskId) {
+            if (request.data.kind === 'task-due-advance' || request.data.kind === 'task-start-advance') {
+
+                if (request.fireAt.getTime() > now.getTime() || !advanceObservedByTask.has(request.key)) continue;
+                void sendNotification(request.title, request.message, getReminderNotificationTag(request.key)).then((sent) => {
+                    if (sent && request.data.dateOnly === 'true') void logInfo('Date-only reminder delivered', { scope: 'notifications', force: true,
+                        extra: { releaseCheck: 'v1.3.9/date-only-reminders', outcome: 'delivered' } });
+                    if (sent && request.data.reminderSelection) void logInfo('Selective task reminder delivered', { scope: 'notifications', force: true,
+                        extra: { releaseCheck: 'v1.3.9/selective-task-reminder', outcome: 'delivered' } });
+                    if (sent) void logInfo('Advance reminder delivered', { scope: 'notifications', force: true,
+                        extra: { releaseCheck: request.data.kind === 'task-start-advance' ? 'v1.3.8/start-advance-reminder' : 'v1.3.8/due-advance-reminder', outcome: 'delivered' } });
+                });
+                continue;
+            }
             if (notifiedAtByTask.get(taskId) === fireIso) continue;
             logReminderFired('task', fireIso);
-            void sendNotification(request.title, request.message, getReminderNotificationTag(request.key));
+            void sendNotification(request.title, request.message, getReminderNotificationTag(request.key)).then(sent => {
+                if (sent && request.data.dateOnly === 'true') void logInfo('Date-only reminder delivered', { scope: 'notifications', force: true,
+                    extra: { releaseCheck: 'v1.3.9/date-only-reminders', outcome: 'delivered' } });
+                if (sent && request.data.reminderSelection) void logInfo('Selective task reminder delivered', { scope: 'notifications', force: true,
+                    extra: { releaseCheck: 'v1.3.9/selective-task-reminder', outcome: 'delivered' } });
+            });
             notifiedAtByTask.set(taskId, fireIso);
         } else if (projectId) {
             if (notifiedAtByProject.get(projectId) === fireIso) continue;
@@ -443,6 +446,15 @@ function checkDueAndNotify() {
             notifiedAtByProject.set(projectId, fireIso);
         } else {
             console.warn('resolveDueReminders returned a request with neither taskId nor projectId', request);
+        }
+    }
+
+    advanceObservedByTask.clear();
+    for (const task of gates.taskRemindersEnabled ? tasks : []) {
+        const plan = getTaskReminderPlan(task, now, { includeStartTime: settings.startDateNotificationsEnabled !== false, includeDueDate, taskReminderDefault: settings.taskReminderDefault,
+            dateOnlyStartReminderTime: settings.dateOnlyStartReminderTime, dateOnlyDueReminderTime: settings.dateOnlyDueReminderTime });
+        for (const advance of [plan.advance, plan.startAdvance]) {
+            if (advance) advanceObservedByTask.add(advance.key);
         }
     }
 
@@ -508,10 +520,12 @@ export async function startDesktopNotifications() {
         intervalId = window.setInterval(checkDueAndNotify, CHECK_INTERVAL_MS);
         checkDueAndNotify();
 
-        // Re-check on data changes.
+
         storeSubscription?.();
         storeSubscription = useTaskStore.subscribe((state, prevState) => {
-            if (state.lastDataChangeAt === prevState.lastDataChangeAt) return;
+            if (state.lastDataChangeAt === prevState.lastDataChangeAt
+                && !shouldRescheduleReminderAlarms(state, prevState)) return;
+            observeDateOnlyPreferences(state.settings, Date.now());
             if (checkDebounceTimer) {
                 clearTimeout(checkDebounceTimer);
             }
@@ -520,6 +534,8 @@ export async function startDesktopNotifications() {
                 if (now - lastCheckAt < 2_000) return;
                 lastCheckAt = now;
                 checkDueAndNotify();
+                void logInfo('Task reminder policy reevaluated', { scope: 'notifications',
+                    extra: { releaseCheck: 'v1.3.7/task-reminder-policy', outcome: 'planned' } });
             }, 750);
         });
     })();
@@ -546,8 +562,10 @@ export function stopDesktopNotifications() {
 
     notifiedAtByTask.clear();
     repeatNotifiedByTask.clear();
+    advanceObservedByTask.clear();
     notifiedAtByProject.clear();
     lastPollAt = null;
+    dateOnlyPreferences.clear();
     digestSentOnByKind.clear();
     weeklyReviewSentOnDate = null;
     started = false;

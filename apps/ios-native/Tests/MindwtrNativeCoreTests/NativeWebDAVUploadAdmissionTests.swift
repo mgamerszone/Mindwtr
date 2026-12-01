@@ -275,7 +275,7 @@ final class NativeWebDAVUploadAdmissionTests: XCTestCase {
     func testEncryptedWireCapAuthenticatesExactUploadAndRefusesEightMiBSourceBeforeBytesAcrossColdPhases() async throws {
         try await seed(false)
         let bytes = Data([0, 255, 128, 1, 10, 13, 42, 7, 9]); try bytes.write(to: source)
-        // MWENC1 has a maintained 54-byte authenticated header and a 16-byte tag.
+
         let wireCap = bytes.count + 70
         let originalInode = try inode(source), originalHash = try digest(source)
         let exact = try host(plans: [plan(cap: wireCap - 1, phase: "post-merge", pending: false, encrypted: true),
@@ -303,16 +303,16 @@ final class NativeWebDAVUploadAdmissionTests: XCTestCase {
         XCTAssertEqual(network.conditions, ["*"])
         let wire = try XCTUnwrap(network.uploads.first); XCTAssertEqual(wire.count, wireCap)
         guard wire.count >= 70 else { throw HostFailure("Synthetic encrypted upload container is incomplete") }
-        XCTAssertEqual(wire.prefix(8), Data("MWENC1".utf8) + Data([1, 1])); XCTAssertNotEqual(wire, bytes)
+        XCTAssertEqual(wire.prefix(8), Data("MWENC1".utf8) + Data([2, 1])); XCTAssertNotEqual(wire, bytes)
         let header = wire.prefix(54), nonce = try AES.GCM.Nonce(data: wire.subdata(in: 34..<46))
         let sealed = try AES.GCM.SealedBox(nonce: nonce, ciphertext: wire.subdata(in: 54..<(wire.count - 16)), tag: wire.suffix(16))
-        XCTAssertEqual(try AES.GCM.open(sealed, using: SymmetricKey(data: Data(count: 32)), authenticating: header), bytes)
+        let aad = syncArtifactAuthenticatedData(header, cloudKey: try XCTUnwrap(attachment["cloudKey"] as? String))
+        XCTAssertEqual(try AES.GCM.open(sealed, using: SymmetricKey(data: Data(count: 32)), authenticating: aad), bytes)
         XCTAssertEqual(try rows(), before); XCTAssertEqual(try inode(source), originalInode); XCTAssertEqual(try Data(contentsOf: source), bytes)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), beforeCache)
         XCTAssertEqual(result["kv"] as? String, "undefined"); await exact.close()
 
-        // An 8 MiB plaintext source fits the old source cap but its sealed bytes
-        // exceed the unchanged native 8 MiB wire cap. Use a real sparse file.
+
         let hostWireCap = 8 * 1024 * 1024
         let fd = Darwin.open(source.path, O_WRONLY | O_TRUNC | O_CLOEXEC)
         guard fd >= 0 else { throw HostFailure("Synthetic encrypted upload source creation failed") }
@@ -379,8 +379,7 @@ final class NativeWebDAVUploadAdmissionTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: cache.path), beforeCache)
         XCTAssertEqual(result["kv"] as? String, "undefined"); await exact.close()
 
-        // The source fits native file reads but exceeds the unchanged 8 MiB HTTP
-        // wire cap. Pending generations are excluded from remote presence HEADs.
+
         let hostWireCap = 8 * 1024 * 1024
         let fd = Darwin.open(source.path, O_WRONLY | O_TRUNC | O_CLOEXEC)
         guard fd >= 0 else { throw HostFailure("Synthetic cloud upload source creation failed") }

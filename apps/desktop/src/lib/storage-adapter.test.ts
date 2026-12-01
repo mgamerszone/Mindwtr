@@ -3,9 +3,8 @@ import { useTaskStore } from '@mindwtr/core';
 import { setNativeInvokeTransport } from './tauri-invoke';
 
 const invokeMock = vi.fn();
-// tauriStorage reaches Rust through invokeNative. Replacing the transport keeps
-// the call synchronous (these tests drive save ordering with fake timers) and
-// the runtime stub gets past invokeNative's off-Tauri guard.
+
+
 (window as unknown as { __TAURI_INTERNALS__: unknown }).__TAURI_INTERNALS__ = {};
 setNativeInvokeTransport(((command: string, args?: Record<string, unknown>) => (
     args === undefined ? invokeMock(command) : invokeMock(command, args)
@@ -22,6 +21,26 @@ vi.mock('./report-error', () => ({
 }));
 
 import { getDesktopSaveStatus, tauriStorage } from './storage-adapter';
+
+describe('conditional Pomodoro document persistence', () => {
+    afterEach(() => { vi.clearAllMocks(); });
+
+    it('uses the native exact writer for the coupled task and local receipt', async () => {
+        const expected = emptyData();
+        const data = { ...expected, settings: { pomodoroCredits: {
+            '00000000-0000-4000-8000-000000000001': { taskId: 'task', minutes: 3 },
+        } } };
+        invokeMock.mockResolvedValue(data);
+        await expect(tauriStorage.saveDataIfUnchanged!(data, expected)).resolves.toEqual(data);
+        expect(invokeMock).toHaveBeenCalledWith('save_data', { data, mode: 'exact', expectedData: expected });
+    });
+
+    it('keeps a stale conditional write failed instead of falling back to a merge', async () => {
+        invokeMock.mockRejectedValue(new Error('Snapshot changed'));
+        await expect(tauriStorage.saveDataIfUnchanged!(emptyData(), emptyData())).rejects.toThrow('Snapshot changed');
+        expect(invokeMock).toHaveBeenCalledTimes(1);
+    });
+});
 
 const entityIds = (tasks: string[] = []) => ({
     tasks,
@@ -55,9 +74,7 @@ const resetStoreSnapshot = () => {
     useTaskStore.setState({ editLockCount: 0 });
 };
 
-// #913: save_data can hang without ever rejecting, so the normal catch block
-// never runs. tauriStorage.saveData must surface that through the store's
-// error channel (observation only) without changing save/retry semantics.
+
 describe('tauriStorage.saveData stuck-save warning (#913)', () => {
     beforeEach(() => {
         vi.useFakeTimers();
@@ -898,8 +915,7 @@ describe('tauriStorage.saveData stuck-save warning (#913)', () => {
     });
 });
 
-// saveTask is the incremental persistence path for updateTask/completeTask —
-// same hang-without-rejecting shape as saveData, sharing the same warning helper.
+
 describe('tauriStorage.saveTask stuck-save warning (#913)', () => {
     beforeEach(() => {
         vi.useFakeTimers();

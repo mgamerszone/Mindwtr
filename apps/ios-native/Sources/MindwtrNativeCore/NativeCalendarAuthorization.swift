@@ -3,7 +3,7 @@ import Foundation
 import EventKit
 #endif
 
-/// Explicit Settings permission only. The accepted system callback is not cancellable; its owner drains it.
+
 final class NativeCalendarAuthorization: @unchecked Sendable {
     typealias Requester = @Sendable () async throws -> Void
     private let lock = NSLock()
@@ -68,8 +68,7 @@ final class NativeCalendarAuthorization: @unchecked Sendable {
                     else { continuation.resume() }
                 }
             }
-            if #available(iOS 17.0, *) { store.requestFullAccessToEvents(completion: completion) }
-            else { store.requestAccess(to: .event, completion: completion) }
+            store.requestFullAccessToEvents(completion: completion)
         }
         #else
         throw HostFailure("Calendar authorization is unavailable")

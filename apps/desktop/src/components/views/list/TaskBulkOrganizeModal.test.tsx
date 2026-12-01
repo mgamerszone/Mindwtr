@@ -107,6 +107,21 @@ describe('TaskBulkOrganizeModal', () => {
         ensureDestinationSavedMock.mockResolvedValue(undefined);
     });
 
+    it('can return selected tasks to Inbox for reprocessing', () => {
+        const { getByRole, onApply } = renderModal();
+        const option = getByRole('option', { name: 'inbox' });
+        fireEvent.change(option.parentElement!, { target: { value: 'inbox' } });
+        fireEvent.click(getByRole('button', { name: 'Apply to selected' }));
+        expect(onApply).toHaveBeenCalledWith({ status: 'inbox', contexts: [], tags: [] });
+    });
+
+    it('uses the translated bulk organize label for the heading', () => {
+        const { getByRole } = renderModal({
+            t: (key) => key === 'bulk.organize' ? '批量整理' : key,
+        });
+        expect(getByRole('heading', { name: '批量整理' })).toBeInTheDocument();
+    });
+
     it('selects existing context and tag suggestions alongside manually typed tokens without applying on Enter', () => {
         act(() => useTaskStore.setState({ _allTasks: [tokenTask('known')] }));
         const { getByLabelText, getByRole, onApply } = renderModal();
@@ -184,8 +199,8 @@ describe('TaskBulkOrganizeModal', () => {
 
     it('treats newlines as token separators without splitting spaces inside labels', () => {
         const { getByLabelText, getByRole, onApply } = renderModal();
-        // Single-line DOM inputs strip newlines; supply a synthetic multiline
-        // change to exercise the Apply boundary independently of that behavior.
+
+
         for (const [label, value] of [
             ['Contexts', 'Home Office\nTravel Plans'],
             ['Tags', 'Fresh Ideas\nProject Admin'],

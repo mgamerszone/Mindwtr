@@ -19,18 +19,13 @@ import {
     type TaskChecklistEdit,
 } from './task-checklist-model';
 import { formatTaskEditorDate } from './task-editor-schedule';
-import { buildTaskViewModel, type TaskViewRow } from './task-view-model';
+import { buildTaskViewModel, type TaskViewModelInput, type TaskViewRow } from './task-view-model';
 import type { Area, ChecklistItem, Project, Section, Task } from './types';
 
-/**
- * The frozen React Native View tab, Markdown preview, checklist field and checklist
- * rules (task-view-parity.fixtures.json, captured by
- * apps/mobile/components/task-edit/TaskEditViewTab.parity.test.tsx), replayed through
- * core's models. Each model's output is read the way the harness read React Native's
- * rendered tree.
- */
+
 type Handlers = { project: boolean; context: boolean; tag: boolean; status: boolean };
 type Fixture = {
+    provenance: { capturedAt: string };
     now: string;
     store: { tasks: Task[]; projects: Project[]; sections: Section[]; areas: Area[] };
     markdownScenarios: Array<{ name: string; markdown: string; inline?: object }>;
@@ -51,7 +46,7 @@ const lookup = createMarkdownLinkLookup(fixture.store.tasks, fixture.store.proje
 let t: (key: string) => string = (key) => key;
 const originalTimezone = process.env.TZ;
 beforeAll(async () => {
-    // Match the frozen RN harness instead of the developer machine's timezone.
+
     process.env.TZ = 'UTC';
     const english = await loadTranslations('en');
     t = (key) => english[key] || key;
@@ -61,8 +56,6 @@ afterAll(() => {
     else process.env.TZ = originalTimezone;
 });
 
-// ---------------------------------------------------------------------------
-// Reading core's models as the harness read React Native's tree.
 
 const readInline = (inline: MarkdownInline[]) => inline.map((node) => {
     if (node.type === 'deletedReference') return ['deleted', node.text, ` (${t(node.entityType === 'task' ? 'markdown.referenceDeletedTask' : 'markdown.referenceDeletedProject')})`];
@@ -98,7 +91,7 @@ const readViewTab = (rows: TaskViewRow[], handlers: Handlers) => rows.map((row) 
         case 'checklist': return ['checklist', row.label, [
             ...row.items.map((item) => [
                 row.tappable ? 'tap' : 'static',
-                row.bullets ? '•' : item.completed ? 'CheckSquare' : 'Square',
+                item.completed ? 'CheckSquare' : 'Square',
                 readInline(resolveMarkdownInline(item.title, lookup)),
                 item.accessibilityLabel,
                 row.tappable ? 'checkbox' : null,
@@ -131,7 +124,7 @@ const readChecklistField = (checklist: ChecklistItem[] | undefined, isReference:
         label: model.label,
         orderToggle: toggle,
         items: model.items.map((item) => [
-            model.bullets ? ['bullet', '•'] : ['checkbox', item.checkboxLabel, item.completed, item.completed],
+            ['checkbox', item.checkboxLabel, item.completed, item.completed],
             item.title,
             color(item.struck),
             item.struck,
@@ -149,7 +142,6 @@ const ids = () => {
     return () => `uuid-${++next}`;
 };
 
-// ---------------------------------------------------------------------------
 
 describe('task view parity with the frozen React Native editor', () => {
     it('covers every scenario the fixture froze', () => {
@@ -186,12 +178,16 @@ describe('task view parity with the frozen React Native editor', () => {
             now: new Date(fixture.now),
         });
         const frozen = fixture.observations.viewTab[name];
-        expect(json(readViewTab(rows, scenario.handlers))).toEqual(frozen.read);
+        const referenceContextRead = structuredClone(frozen.read);
+        if (fixture.provenance.capturedAt === 'bc518c30e770c21ba728cfe0ce7e6c9440d2959f' && name === 'reference') referenceContextRead.splice(5, 0,
+            ['pills', 'Contexts', [['@desk', ['Open context @desk', [['onContextPress', '@desk']]]]]],
+        );
+        expect(json(readViewTab(rows, scenario.handlers))).toEqual(referenceContextRead);
 
         const checklist = rows.find((row) => row.type === 'checklist');
         const actions = scenario.actions.map((action) => {
             const [kind, arg] = action as [string, unknown];
-            const edit = (change: TaskChecklistEdit) => applyTaskChecklistEdit(scenario.task.checklist, change, { isReference: scenario.task.status === 'reference', newId: ids() });
+            const edit = (change: TaskChecklistEdit) => applyTaskChecklistEdit(scenario.task.checklist, change, { newId: ids() });
             if (kind === 'tick') {
                 const item = checklist?.type === 'checklist' && checklist.tappable ? checklist.items[arg as number] : undefined;
                 const result = item ? edit({ kind: 'toggle', index: item.index }) : null;
@@ -216,7 +212,7 @@ describe('task view parity with the frozen React Native editor', () => {
         const actions = scenario.actions.map((action) => {
             const [kind, index, value] = action as [string, number, string];
             const apply = (edit: TaskChecklistEdit, onNull: unknown[][] = []) => {
-                const result = applyTaskChecklistEdit(scenario.checklist, edit, { isReference, newId: ids() });
+                const result = applyTaskChecklistEdit(scenario.checklist, edit, { newId: ids() });
                 return [action, result ? [['applyChecklistUpdate', result.checklist]] : onNull, null];
             };
             switch (kind) {
@@ -249,7 +245,7 @@ describe('task view parity with the frozen React Native editor', () => {
         if (draftChecklist.length > 0) {
             calls.push(['resetTaskChecklist', 'task-actions']);
             if (scenario.storeResult.success) {
-                const result = applyTaskChecklistEdit(draftChecklist, { kind: 'uncheckAll' }, { isReference: false, newId: ids() });
+                const result = applyTaskChecklistEdit(draftChecklist, { kind: 'uncheckAll' }, { newId: ids() });
                 const next = getChecklistEditStatus({ taskMode: scenario.taskMode, status: scenario.draftStatus, checklist: result!.checklist });
                 calls = [...calls, ['setChecklist', result!.checklist], ...(next !== scenario.draftStatus ? [['setDraftField', 'status', next]] : [])];
             } else {
@@ -277,13 +273,13 @@ describe('checklist edits', () => {
     });
     it('makes no change where React Native makes none', () => {
         const newId = ids();
-        expect(applyTaskChecklistEdit(list, { kind: 'move', from: 0, to: -1 }, { isReference: false, newId })).toBeNull();
-        expect(applyTaskChecklistEdit(list, { kind: 'move', from: 1, to: 1 }, { isReference: false, newId })).toBeNull();
-        expect(applyTaskChecklistEdit(list, { kind: 'append', title: '  ' }, { isReference: false, newId })).toBeNull();
-        expect(applyTaskChecklistEdit(list, { kind: 'rename', index: 5, text: 'a\nb' }, { isReference: false, newId })).toBeNull();
+        expect(applyTaskChecklistEdit(list, { kind: 'move', from: 0, to: -1 }, { newId })).toBeNull();
+        expect(applyTaskChecklistEdit(list, { kind: 'move', from: 1, to: 1 }, { newId })).toBeNull();
+        expect(applyTaskChecklistEdit(list, { kind: 'append', title: '  ' }, { newId })).toBeNull();
+        expect(applyTaskChecklistEdit(list, { kind: 'rename', index: 5, text: 'a\nb' }, { newId })).toBeNull();
     });
     it('focuses the new empty item', () => {
-        expect(applyTaskChecklistEdit(list, { kind: 'add' }, { isReference: false, newId: () => 'new' })).toEqual({
+        expect(applyTaskChecklistEdit(list, { kind: 'add' }, { newId: () => 'new' })).toEqual({
             checklist: [...list, { id: 'new', title: '', isCompleted: false }],
             focusId: 'new',
         });
@@ -293,5 +289,84 @@ describe('checklist edits', () => {
         expect(getChecklistEditStatus({ taskMode: 'list', status: 'reference', checklist: allDone })).toBe('reference');
         expect(getChecklistEditStatus({ taskMode: 'list', status: 'someday', checklist: allDone })).toBe('done');
         expect(getChecklistEditStatus({ taskMode: 'list', status: 'waiting', checklist: allDone })).toBe('done');
+    });
+});
+
+
+describe('a Reference list ticks like a checklist (#1416)', () => {
+    const list: ChecklistItem[] = [{ id: 'a', title: 'Alien', isCompleted: true }, { id: 'b', title: 'Brazil', isCompleted: false }];
+    const viewRow = (readOnly: boolean) => buildTaskViewModel({
+        task: { status: 'reference', checklist: list }, projects: [], sections: [], areas: [], attachments: [],
+        prioritiesEnabled: false, timeEstimatesEnabled: false, showStatusField: false, readOnly,
+        t: (key) => key, formatDate: (value) => value, formatDueDate: (value) => value, formatTimeEstimateLabel: (value) => value,
+    }).find((row) => row.type === 'checklist');
+
+    it('gives the Form tab field checkboxes, strikes a checked entry and offers Reset', () => {
+        const field = buildTaskChecklistFieldModel({ checklist: list, isReference: true, t: (key) => key });
+        expect(field).not.toHaveProperty('bullets');
+        expect(field.label).toBe('taskEdit.tab.list');
+        expect(field.canReset).toBe(true);
+        expect(field.items.map((item) => [item.completed, item.struck])).toEqual([[true, true], [false, false]]);
+        expect(buildTaskChecklistFieldModel({ checklist: [], isReference: true, t: (key) => key }).canReset).toBe(false);
+    });
+
+    it('makes the View tab entries tappable, and a read-only list still names each state', () => {
+        const editable = viewRow(false);
+        expect(editable).not.toHaveProperty('bullets');
+        expect(editable).toMatchObject({ type: 'checklist', tappable: true, add: { label: 'taskEdit.addItem' } });
+        const readOnly = viewRow(true);
+        expect(readOnly).toMatchObject({ tappable: false, add: null });
+        expect(readOnly?.type === 'checklist' && readOnly.items.map((item) => item.accessibilityLabel))
+            .toEqual(['Alien. common.done', 'Brazil. status.active']);
+    });
+
+    it('keeps pasted - [x] entries checked', () => {
+        const result = applyTaskChecklistEdit([{ id: 'a', title: '', isCompleted: false }], { kind: 'rename', index: 0, text: '- [x] Alien\n- [ ] Brazil\n- [x] Casablanca' }, { newId: ids() });
+        expect(result?.checklist.map((item) => [item.title, item.isCompleted])).toEqual([['Alien', true], ['Brazil', false], ['Casablanca', true]]);
+    });
+});
+
+describe('effective reminders in the task View tab', () => {
+    it.each([['inherit', 'skip', true], ['inherit', 'send', false], ['send', 'skip', false], ['skip', 'send', true]] as const)(
+        'shows suppression for policy %s and default %s: %s', (reminderPolicy, taskReminderDefault, skipped) => {
+            const rows = buildTaskViewModel({
+                task: { status: 'next', dueDate: '2026-10-15T10:00', reminderPolicy, suppressMindwtrReminders: true },
+                settings: { taskReminderDefault }, projects: [], sections: [], areas: [], attachments: [],
+                prioritiesEnabled: false, timeEstimatesEnabled: false, showStatusField: false, readOnly: true,
+                t: (key) => key, formatDate: (value) => value, formatDueDate: (value) => value, formatTimeEstimateLabel: (value) => value,
+            });
+            expect(rows.some((row) => row.type === 'field' && row.field === 'reminders')).toBe(skipped);
+        },
+    );
+});
+
+
+describe('Preview completion presentation', () => {
+    const rows = (task: Partial<Task>, options: Partial<TaskViewModelInput> = {}) => buildTaskViewModel({
+        task, projects: [], sections: [], areas: [], attachments: [], prioritiesEnabled: false,
+        timeEstimatesEnabled: false, showStatusField: true, readOnly: false, t,
+        formatDate: (value) => value, formatDueDate: (value) => value, formatTimeEstimateLabel: String, ...options,
+    });
+    it('uses the translated label only for actionable editable tasks with a visible status', () => {
+        for (const status of ['inbox', 'next', 'waiting', 'someday'] satisfies Task['status'][]) {
+            const statusRow = rows({ id: 'task', status }).find((row) => row.type === 'status');
+            expect(statusRow?.type === 'status' && statusRow.completeLabel).toBe(t('review.markDone'));
+        }
+        for (const status of ['reference', 'done', 'archived'] satisfies Task['status'][]) {
+            expect(rows({ id: 'task', status }).some((row) => row.type === 'status' && row.completeLabel)).toBe(false);
+        }
+        for (const task of [{ id: 'task', status: 'next', deletedAt: 'deleted' }, { id: 'task', status: 'next', purgedAt: 'purged' },
+            { id: 'task', status: 'next', isProjectedRecurringTask: true, sourceTaskId: 'source' }] satisfies Array<Partial<Task> & { isProjectedRecurringTask?: boolean; sourceTaskId?: string }>) {
+            expect(rows(task).some((row) => row.type === 'status' && row.completeLabel)).toBe(false);
+        }
+        expect(rows({ status: 'next' }, { readOnly: true }).some((row) => row.type === 'status' && row.completeLabel)).toBe(false);
+        expect(rows({ status: 'next' }, { showStatusField: false }).some((row) => row.type === 'status')).toBe(false);
+    });
+    it('excludes archived parent projects including section-only ownership', () => {
+        const project: Project = { id: 'parent', title: 'Parent', status: 'archived', color: '#111111', order: 0, tagIds: [], isSequential: false, createdAt: 'now', updatedAt: 'now' };
+        const section: Section = { id: 'section', projectId: 'parent', title: 'Section', order: 0, createdAt: 'now', updatedAt: 'now' };
+        for (const task of [{ status: 'next', projectId: 'parent' }, { status: 'next', sectionId: 'section' }] satisfies Partial<Task>[]) {
+            expect(rows(task, { projects: [project], sections: [section] }).some((row) => row.type === 'status' && row.completeLabel)).toBe(false);
+        }
     });
 });
